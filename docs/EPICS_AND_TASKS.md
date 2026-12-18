@@ -54,7 +54,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Supports 2D and 3D/4D batched matmul with verified accuracy.
 - [x] **T-02.4 [P0]** Implement numerically stable reductions (`sum`, `mean`, `max`, `argmax`, `var`, `softmax`, `log_softmax`).
   - *DoD:* `softmax` never produces `NaN`/`Inf` on large logits.
-- [ ] **T-02.5 [P0]** Implement tape-based reverse-mode Autograd (`requires_grad`, `backward()`, `zero_grad()`).
+- [x] **T-02.5 [P0]** Implement tape-based reverse-mode Autograd (`requires_grad`, `backward()`, `zero_grad()`).
   - *DoD:* Numerical gradient checker validates every backward op.
 - [ ] **T-02.6 [P0]** Implement neural primitives: `Linear`, `Embedding`, `RMSNorm`, `LayerNorm`, `SiLU`, `GeLU`, `Dropout`, `CrossEntropyLoss`.
   - *DoD:* A 2-layer MLP trains on synthetic data and converges to near-zero loss.

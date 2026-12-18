@@ -5,6 +5,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod autograd;
 pub mod backend;
 pub mod dtype;
 pub mod error;
@@ -15,6 +16,7 @@ pub mod storage;
 pub mod tensor;
 pub mod types;
 
+pub use autograd::{GradStore, Var, VarId};
 pub use backend::Backend;
 pub use dtype::{DType, Device};
 pub use error::{BackendError, BackendResult, CoreError, CoreResult};
