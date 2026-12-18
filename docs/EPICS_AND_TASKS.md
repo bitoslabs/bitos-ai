@@ -185,7 +185,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Works out-of-the-box with standard OpenAI SDKs and chat UIs.
 - [ ] **T-08.2 [P1]** Add WebSocket endpoint (`/ws/chat`) with bidirectional streaming and mid-generation abort.
   - *DoD:* Client abort immediately cancels backend compute.
-- [ ] **T-08.3 [P1]** Add server security: Bearer API keys, **Nostr NIP-98 HTTP Auth**, rate limiting, request timeouts.
+- [x] **T-08.3 [P1]** Add server security: Bearer API keys, **Nostr NIP-98 HTTP Auth**, rate limiting, request timeouts.
   - *DoD:* Enforces HTTP `401`/`429` cleanly.
 - [x] **T-08.4 [P0]** Build full `bitos-ai` CLI (`clap`) covering `info`, `tokenizer`, `data`, `train`, `eval`, `quantize`, `chat`, `serve`, `nostr`, `worker`, `agent`.
   - *DoD:* Every subcommand supports `--help`, `--config`, flag overrides, and `BITOS_AI_*` env vars.

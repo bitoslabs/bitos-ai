@@ -23,6 +23,7 @@ use crate::dto::{
     finish_reason_str,
 };
 use crate::error::{ApiError, ApiResult};
+use crate::security::{SecurityConfig, SecurityState, security_middleware};
 use crate::service::{InferenceService, ServiceChatMessage};
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -82,13 +83,23 @@ impl IntoResponse for HttpApiError {
     }
 }
 
-/// Build the OpenAI-compatible Axum [`Router`].
+/// Build the OpenAI-compatible Axum [`Router`] with default local-dev security (open auth).
 pub fn build_router(state: AppState) -> Router {
+    build_router_with_security(state, SecurityConfig::default())
+}
+
+/// Build the OpenAI-compatible Axum [`Router`] enforcing Bearer / NIP-98 auth, rate limiting, and timeouts.
+pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> Router {
+    let sec_state = SecurityState::new(security);
     Router::new()
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/completions", post(completions_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .layer(axum::middleware::from_fn_with_state(
+            sec_state,
+            security_middleware,
+        ))
         .with_state(state)
 }
 
@@ -429,5 +440,123 @@ mod tests {
             .unwrap();
         let bad_response = app.oneshot(bad_req).await.unwrap();
         assert_eq!(bad_response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    fn encode_base64_for_test(bytes: &[u8]) -> String {
+        const TABLE: &[u8; 64] =
+            b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut out = String::new();
+        for chunk in bytes.chunks(3) {
+            let b0 = u32::from(chunk[0]);
+            let b1 = if chunk.len() > 1 {
+                u32::from(chunk[1])
+            } else {
+                0
+            };
+            let b2 = if chunk.len() > 2 {
+                u32::from(chunk[2])
+            } else {
+                0
+            };
+            let triple = (b0 << 16) | (b1 << 8) | b2;
+            out.push(char::from(TABLE[((triple >> 18) & 0x3F) as usize]));
+            out.push(char::from(TABLE[((triple >> 12) & 0x3F) as usize]));
+            out.push(if chunk.len() > 1 {
+                char::from(TABLE[((triple >> 6) & 0x3F) as usize])
+            } else {
+                '='
+            });
+            out.push(if chunk.len() > 2 {
+                char::from(TABLE[(triple & 0x3F) as usize])
+            } else {
+                '='
+            });
+        }
+        out
+    }
+
+    #[tokio::test]
+    async fn enforces_bearer_nip98_401_and_rate_limit_429() {
+        let tok = Arc::new(ByteLevelTokenizer::new());
+        let cfg = ModelConfig {
+            vocab_size: tok.vocab_size(),
+            d_model: 32,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let model = Arc::new(TransformerLM::new(cfg, 42).unwrap());
+        let svc: Arc<dyn InferenceService> =
+            Arc::new(LocalInferenceService::new("bitos-sec-test", model, tok));
+
+        let sec = SecurityConfig {
+            bearer_api_keys: vec!["secret-bitos-key".to_owned()],
+            enable_nip98_auth: true,
+            rate_limit_rpm: Some(2),
+            request_timeout_secs: 30,
+        };
+        let app = build_router_with_security(AppState::new(svc), sec);
+
+        // /health is always accessible without auth.
+        let health = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        // Missing auth -> 401.
+        let unauth = app
+            .clone()
+            .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Valid Bearer -> 200 (1/2) & 200 (2/2), then 3rd -> 429 Too Many Requests.
+        for expected in [
+            StatusCode::OK,
+            StatusCode::OK,
+            StatusCode::TOO_MANY_REQUESTS,
+        ] {
+            let r = app
+                .clone()
+                .oneshot(
+                    Request::get("/v1/models")
+                        .header("authorization", "Bearer secret-bitos-key")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(r.status(), expected);
+        }
+
+        // Valid NIP-98 kind: 27235 -> 200 OK (separate client bucket from Bearer).
+        let now = unix_timestamp();
+        let nip98_json = serde_json::json!({
+            "kind": 27235,
+            "pubkey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "created_at": now,
+            "tags": [["u", "http://localhost:8080/v1/models"], ["method", "GET"]],
+            "content": ""
+        })
+        .to_string();
+        let b64 = encode_base64_for_test(nip98_json.as_bytes());
+        let nip98_resp = app
+            .oneshot(
+                Request::get("/v1/models")
+                    .header("authorization", format!("Nostr {b64}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(nip98_resp.status(), StatusCode::OK);
     }
 }

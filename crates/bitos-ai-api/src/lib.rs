@@ -7,11 +7,15 @@ pub mod dto;
 pub mod error;
 #[cfg(feature = "http")]
 pub mod routes;
+#[cfg(feature = "http")]
+pub mod security;
 pub mod service;
 
 pub use error::{ApiError, ApiResult};
 #[cfg(feature = "http")]
-pub use routes::{AppState, build_router, serve};
+pub use routes::{AppState, build_router, build_router_with_security, serve};
+#[cfg(feature = "http")]
+pub use security::{KIND_NIP98_HTTP_AUTH, RateLimiter, SecurityConfig, SecurityState};
 pub use service::{InferenceService, LocalInferenceService, ServiceChatMessage};
 
 /// Configuration for the HTTP/SSE & WebSocket API server.
