@@ -52,7 +52,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Unit tests pass against reference values (`< 1e-5` tolerance) across 1D–4D broadcasting.
 - [x] **T-02.3 [P0]** Implement CPU `matmul` & `batched_matmul` (cache-tiled + `rayon` parallel + optional ARM NEON / x86 AVX2 SIMD).
   - *DoD:* Supports 2D and 3D/4D batched matmul with verified accuracy.
-- [ ] **T-02.4 [P0]** Implement numerically stable reductions (`sum`, `mean`, `max`, `argmax`, `var`, `softmax`, `log_softmax`).
+- [x] **T-02.4 [P0]** Implement numerically stable reductions (`sum`, `mean`, `max`, `argmax`, `var`, `softmax`, `log_softmax`).
   - *DoD:* `softmax` never produces `NaN`/`Inf` on large logits.
 - [ ] **T-02.5 [P0]** Implement tape-based reverse-mode Autograd (`requires_grad`, `backward()`, `zero_grad()`).
   - *DoD:* Numerical gradient checker validates every backward op.
