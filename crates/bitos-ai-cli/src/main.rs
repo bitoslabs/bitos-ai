@@ -1,5 +1,6 @@
 //! `bitos-ai` CLI binary composition root (T-08.4).
 
+mod chat;
 mod cli;
 
 use anyhow::{Context, Result};
@@ -232,12 +233,7 @@ fn main() -> Result<()> {
                 args.method
             );
         }
-        Commands::Chat(args) => {
-            println!(
-                "Chat configured (mode={:?}, temp={}, top_p={}, max_tokens={}). Interactive REPL: T-08.5.",
-                args.mode, args.temp, args.top_p, args.max_tokens
-            );
-        }
+        Commands::Chat(args) => chat::run_chat(args)?,
         Commands::Nostr { action } => match action {
             NostrAction::Dvm {
                 relays,

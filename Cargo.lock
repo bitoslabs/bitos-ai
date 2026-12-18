@@ -180,6 +180,7 @@ dependencies = [
  "bitos-ai-tokenizer",
  "bitos-ai-train",
  "clap",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
