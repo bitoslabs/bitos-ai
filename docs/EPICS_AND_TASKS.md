@@ -164,7 +164,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Identical seeds yield deterministic outputs.
 - [ ] **T-07.3 [P0]** Implement async token streaming (`tokio` / `futures::Stream`) with UTF-8 multi-byte buffering.
   - *DoD:* Streams Thai text and emoji cleanly without split UTF-8 bytes.
-- [ ] **T-07.4 [P0]** Implement **Post-Training Quantization** in `bitos-ai-quant`: **INT8 (`Q8_0`)** and **INT4 (`Q4_0`/`Q4_K`)** + quantized MatMul kernels.
+- [x] **T-07.4 [P0]** Implement **Post-Training Quantization** in `bitos-ai-quant`: **INT8 (`Q8_0`)** and **INT4 (`Q4_0`/`Q4_K`)** + quantized MatMul kernels.
   - *DoD:* Reduces model RAM 4x–8x with minimal perplexity impact.
 - [ ] **T-07.5 [P2]** Add structured output / constrained decoding (JSON Schema / regex grammar mask) and tool-calling parser.
   - *DoD:* Guarantees 100% schema-valid JSON output when enabled.
