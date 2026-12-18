@@ -4,7 +4,9 @@
 
 use std::sync::Arc;
 
-use bitos_ai_infer::{GenerationEngine, GenerationOutput, SamplingConfig};
+use bitos_ai_infer::{
+    GenerationEngine, GenerationOutput, SamplingConfig, TokenStream, generate_stream,
+};
 use bitos_ai_model::TransformerLM;
 use bitos_ai_tokenizer::{ChatMessage, ChatRole, ChatTemplate, SpecialTokenLookup, Tokenizer};
 
@@ -31,6 +33,15 @@ pub trait InferenceService: Send + Sync {
         messages: &[ServiceChatMessage],
         config: &SamplingConfig,
     ) -> ApiResult<GenerationOutput>;
+
+    /// Start an async token stream for a multi-turn chat conversation.
+    ///
+    /// Dropping the returned [`TokenStream`] immediately cancels backend compute.
+    fn chat_stream(
+        &self,
+        messages: &[ServiceChatMessage],
+        config: &SamplingConfig,
+    ) -> ApiResult<TokenStream>;
 }
 
 /// Local in-process inference service backed by [`TransformerLM`] and a [`Tokenizer`].
@@ -105,5 +116,30 @@ where
 
         let engine = GenerationEngine::new(&self.model, self.tokenizer.as_ref());
         Ok(engine.generate_from_ids(&encoded.input_ids, config)?)
+    }
+
+    fn chat_stream(
+        &self,
+        messages: &[ServiceChatMessage],
+        config: &SamplingConfig,
+    ) -> ApiResult<TokenStream> {
+        if messages.is_empty() {
+            return Err(ApiError::BadRequest(
+                "messages array must contain at least one message".into(),
+            ));
+        }
+
+        let mut converted = Vec::with_capacity(messages.len());
+        for m in messages {
+            converted.push(ChatMessage::new(parse_chat_role(&m.role)?, &m.content));
+        }
+
+        let rendered = self.chat_template.render_prompt(&converted, true);
+        Ok(generate_stream(
+            Arc::clone(&self.model),
+            Arc::clone(&self.tokenizer),
+            rendered,
+            config.clone(),
+        ))
     }
 }

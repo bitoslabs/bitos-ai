@@ -10,6 +10,8 @@ pub mod routes;
 #[cfg(feature = "http")]
 pub mod security;
 pub mod service;
+#[cfg(feature = "ws")]
+pub mod ws;
 
 pub use error::{ApiError, ApiResult};
 #[cfg(feature = "http")]
@@ -17,6 +19,8 @@ pub use routes::{AppState, build_router, build_router_with_security, serve};
 #[cfg(feature = "http")]
 pub use security::{KIND_NIP98_HTTP_AUTH, RateLimiter, SecurityConfig, SecurityState};
 pub use service::{InferenceService, LocalInferenceService, ServiceChatMessage};
+#[cfg(feature = "ws")]
+pub use ws::{WsClientMessage, WsServerMessage, drive_ws_session, ws_chat_handler};
 
 /// Configuration for the HTTP/SSE & WebSocket API server.
 #[derive(Debug, Clone)]

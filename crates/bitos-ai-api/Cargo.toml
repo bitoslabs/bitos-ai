@@ -14,7 +14,7 @@ http = [
     "dep:serde_json",
     "dep:futures-util",
 ]
-ws = ["http"]
+ws = ["http", "axum/ws"]
 
 [dependencies]
 bitos-ai-infer.workspace = true

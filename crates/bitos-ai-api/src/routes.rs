@@ -91,11 +91,16 @@ pub fn build_router(state: AppState) -> Router {
 /// Build the OpenAI-compatible Axum [`Router`] enforcing Bearer / NIP-98 auth, rate limiting, and timeouts.
 pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> Router {
     let sec_state = SecurityState::new(security);
-    Router::new()
+    let router = Router::new()
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/completions", post(completions_handler))
-        .route("/v1/chat/completions", post(chat_completions_handler))
+        .route("/v1/chat/completions", post(chat_completions_handler));
+
+    #[cfg(feature = "ws")]
+    let router = router.route("/ws/chat", get(crate::ws::ws_chat_handler));
+
+    router
         .layer(axum::middleware::from_fn_with_state(
             sec_state,
             security_middleware,

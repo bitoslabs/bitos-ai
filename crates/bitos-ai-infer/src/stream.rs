@@ -99,6 +99,14 @@ pub struct TokenStream {
     rx: mpsc::Receiver<InferResult<StreamChunk>>,
 }
 
+impl TokenStream {
+    /// Wrap an `mpsc::Receiver` of [`StreamChunk`] events into a [`TokenStream`].
+    #[must_use]
+    pub const fn from_receiver(rx: mpsc::Receiver<InferResult<StreamChunk>>) -> Self {
+        Self { rx }
+    }
+}
+
 impl Stream for TokenStream {
     type Item = InferResult<StreamChunk>;
 

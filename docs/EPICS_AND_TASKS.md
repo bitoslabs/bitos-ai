@@ -183,7 +183,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - `POST /v1/chat/completions` (SSE streaming & non-streaming)
   - `POST /v1/completions`, `GET /v1/models`, `GET /health`
   - *DoD:* Works out-of-the-box with standard OpenAI SDKs and chat UIs.
-- [ ] **T-08.2 [P1]** Add WebSocket endpoint (`/ws/chat`) with bidirectional streaming and mid-generation abort.
+- [x] **T-08.2 [P1]** Add WebSocket endpoint (`/ws/chat`) with bidirectional streaming and mid-generation abort.
   - *DoD:* Client abort immediately cancels backend compute.
 - [x] **T-08.3 [P1]** Add server security: Bearer API keys, **Nostr NIP-98 HTTP Auth**, rate limiting, request timeouts.
   - *DoD:* Enforces HTTP `401`/`429` cleanly.
