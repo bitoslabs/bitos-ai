@@ -98,9 +98,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Cached generation matches full-context uncached output within float tolerance.
 - [x] **T-04.6 [P0]** Implement **`safetensors`** save/load with zero-copy `mmap` AND **External Model Loader** (Llama / Gemma / Qwen weight mapping + `GGUF` reader).
   - *DoD:* Loads external open-weights checkpoints without requiring training from scratch first.
-- [ ] **T-04.7 [P1]** Implement **Model Registry** (local manifest tracking model ID, architecture, SHA-256 hash, license, provenance per ADR-006).
+- [x] **T-04.7 [P1]** Implement **Model Registry** (local manifest tracking model ID, architecture, SHA-256 hash, license, provenance per ADR-006).
   - *DoD:* `bitos-ai` resolves models by name/hash and verifies SHA-256 integrity before loading.
-- [ ] **T-04.8 [P1]** Implement **LoRA / Adapter layers** (`q_proj`, `k_proj`, `v_proj`, `o_proj`, FFN) with merge/unmerge support.
+- [x] **T-04.8 [P1]** Implement **LoRA / Adapter layers** (`q_proj`, `k_proj`, `v_proj`, `o_proj`, FFN) with merge/unmerge support.
   - *DoD:* Trains only low-rank `(A, B)` matrices on frozen base weights and merges cleanly.
 - [ ] **T-04.9 [P2]** Implement tiled Flash / Memory-Efficient Attention and Paged KV-Cache.
   - *DoD:* Reduces attention memory from $O(T^2)$ to $O(T)$.
