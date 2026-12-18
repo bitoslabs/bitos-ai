@@ -1,62 +1,260 @@
+//! `bitos-ai` CLI binary composition root (T-08.4).
+
+mod cli;
+
 use anyhow::{Context, Result};
 use bitos_ai_backend::{Backend, CpuBackend};
 use bitos_ai_core::{DType, Shape};
 use bitos_ai_model::ModelConfig;
+use bitos_ai_tokenizer::{BpeTrainer, BpeTrainerConfig, Tokenizer};
+use clap::Parser;
+
+use crate::cli::{Cli, Commands, DataAction, NostrAction, TokenizerAction};
+
+fn enabled_features() -> Vec<&'static str> {
+    let mut feats = Vec::new();
+    if cfg!(feature = "cpu") {
+        feats.push("cpu");
+    }
+    if cfg!(feature = "simd") {
+        feats.push("simd");
+    }
+    if cfg!(feature = "metal") {
+        feats.push("metal");
+    }
+    if cfg!(feature = "cuda") {
+        feats.push("cuda");
+    }
+    if cfg!(feature = "wgpu") {
+        feats.push("wgpu");
+    }
+    if cfg!(feature = "q8") {
+        feats.push("q8");
+    }
+    if cfg!(feature = "q4") {
+        feats.push("q4");
+    }
+    if cfg!(feature = "http") {
+        feats.push("http");
+    }
+    if cfg!(feature = "ws") {
+        feats.push("ws");
+    }
+    if cfg!(feature = "nostr") {
+        feats.push("nostr");
+    }
+    if cfg!(feature = "lan-mdns") {
+        feats.push("lan-mdns");
+    }
+    if cfg!(feature = "idle-guard") {
+        feats.push("idle-guard");
+    }
+    feats
+}
+
+fn run_info(config_path: &std::path::Path) -> Result<()> {
+    let backend = CpuBackend::new();
+    let nano = ModelConfig::nano();
+    nano.validate().context("default model preset is invalid")?;
+    let sample = backend
+        .allocate(&Shape::from([1, nano.d_model]), DType::F32)
+        .context("CPU sample tensor allocation failed")?;
+    backend
+        .synchronize()
+        .context("CPU backend synchronization failed")?;
+
+    println!(
+        "BitOS Intelligence (bitos-ai) v{}",
+        env!("CARGO_PKG_VERSION")
+    );
+    println!("Config path:      {}", config_path.display());
+    println!(
+        "Backend:          {} ({})",
+        backend.name(),
+        backend.device()
+    );
+    println!("Enabled features: {}", enabled_features().join(", "));
+    println!(
+        "Model presets:    Nano ({:.1}M) | Small ({:.1}M) | Base ({:.1}M) | Large ({:.2}B)",
+        (nano.estimated_param_count() as f64) / 1e6,
+        (ModelConfig::small().estimated_param_count() as f64) / 1e6,
+        (ModelConfig::base().estimated_param_count() as f64) / 1e6,
+        (ModelConfig::large().estimated_param_count() as f64) / 1e9,
+    );
+    println!(
+        "Sample tensor:    shape={}, dtype={}, numel={}",
+        sample.shape(),
+        sample.dtype(),
+        sample.numel()
+    );
+    Ok(())
+}
+
+fn run_tokenizer_train(
+    input: &std::path::Path,
+    vocab_size: usize,
+    output: Option<&std::path::Path>,
+) -> Result<()> {
+    let text = std::fs::read_to_string(input)
+        .with_context(|| format!("failed to read corpus file {}", input.display()))?;
+    let trainer =
+        BpeTrainer::new(BpeTrainerConfig::new(vocab_size)).context("invalid BPE trainer config")?;
+    let tok = trainer
+        .train(text.lines())
+        .context("BPE tokenizer training failed")?;
+    println!(
+        "Trained Byte-Level BPE tokenizer: vocab_size={}, learned_merges={}",
+        tok.vocab_size(),
+        tok.merges().len()
+    );
+    if let Some(out_path) = output {
+        println!(
+            "Serialization to {} will be enabled in T-03.5.",
+            out_path.display()
+        );
+    }
+    Ok(())
+}
+
+#[cfg(feature = "http")]
+fn run_serve(args: &cli::ServeArgs) -> Result<()> {
+    use std::sync::Arc;
+
+    use bitos_ai_api::{AppState, InferenceService, LocalInferenceService};
+    use bitos_ai_model::TransformerLM;
+    use bitos_ai_tokenizer::ByteLevelTokenizer;
+
+    let tok = Arc::new(ByteLevelTokenizer::new());
+    let cfg = ModelConfig {
+        vocab_size: tok.vocab_size(),
+        d_model: 64,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        ffn_dim: 128,
+        max_seq_len: 256,
+        rope_theta: 10_000.0,
+        rms_norm_eps: 1e-5,
+        tie_embeddings: true,
+    };
+    let model =
+        Arc::new(TransformerLM::new(cfg, 42).context("failed to initialize TransformerLM")?);
+    let model_label = args
+        .model
+        .as_ref()
+        .map_or_else(|| "bitos-nano-demo".to_owned(), |p| p.display().to_string());
+    let svc: Arc<dyn InferenceService> =
+        Arc::new(LocalInferenceService::new(model_label, model, tok));
+
+    println!(
+        "Starting BitOS Intelligence OpenAI API server on http://{}",
+        args.bind
+    );
+    let rt = tokio::runtime::Runtime::new().context("failed to start tokio runtime")?;
+    rt.block_on(bitos_ai_api::serve(&args.bind, AppState::new(svc)))
+        .context("HTTP server failed")
+}
+
+#[cfg(not(feature = "http"))]
+fn run_serve(args: &cli::ServeArgs) -> Result<()> {
+    let _ = args;
+    anyhow::bail!(
+        "`bitos-ai serve` requires the `http` Cargo feature (rebuild with `--features http`)"
+    )
+}
 
 fn main() -> Result<()> {
-    let args: Vec<String> = std::env::args().collect();
-    let command = args.get(1).map_or("help", String::as_str);
+    let cli = Cli::parse();
 
-    match command {
-        "info" => {
-            let backend = CpuBackend::new();
-            let cfg = ModelConfig::nano();
-            cfg.validate().context("default model preset is invalid")?;
-            let sample = backend
-                .allocate(&Shape::from([1, cfg.d_model]), DType::F32)
-                .context("CPU sample tensor allocation failed")?;
-            backend
-                .synchronize()
-                .context("CPU backend synchronization failed")?;
-
-            println!("BitOS Intelligence (bitos-ai) workspace initialized!");
-            println!("Backend: {} ({})", backend.name(), backend.device());
-            println!("Default model preset: {cfg:?}");
+    match &cli.command {
+        Commands::Info => run_info(&cli.config)?,
+        Commands::Tokenizer { action } => match action {
+            TokenizerAction::Train {
+                input,
+                vocab_size,
+                output,
+            } => run_tokenizer_train(input, *vocab_size, output.as_deref())?,
+        },
+        Commands::Serve(args) => run_serve(args)?,
+        Commands::Data { action } => match action {
+            DataAction::Prepare {
+                input,
+                output,
+                lang,
+                dedup,
+                ..
+            } => {
+                println!(
+                    "Data prepare configured (input={}, output={}, lang={lang}, dedup={dedup}). Pipeline wiring: EPIC-05.",
+                    input.display(),
+                    output.display()
+                );
+            }
+            DataAction::NostrSync { relays, output, .. } => {
+                println!(
+                    "Nostr corpus sync configured (relays={relays}, output={}). Pipeline wiring: EPIC-05.",
+                    output.display()
+                );
+            }
+        },
+        Commands::Train(args) => {
             println!(
-                "Sample tensor: shape={}, dtype={}, numel={}",
-                sample.shape(),
-                sample.dtype(),
-                sample.numel()
+                "Train configured (stage={:?}, preset={:?}, max_steps={}, lr={}, diloco={}). Dataset loader wiring: EPIC-05/06.",
+                args.stage, args.preset, args.max_steps, args.lr, args.diloco
             );
         }
-        "tokenizer" | "data" | "train" | "eval" | "quantize" | "chat" | "serve" | "worker"
-        | "nostr" | "agent" => {
+        Commands::Eval(args) => {
             println!(
-                "Command `{command}` is scaffolded and ready for implementation. See docs/EPICS_AND_TASKS.md."
+                "Eval configured (model={}, suite={}). Benchmark suite: T-06.7.",
+                args.model.display(),
+                args.suite
             );
         }
-        _ => {
+        Commands::Quantize(args) => {
             println!(
-                "BitOS Intelligence — Open Intelligence Infrastructure (Native Rust + Nostr + P2P)"
+                "Quantize configured (input={}, output={}, method={:?}). Checkpoint loader: T-04.6.",
+                args.input.display(),
+                args.output.display(),
+                args.method
             );
-            println!();
-            println!("Usage: bitos-ai <command>");
-            println!("Commands:");
-            println!("  info       Show hardware, backend & default model preset info");
-            println!("  tokenizer  Train or inspect Byte-level BPE tokenizer (EPIC-03)");
-            println!("  data       Prepare, clean, deduplicate & shard datasets (EPIC-05)");
-            println!("  train      Run Pre-training / SFT / DPO / LoRA / DiLoCo (EPIC-06)");
+        }
+        Commands::Chat(args) => {
             println!(
-                "  eval       Run Perplexity, TH/EN, Reasoning & Hallucination benchmarks (EPIC-06)"
+                "Chat configured (mode={:?}, temp={}, top_p={}, max_tokens={}). Interactive REPL: T-08.5.",
+                args.mode, args.temp, args.top_p, args.max_tokens
             );
-            println!("  quantize   Quantize weights to INT8 (Q8_0) or INT4 (Q4_K) (EPIC-07)");
-            println!("  chat       Interactive local, remote, or Nostr chat client (EPIC-08)");
-            println!("  serve      Start OpenAI-compatible HTTP/SSE & WebSocket API (EPIC-08)");
-            println!("  nostr      Start Nostr NIP-90 DVM AI provider node (EPIC-09)");
+        }
+        Commands::Nostr { action } => match action {
+            NostrAction::Dvm {
+                relays,
+                require_nip44,
+                pow_bits,
+                price_msats,
+                ..
+            } => {
+                // Rule #13: never log `nsec` private keys.
+                println!(
+                    "Nostr NIP-90 DVM configured (relays={relays}, nip44={require_nip44}, pow_bits={pow_bits}, price_msats={price_msats}). Relay client: EPIC-09."
+                );
+            }
+        },
+        Commands::Worker(args) => {
             println!(
-                "  worker     Join a LAN (mDNS) or Internet (QUIC/Nostr) compute cluster (EPIC-10)"
+                "Worker configured (role={}, layers={}, lan_mdns={}, idle_only={}, max_cpu={}%, max_ram={}MB, max_temp={}C). Cluster runtime: EPIC-10.",
+                args.role,
+                args.layers,
+                args.lan_mdns,
+                args.idle_only,
+                args.max_cpu,
+                args.max_ram,
+                args.max_temp
             );
-            println!("  agent      Run AI Agent runtime with tool/function calling (EPIC-11)");
+        }
+        Commands::Agent(args) => {
+            println!(
+                "Agent runtime configured (mode={:?}, tools={}). Runtime: T-11.3.",
+                args.mode, args.tools
+            );
         }
     }
 

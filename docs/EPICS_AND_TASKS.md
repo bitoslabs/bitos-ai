@@ -187,7 +187,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Client abort immediately cancels backend compute.
 - [ ] **T-08.3 [P1]** Add server security: Bearer API keys, **Nostr NIP-98 HTTP Auth**, rate limiting, request timeouts.
   - *DoD:* Enforces HTTP `401`/`429` cleanly.
-- [ ] **T-08.4 [P0]** Build full `bitos-ai` CLI (`clap`) covering `info`, `tokenizer`, `data`, `train`, `eval`, `quantize`, `chat`, `serve`, `nostr`, `worker`, `agent`.
+- [x] **T-08.4 [P0]** Build full `bitos-ai` CLI (`clap`) covering `info`, `tokenizer`, `data`, `train`, `eval`, `quantize`, `chat`, `serve`, `nostr`, `worker`, `agent`.
   - *DoD:* Every subcommand supports `--help`, `--config`, flag overrides, and `BITOS_AI_*` env vars.
 - [ ] **T-08.5 [P1]** Build interactive terminal chat client (`--mode local | remote | nostr`) with streaming and `/clear`, `/model`, `/save`, `/exit`.
   - *DoD:* Smooth interactive streaming across all 3 modes.

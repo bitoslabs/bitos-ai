@@ -20,7 +20,7 @@ candle = ["bitos-ai-backend/candle"]
 burn = ["bitos-ai-backend/burn"]
 q8 = ["bitos-ai-quant/q8"]
 q4 = ["bitos-ai-quant/q4"]
-http = ["bitos-ai-api/http"]
+http = ["bitos-ai-api/http", "dep:tokio"]
 ws = ["bitos-ai-api/ws"]
 nostr = ["bitos-ai-net/nostr"]
 nostr-payments = ["bitos-ai-net/nostr-payments"]
@@ -31,6 +31,8 @@ parquet = ["bitos-ai-data/parquet"]
 
 [dependencies]
 anyhow.workspace = true
+clap.workspace = true
+tokio = { workspace = true, optional = true }
 bitos-ai-core.workspace = true
 bitos-ai-backend.workspace = true
 bitos-ai-tokenizer.workspace = true
