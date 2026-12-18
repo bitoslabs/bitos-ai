@@ -7,6 +7,9 @@ pub mod dedup;
 pub mod error;
 pub mod ingest;
 pub mod loader;
+pub mod nostr_corpus;
+#[cfg(feature = "parquet")]
+pub mod parquet;
 pub mod shard;
 
 pub use clean::{
@@ -17,6 +20,12 @@ pub use dedup::{DedupStats, Deduplicator};
 pub use error::{DataError, DataResult};
 pub use ingest::{DEFAULT_CODE_AND_DOC_EXTENSIONS, DirStream, JsonlStream, TextRecord, TxtStream};
 pub use loader::{Batch, DataLoader, DataLoaderConfig, DatasetSplit};
+pub use nostr_corpus::{
+    CorpusCollectStats, KIND_CONTACT_LIST, KIND_LONG_FORM_ARTICLE, KIND_SHORT_NOTE,
+    KIND_ZAP_RECEIPT, NostrCorpusCollector, NostrNoteRecord, WebOfTrustGraph, WotConfig,
+};
+#[cfg(feature = "parquet")]
+pub use parquet::{ParquetStream, write_uncompressed_text_parquet};
 pub use shard::{MmapShard, ShardMeta, ShardWriter};
 
 /// Source of raw text corpora for pre-training or SFT.

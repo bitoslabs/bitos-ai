@@ -113,13 +113,13 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 - [x] **T-05.1 [P0]** Streaming ingestion connectors for `.txt`, `.jsonl`, Markdown, and code repositories.
   - *DoD:* Streams multi-GB files with constant memory.
-- [ ] **T-05.2 [P1]** Parquet reader (`--features parquet`) and live Nostr Relay corpus collector.
+- [x] **T-05.2 [P1]** Parquet reader (`--features parquet`) and live Nostr Relay corpus collector.
   - *DoD:* Ingests Parquet datasets and public Nostr notes into unified records.
 - [x] **T-05.3 [P1]** Text cleaning & quality filters (Unicode NFC, HTML/noise stripping, length bounds, EN/TH/LO language ID).
   - *DoD:* Outputs kept/filtered statistics report.
 - [x] **T-05.4 [P1]** Exact (SHA-256) and fuzzy (**MinHash LSH**) deduplication.
   - *DoD:* Eliminates duplicate and near-duplicate documents (`>85%` similarity).
-- [ ] **T-05.5 [P1]** Nostr **Web of Trust (WoT)** anti-spam filter.
+- [x] **T-05.5 [P1]** Nostr **Web of Trust (WoT)** anti-spam filter.
   - *DoD:* Retains only notes from trusted follow-graph / Zap-verified pubkeys.
 - [x] **T-05.6 [P0]** Pre-tokenizer & `mmap` binary shard writer/reader (`.bin` with provenance + SHA-256 header).
   - *DoD:* Zero-copy shard reads via `memmap2`.
