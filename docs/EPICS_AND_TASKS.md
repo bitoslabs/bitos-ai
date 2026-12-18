@@ -202,11 +202,11 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Maintains resilient connections across multiple relays.
 - [x] **T-09.2 [P0]** Implement **NIP-90 Data Vending Machine (DVM)** provider & client (`kind: 5050` request, `kind: 7000` streaming feedback, `kind: 6050` result).
   - *DoD:* Two machines exchange AI prompts and streaming responses over public relays.
-- [ ] **T-09.3 [P1]** Implement **NIP-44 End-to-End Encryption** for private AI jobs.
+- [x] **T-09.3 [P1]** Implement **NIP-44 End-to-End Encryption** for private AI jobs.
   - *DoD:* Relays only see ciphertext; only client and target provider can decrypt.
-- [ ] **T-09.4 [P1]** Implement **Node Discovery & Capability Registry** (replaceable events publishing model, quantization, VRAM, price, P2P ticket, status).
+- [x] **T-09.4 [P1]** Implement **Node Discovery & Capability Registry** (replaceable events publishing model, quantization, VRAM, price, P2P ticket, status).
   - *DoD:* Clients discover active providers dynamically from relays.
-- [ ] **T-09.5 [P1]** Integrate **Blossom (BUD-01)** content-addressed storage for `.safetensors` weights, LoRA adapters, and dataset shards.
+- [x] **T-09.5 [P1]** Integrate **Blossom (BUD-01)** content-addressed storage for `.safetensors` weights, LoRA adapters, and dataset shards.
   - *DoD:* Nodes download blobs by SHA-256 hash referenced in Nostr events and verify integrity.
 - [ ] **T-09.6 [P2]** Implement anti-spam & payments: **NIP-13** PoW gate, **NIP-57** Lightning Zaps, **NIP-60/61** Cashu Ecash pay-per-token, and **NIP-32** Reputation labeling.
   - *DoD:* Providers gate execution on configurable PoW or instant Lightning/Cashu payment.

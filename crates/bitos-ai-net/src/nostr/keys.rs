@@ -215,6 +215,12 @@ impl NostrKeypair {
         decode_bech32("npub", npub)
     }
 
+    /// 32-byte secret key material (internal crate use for NIP-44 E2EE key agreement).
+    #[must_use]
+    pub(crate) const fn secret_bytes(&self) -> &[u8; 32] {
+        &self.secret_key
+    }
+
     /// 32-byte public key as [`NodeId`].
     #[must_use]
     pub const fn node_id(&self) -> NodeId {

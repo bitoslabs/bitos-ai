@@ -2,14 +2,30 @@
 //! node discovery, Blossom, and Lightning/Cashu payments (EPIC-09).
 
 #[cfg(feature = "nostr")]
+pub mod blossom;
+#[cfg(feature = "nostr")]
+pub mod discovery;
+#[cfg(feature = "nostr")]
 pub mod dvm;
 #[cfg(feature = "nostr")]
 pub mod event;
 #[cfg(feature = "nostr")]
 pub mod keys;
 #[cfg(feature = "nostr")]
+pub mod nip44;
+#[cfg(feature = "nostr")]
 pub mod relay_pool;
 
+#[cfg(feature = "nostr")]
+pub use blossom::{
+    BlobDescriptor, BlossomClient, BlossomTransport, HttpBlossomTransport, InMemoryBlossomStore,
+    KIND_BLOSSOM_BLOB_REF, sha256_hex,
+};
+#[cfg(feature = "nostr")]
+pub use discovery::{
+    CapabilityQuery, CapabilityRegistry, KIND_NODE_CAPABILITY, NODE_CAPABILITY_D_TAG,
+    NodeCapability, NodeStatus,
+};
 #[cfg(feature = "nostr")]
 pub use dvm::{
     DvmClient, DvmFeedback, DvmProvider, DvmResult, DvmTextRequest, KIND_DVM_JOB_FEEDBACK,
@@ -19,6 +35,10 @@ pub use dvm::{
 pub use event::{NostrEvent, NostrFilter};
 #[cfg(feature = "nostr")]
 pub use keys::NostrKeypair;
+#[cfg(feature = "nostr")]
+pub use nip44::{
+    NIP44_VERSION, Nip44Cipher, calc_padded_len, derive_conversation_key, x25519, x25519_pubkey,
+};
 #[cfg(feature = "nostr")]
 pub use relay_pool::{
     EventDeduplicator, InMemoryRelayBus, ReconnectPolicy, RelayPool, RelayStatus, RelayTransport,
@@ -154,5 +174,169 @@ mod tests {
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].request_id, req_id);
         assert_eq!(results[0].output_text, expected_output);
+    }
+
+    #[test]
+    fn nip44_x25519_e2ee_matches_rfc7748_and_protects_private_ai_prompts() {
+        // 1. Official RFC 7748 Section 6.1 X25519 Diffie-Hellman test vector.
+        let alice_priv: [u8; 32] = [
+            0x77, 0x07, 0x6d, 0x0a, 0x73, 0x18, 0xa5, 0x7d, 0x3c, 0x16, 0xc1, 0x72, 0x51, 0xb2,
+            0x66, 0x45, 0xdf, 0x4c, 0x2f, 0x87, 0xeb, 0xc0, 0x99, 0x2a, 0xb1, 0x77, 0xfb, 0xa5,
+            0x1d, 0xb9, 0x2c, 0x2a,
+        ];
+        let bob_pub: [u8; 32] = [
+            0xde, 0x9e, 0xdb, 0x7d, 0x7b, 0x7d, 0xc1, 0xb4, 0xd3, 0x5b, 0x61, 0xc2, 0xec, 0xe4,
+            0x35, 0x37, 0x3f, 0x83, 0x43, 0xc8, 0x5b, 0x78, 0x67, 0x4d, 0xad, 0xfc, 0x7e, 0x14,
+            0x6f, 0x88, 0x2b, 0x4f,
+        ];
+        let expected_shared: [u8; 32] = [
+            0x4a, 0x5d, 0x9d, 0x5b, 0xa4, 0xce, 0x2d, 0xe1, 0x72, 0x8e, 0x3b, 0xf4, 0x80, 0x35,
+            0x0f, 0x25, 0xe0, 0x7e, 0x21, 0xc9, 0x47, 0xd1, 0x9e, 0x33, 0x76, 0xf0, 0x9b, 0x3c,
+            0x1e, 0x16, 0x17, 0x42,
+        ];
+        assert_eq!(x25519(&alice_priv, &bob_pub), expected_shared);
+
+        // 2. End-to-end encrypted private multilingual prompt between client & provider.
+        let client = NostrKeypair::generate_seeded(11);
+        let provider = NostrKeypair::generate_seeded(22);
+        let eavesdropper = NostrKeypair::generate_seeded(33);
+
+        let client_cipher = Nip44Cipher::between(&client, &x25519_pubkey(&provider));
+        let provider_cipher = Nip44Cipher::between(&provider, &x25519_pubkey(&client));
+        let attacker_cipher = Nip44Cipher::between(&eavesdropper, &x25519_pubkey(&client));
+
+        let secret_prompt = "ความลับ: ສະບາຍດີ Private medical diagnosis";
+        let nonce = [0x42u8; 32];
+        let ciphertext = client_cipher
+            .encrypt_with_nonce(secret_prompt, &nonce)
+            .unwrap();
+
+        // Relay only sees opaque Base64 ciphertext.
+        assert!(!ciphertext.contains("Private"));
+        assert!(!ciphertext.contains("ສະບາຍດີ"));
+
+        // Target provider decrypts losslessly.
+        assert_eq!(provider_cipher.decrypt(&ciphertext).unwrap(), secret_prompt);
+
+        // Eavesdropper cannot decrypt (HMAC failure).
+        assert!(attacker_cipher.decrypt(&ciphertext).is_err());
+
+        // Tampered ciphertext fails HMAC verification.
+        let mut tampered = ciphertext.into_bytes();
+        let last_non_pad = tampered.len() - 4;
+        tampered[last_non_pad] = if tampered[last_non_pad] == b'A' {
+            b'B'
+        } else {
+            b'A'
+        };
+        let tampered_str = String::from_utf8(tampered).unwrap();
+        assert!(provider_cipher.decrypt(&tampered_str).is_err());
+    }
+
+    #[test]
+    fn capability_registry_discovers_and_ranks_active_providers() {
+        let bus = InMemoryRelayBus::new();
+        let relays = vec!["wss://relay.bitos.local".to_owned()];
+
+        let pi_keys = NostrKeypair::generate_seeded(301);
+        let gpu_keys = NostrKeypair::generate_seeded(302);
+        let offline_keys = NostrKeypair::generate_seeded(303);
+
+        let publisher =
+            CapabilityRegistry::new(RelayPool::new(relays.clone(), bus.clone()).unwrap());
+        let client = CapabilityRegistry::new(RelayPool::new(relays, bus).unwrap());
+
+        publisher
+            .publish(
+                &pi_keys,
+                &NodeCapability {
+                    node_pubkey: pi_keys.pubkey_hex(),
+                    models: vec!["bitos-nano-q4".to_owned()],
+                    quantizations: vec!["Q4_0".to_owned()],
+                    vram_mb: 0,
+                    ram_mb: 8_192,
+                    price_msats_per_1k_tokens: 10,
+                    p2p_ticket: Some("quic://pi-node".to_owned()),
+                    x25519_pubkey_hex: None,
+                    status: NodeStatus::IdleOnly,
+                    updated_at: 0,
+                },
+            )
+            .unwrap();
+        publisher
+            .publish(
+                &gpu_keys,
+                &NodeCapability {
+                    node_pubkey: gpu_keys.pubkey_hex(),
+                    models: vec!["bitos-nano-q4".to_owned(), "qwen2.5-7b".to_owned()],
+                    quantizations: vec!["Q8_0".to_owned(), "Q4_0".to_owned()],
+                    vram_mb: 24_576,
+                    ram_mb: 65_536,
+                    price_msats_per_1k_tokens: 50,
+                    p2p_ticket: Some("quic://gpu-node".to_owned()),
+                    x25519_pubkey_hex: None,
+                    status: NodeStatus::Online,
+                    updated_at: 0,
+                },
+            )
+            .unwrap();
+        publisher
+            .publish(
+                &offline_keys,
+                &NodeCapability {
+                    node_pubkey: offline_keys.pubkey_hex(),
+                    models: vec!["bitos-nano-q4".to_owned()],
+                    quantizations: vec!["Q4_0".to_owned()],
+                    vram_mb: 8_192,
+                    ram_mb: 16_384,
+                    price_msats_per_1k_tokens: 0,
+                    p2p_ticket: None,
+                    x25519_pubkey_hex: None,
+                    status: NodeStatus::Offline,
+                    updated_at: 0,
+                },
+            )
+            .unwrap();
+
+        let query = CapabilityQuery {
+            model: Some("bitos-nano-q4".to_owned()),
+            quantization: Some("Q4_0".to_owned()),
+            max_price_msats: Some(100),
+            min_vram_mb: None,
+            only_available: true,
+        };
+        let providers = client.discover(&query).unwrap();
+        assert_eq!(providers.len(), 2);
+        // Cheapest available provider (Pi IdleOnly @ 10 msats) ranks first.
+        assert_eq!(providers[0].node_pubkey, pi_keys.pubkey_hex());
+        assert_eq!(providers[1].node_pubkey, gpu_keys.pubkey_hex());
+    }
+
+    #[test]
+    fn blossom_downloads_by_nostr_sha256_ref_and_rejects_corruption() {
+        let store = InMemoryBlossomStore::new("http://blossom.bitos.local");
+        let client = BlossomClient::new(store.clone());
+        let publisher_keys = NostrKeypair::generate_seeded(404);
+
+        let fake_safetensors = b"SAFETENSORS_WEIGHTS_PAYLOAD_BITOS_V1_LAO_THAI_EN";
+        let desc = client
+            .upload(fake_safetensors, "application/octet-stream")
+            .unwrap();
+        assert_eq!(desc.sha256, sha256_hex(fake_safetensors));
+
+        // Publish Nostr event referencing the blob strictly by SHA-256 (ADR-004).
+        let ref_event = desc
+            .to_nostr_ref_event(&publisher_keys, "bitos-nano-v1.safetensors")
+            .unwrap();
+        let parsed_desc = BlobDescriptor::from_nostr_ref_event(&ref_event).unwrap();
+        assert_eq!(parsed_desc.sha256, desc.sha256);
+
+        // Verified download succeeds and matches byte-for-byte.
+        let downloaded = client.download_verified(&parsed_desc.sha256).unwrap();
+        assert_eq!(downloaded, fake_safetensors);
+
+        // Corrupt 1 byte in Blossom storage -> integrity verification must reject it.
+        store.corrupt_blob_for_test(&parsed_desc.sha256);
+        assert!(client.download_verified(&parsed_desc.sha256).is_err());
     }
 }
