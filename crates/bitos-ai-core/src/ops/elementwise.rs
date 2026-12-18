@@ -184,6 +184,23 @@ impl Tensor {
         unary_f32(self, "neg", |x| -x)
     }
 
+    /// Element-wise numerically stable logistic sigmoid (`1 / (1 + e^-x)`).
+    pub fn sigmoid(&self) -> CoreResult<Self> {
+        unary_f32(self, "sigmoid", |x| {
+            if x >= 0.0 {
+                1.0 / (1.0 + (-x).exp())
+            } else {
+                let e = x.exp();
+                e / (1.0 + e)
+            }
+        })
+    }
+
+    /// Element-wise hyperbolic tangent (`tanh(x)`).
+    pub fn tanh(&self) -> CoreResult<Self> {
+        unary_f32(self, "tanh", f32::tanh)
+    }
+
     /// Element-wise clamp restricting values to `[min, max]`.
     pub fn clamp(&self, min: f32, max: f32) -> CoreResult<Self> {
         if min.is_nan() || max.is_nan() || min > max {
