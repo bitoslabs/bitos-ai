@@ -2,9 +2,13 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod byte_codec;
 pub mod error;
+pub mod pre_tokenizer;
 
+pub use byte_codec::{BASE_BYTE_VOCAB_SIZE, ByteLevelTokenizer};
 pub use error::{TokenizerError, TokenizerResult};
+pub use pre_tokenizer::PreTokenizer;
 
 /// Special control tokens for chat and sequence boundaries.
 pub struct SpecialTokens;

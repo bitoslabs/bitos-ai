@@ -533,78 +533,6 @@ impl Var {
         ))
     }
 
-    /// Differentiable logistic sigmoid (`1 / (1 + e^-x)`).
-    pub fn sigmoid(&self) -> CoreResult<Self> {
-        let out = self.inner.data.sigmoid()?;
-        Ok(Self::from_op(
-            out,
-            self.requires_grad(),
-            Op::Sigmoid(self.clone()),
-        ))
-    }
-
-    /// Differentiable hyperbolic tangent (`tanh(x)`).
-    pub fn tanh(&self) -> CoreResult<Self> {
-        let out = self.inner.data.tanh()?;
-        Ok(Self::from_op(
-            out,
-            self.requires_grad(),
-            Op::Tanh(self.clone()),
-        ))
-    }
-
-    /// Differentiable embedding table row lookup (`weight[indices]`).
-    ///
-    /// `weight` must have shape `[vocab_size, embed_dim]`. Output has shape `[...index_shape, embed_dim]`.
-    pub fn embedding_lookup(
-        weight: &Self,
-        indices: &[usize],
-        index_shape: impl Into<Shape>,
-    ) -> CoreResult<Self> {
-        if weight.data().rank() != 2 {
-            return Err(CoreError::RankMismatch {
-                expected: 2,
-                actual: weight.data().rank(),
-            });
-        }
-        let index_shape = index_shape.into();
-        let expected_indices = index_shape.numel()?;
-        if indices.len() != expected_indices {
-            return Err(CoreError::DataLengthMismatch {
-                expected: expected_indices,
-                actual: indices.len(),
-            });
-        }
-        let vocab_size = weight.dims()[0];
-        let embed_dim = weight.dims()[1];
-        let w_c = weight.data().contiguous()?;
-        let w_data = w_c.as_f32_slice()?;
-
-        let mut out_data = Vec::with_capacity(indices.len() * embed_dim);
-        for &idx in indices {
-            if idx >= vocab_size {
-                return Err(CoreError::IndexOutOfBounds {
-                    index: idx,
-                    len: vocab_size,
-                });
-            }
-            let row = &w_data[idx * embed_dim..(idx + 1) * embed_dim];
-            out_data.extend_from_slice(row);
-        }
-
-        let mut out_dims = index_shape.dims().to_vec();
-        out_dims.push(embed_dim);
-        let out = Tensor::from_storage(Shape::new(out_dims), TensorStorage::from_f32_vec(out_data))?;
-        Ok(Self::from_op(
-            out,
-            weight.requires_grad(),
-            Op::EmbeddingLookup {
-                weight: weight.clone(),
-                indices: indices.to_vec(),
-            },
-        ))
-    }
-
     /// Differentiable scalar addition (`x + val`).
     pub fn add_scalar(&self, val: f32) -> CoreResult<Self> {
         let out = self.inner.data.add_scalar(val)?;
@@ -1049,28 +977,6 @@ fn propagate_node(node: &Var, g: &Tensor, store: &mut GradStore) -> CoreResult<(
                 }
                 let grad_tensor =
                     Tensor::from_storage(weight.shape().clone(), TensorStorage::from_f32_vec(dw))?;
-                store.accumulate(weight.id(), grad_tensor)?;
-            }
-            Ok(())
-        }
-        Op::EmbeddingLookup { weight, indices } => {
-            if weight.requires_grad() {
-                let vocab_size = weight.dims()[0];
-                let embed_dim = weight.dims()[1];
-                let g_c = g.contiguous()?;
-                let g_data = g_c.as_f32_slice()?;
-                let mut dw = vec![0.0f32; vocab_size * embed_dim];
-                for (pos, &idx) in indices.iter().enumerate() {
-                    let g_row = &g_data[pos * embed_dim..(pos + 1) * embed_dim];
-                    let w_row = &mut dw[idx * embed_dim..(idx + 1) * embed_dim];
-                    for (acc, &gv) in w_row.iter_mut().zip(g_row.iter()) {
-                        *acc += gv;
-                    }
-                }
-                let grad_tensor = Tensor::from_storage(
-                    weight.shape().clone(),
-                    TensorStorage::from_f32_vec(dw),
-                )?;
                 store.accumulate(weight.id(), grad_tensor)?;
             }
             Ok(())
