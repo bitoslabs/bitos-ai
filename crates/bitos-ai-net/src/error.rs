@@ -2,6 +2,7 @@
 
 use bitos_ai_core::CoreError;
 use bitos_ai_infer::InferError;
+use bitos_ai_model::ModelError;
 use bitos_ai_train::TrainError;
 use thiserror::Error;
 
@@ -46,6 +47,10 @@ pub enum NetError {
     /// Underlying inference error.
     #[error(transparent)]
     Infer(#[from] InferError),
+
+    /// Underlying model error.
+    #[error(transparent)]
+    Model(#[from] ModelError),
 
     /// Underlying training error.
     #[error(transparent)]

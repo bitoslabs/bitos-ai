@@ -226,9 +226,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - Startup micro-benchmark advertising compute score so workloads scale proportionally across GPUs, laptops, and Pis.
   - Graceful pause/drain when the user's machine becomes busy.
   - *DoD:* Volunteer node joins a cluster, auto-pauses under host load, and hands off work without dropping requests.
-- [ ] **T-10.3 [P1]** **QUIC P2P Data Plane** (`iroh` / `quinn`) with NAT hole punching, relay fallback, TLS 1.3, and Nostr-based signaling.
+- [x] **T-10.3 [P1]** **QUIC P2P Data Plane** (`iroh` / `quinn`) with NAT hole punching, relay fallback, TLS 1.3, and Nostr-based signaling.
   - *DoD:* Two peers behind separate NATs stream binary tensor payloads directly.
-- [ ] **T-10.4 [P1]** **Distributed Inference (Pipeline Parallelism)**: split Transformer layers across weighted nodes with compressed (`INT8`/`FP16`) activations.
+- [x] **T-10.4 [P1]** **Distributed Inference (Pipeline Parallelism)**: split Transformer layers across weighted nodes with compressed (`INT8`/`FP16`) activations.
   - *DoD:* 2+ nodes running split layers match single-node inference output.
 - [ ] **T-10.5 [P2]** **DiLoCo Distributed Training** (local AdamW for $H$ steps → compressed pseudo-gradient sync via QUIC/Blossom + Nostr → outer Nesterov Momentum) and **LoRA Swarm Merging** (Linear/TIES/DARE).
   - *DoD:* 2–4 internet workers collaboratively reduce validation loss and merge community LoRA adapters.
