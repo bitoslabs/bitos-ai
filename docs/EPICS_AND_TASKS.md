@@ -198,9 +198,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 **Goal:** Decentralized identity, discovery, private job execution, blob storage, and Lightning/Cashu micropayments on Nostr.
 
-- [ ] **T-09.1 [P0]** Implement Nostr key management (`npub`/`nsec` keystore) and multi-relay pool (NIP-01) with auto-reconnect and event deduplication.
+- [x] **T-09.1 [P0]** Implement Nostr key management (`npub`/`nsec` keystore) and multi-relay pool (NIP-01) with auto-reconnect and event deduplication.
   - *DoD:* Maintains resilient connections across multiple relays.
-- [ ] **T-09.2 [P0]** Implement **NIP-90 Data Vending Machine (DVM)** provider & client (`kind: 5050` request, `kind: 7000` streaming feedback, `kind: 6050` result).
+- [x] **T-09.2 [P0]** Implement **NIP-90 Data Vending Machine (DVM)** provider & client (`kind: 5050` request, `kind: 7000` streaming feedback, `kind: 6050` result).
   - *DoD:* Two machines exchange AI prompts and streaming responses over public relays.
 - [ ] **T-09.3 [P1]** Implement **NIP-44 End-to-End Encryption** for private AI jobs.
   - *DoD:* Relays only see ciphertext; only client and target provider can decrypt.

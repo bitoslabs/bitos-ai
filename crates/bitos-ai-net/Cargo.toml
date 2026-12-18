@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = ["nostr", "lan-mdns", "idle-guard"]
-nostr = []
+nostr = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:tokio"]
 nostr-payments = ["nostr"]
 p2p-quic = []
 lan-mdns = []
@@ -18,6 +18,15 @@ bitos-ai-core.workspace = true
 bitos-ai-infer.workspace = true
 bitos-ai-train.workspace = true
 thiserror.workspace = true
+
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+
+[dev-dependencies]
+bitos-ai-model.workspace = true
+bitos-ai-tokenizer.workspace = true
 
 [lints]
 workspace = true

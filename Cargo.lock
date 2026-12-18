@@ -208,8 +208,14 @@ version = "0.1.0"
 dependencies = [
  "bitos-ai-core",
  "bitos-ai-infer",
+ "bitos-ai-model",
+ "bitos-ai-tokenizer",
  "bitos-ai-train",
+ "serde",
+ "serde_json",
+ "sha2",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]
