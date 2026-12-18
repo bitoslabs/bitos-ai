@@ -77,7 +77,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Single-core encode throughput `> 5 MB/s`.
 - [x] **T-03.4 [P0]** Implement special tokens & Chat Template engine (`<|bos|>`, `<|eos|>`, `<|pad|>`, `<|system|>`, `<|user|>`, `<|assistant|>`, `<|tool|>`).
   - *DoD:* Produces token IDs and assistant-only loss masks from `Vec<ChatMessage>`.
-- [ ] **T-03.5 [P1]** Implement native serialization (`vocab.json` / binary) and HuggingFace `tokenizer.json` importer.
+- [x] **T-03.5 [P1]** Implement native serialization (`vocab.json` / binary) and HuggingFace `tokenizer.json` importer.
   - *DoD:* Loads both native and HuggingFace tokenizers seamlessly.
 
 ---

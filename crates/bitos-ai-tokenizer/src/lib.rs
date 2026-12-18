@@ -7,6 +7,7 @@ pub mod bpe_trainer;
 pub mod byte_codec;
 pub mod chat_template;
 pub mod error;
+pub mod io;
 pub mod pre_tokenizer;
 
 pub use bpe::BpeTokenizer;

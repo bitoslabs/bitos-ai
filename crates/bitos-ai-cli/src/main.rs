@@ -121,10 +121,9 @@ fn run_tokenizer_train(
         tok.merges().len()
     );
     if let Some(out_path) = output {
-        println!(
-            "Serialization to {} will be enabled in T-03.5.",
-            out_path.display()
-        );
+        tok.save_json(out_path)
+            .with_context(|| format!("failed to save tokenizer to {}", out_path.display()))?;
+        println!("Saved tokenizer to {}", out_path.display());
     }
     Ok(())
 }
