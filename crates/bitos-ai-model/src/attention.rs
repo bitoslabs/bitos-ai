@@ -4,6 +4,7 @@ use bitos_ai_core::nn::Linear;
 use bitos_ai_core::{Shape, Tensor, TensorStorage, Var};
 
 use crate::error::{ModelError, ModelResult};
+use crate::kv_cache::LayerKvCache;
 use crate::rope::RotaryEmbedding;
 
 /// Build an additive causal attention mask of shape `[1, 1, q_len, k_len]`.
@@ -98,6 +99,17 @@ impl CausalSelfAttention {
 
     /// Forward pass for input `x` of shape `[B, T, d_model]` with RoPE and strict causal masking.
     pub fn forward(&self, x: &Var, rope: &RotaryEmbedding, pos_offset: usize) -> ModelResult<Var> {
+        self.forward_with_cache(x, rope, pos_offset, None)
+    }
+
+    /// Forward pass with optional per-layer [`LayerKvCache`] for fast autoregressive decoding.
+    pub fn forward_with_cache(
+        &self,
+        x: &Var,
+        rope: &RotaryEmbedding,
+        pos_offset: usize,
+        cache: Option<&mut LayerKvCache>,
+    ) -> ModelResult<Var> {
         if x.data().rank() != 3 {
             return Err(ModelError::InvalidConfig(format!(
                 "CausalSelfAttention expects 3-D input [B, T, D], got {:?}",
@@ -131,9 +143,18 @@ impl CausalSelfAttention {
             .reshape([batch, seq_len, self.n_kv_heads, self.head_dim])?
             .transpose(1, 2)?;
 
-        // Apply RoPE to Q and K.
+        // Apply RoPE to Q and K at `pos_offset`.
         let q = rope.apply(&q, pos_offset)?;
         let k = rope.apply(&k, pos_offset)?;
+
+        // Append to KV-Cache if provided (inference mode).
+        let (k, v) = if let Some(kv_cache) = cache {
+            let (k_all, v_all) = kv_cache.append(k.data(), v.data())?;
+            (Var::constant(k_all), Var::constant(v_all))
+        } else {
+            (k, v)
+        };
+        let total_k = k.dims()[2];
 
         // Expand KV heads for GQA (`n_heads / n_kv_heads` repeats; zero-copy when MHA).
         let repeat_factor = self.n_heads / self.n_kv_heads;
@@ -146,7 +167,7 @@ impl CausalSelfAttention {
         let mut scores = q.matmul(&kt)?.mul_scalar(scale)?;
 
         if seq_len > 1 {
-            let mask = causal_mask(seq_len, seq_len, pos_offset)?;
+            let mask = causal_mask(seq_len, total_k, pos_offset)?;
             scores = scores.add(&Var::constant(mask))?;
         }
 

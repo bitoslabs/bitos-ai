@@ -90,11 +90,11 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Passes relative-position invariance tests across variable context lengths.
 - [x] **T-04.2 [P0]** Implement Causal Multi-Head Attention & **Grouped-Query Attention (GQA)**.
   - *DoD:* Supports `n_kv_heads <= n_heads` with strict causal masking.
-- [ ] **T-04.3 [P0]** Implement **SwiGLU FFN**, Pre-Norm (`RMSNorm`), and residual connections.
+- [x] **T-04.3 [P0]** Implement **SwiGLU FFN**, Pre-Norm (`RMSNorm`), and residual connections.
   - *DoD:* Full block forward + backward passes with stable gradient norms.
-- [ ] **T-04.4 [P0]** Assemble `TransformerLM` with presets (`Nano` ~15M, `Small` ~125M, `Base` ~500M, `Large` ~1B+) and scaled weight init.
+- [x] **T-04.4 [P0]** Assemble `TransformerLM` with presets (`Nano` ~15M, `Small` ~125M, `Base` ~500M, `Large` ~1B+) and scaled weight init.
   - *DoD:* Verified parameter counts and logits shape `[B, T, vocab_size]`.
-- [ ] **T-04.5 [P0]** Implement per-layer **KV-Cache** for fast autoregressive decoding.
+- [x] **T-04.5 [P0]** Implement per-layer **KV-Cache** for fast autoregressive decoding.
   - *DoD:* Cached generation matches full-context uncached output within float tolerance.
 - [ ] **T-04.6 [P0]** Implement **`safetensors`** save/load with zero-copy `mmap` AND **External Model Loader** (Llama / Gemma / Qwen weight mapping + `GGUF` reader).
   - *DoD:* Loads external open-weights checkpoints without requiring training from scratch first.
