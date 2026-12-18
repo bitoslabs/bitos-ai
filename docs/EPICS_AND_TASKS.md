@@ -132,11 +132,11 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 **Goal:** Full training lifecycle (Pretrain → SFT → DPO → LoRA) paired with rigorous multi-dimensional benchmarks.
 
-- [ ] **T-06.1 [P0]** Implement **AdamW** optimizer and global gradient norm clipping with checkpoint state save/resume.
+- [x] **T-06.1 [P0]** Implement **AdamW** optimizer and global gradient norm clipping with checkpoint state save/resume.
   - *DoD:* Optimizer state resumes identically across restarts.
-- [ ] **T-06.2 [P0]** Implement LR schedulers (Linear Warmup + Cosine Decay + Constant/Step).
+- [x] **T-06.2 [P0]** Implement LR schedulers (Linear Warmup + Cosine Decay + Constant/Step).
   - *DoD:* Verified LR curve across steps and resume points.
-- [ ] **T-06.3 [P0]** Implement **Stage 1: Pre-Training Loop** (next-token prediction, gradient accumulation, validation perplexity, auto-checkpoint).
+- [x] **T-06.3 [P0]** Implement **Stage 1: Pre-Training Loop** (next-token prediction, gradient accumulation, validation perplexity, auto-checkpoint).
   - *DoD:* `Nano` model trains locally with decreasing validation loss and coherent generation.
 - [ ] **T-06.4 [P1]** Implement **Stage 2: SFT (Supervised Fine-Tuning)** with assistant-only loss masking.
   - *DoD:* Loss is computed strictly on `<|assistant|>` response tokens.
