@@ -158,9 +158,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 **Goal:** Fast, low-memory, real-time generation for Raspberry Pi, laptops, and GPU servers.
 
-- [ ] **T-07.1 [P0]** Implement autoregressive generation engine (Prefill + Decode with KV-Cache, stop strings, `max_new_tokens`).
+- [x] **T-07.1 [P0]** Implement autoregressive generation engine (Prefill + Decode with KV-Cache, stop strings, `max_new_tokens`).
   - *DoD:* Generates tokens end-to-end and terminates accurately on `<|eos|>` or custom stop sequences.
-- [ ] **T-07.2 [P0]** Implement sampling pipeline: Greedy, Temperature, Top-K, Top-P, Min-P, Repetition/Frequency/Presence penalties, seeded RNG.
+- [x] **T-07.2 [P0]** Implement sampling pipeline: Greedy, Temperature, Top-K, Top-P, Min-P, Repetition/Frequency/Presence penalties, seeded RNG.
   - *DoD:* Identical seeds yield deterministic outputs.
 - [ ] **T-07.3 [P0]** Implement async token streaming (`tokio` / `futures::Stream`) with UTF-8 multi-byte buffering.
   - *DoD:* Streams Thai text and emoji cleanly without split UTF-8 bytes.
