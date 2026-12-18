@@ -58,7 +58,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Numerical gradient checker validates every backward op.
 - [x] **T-02.6 [P0]** Implement neural primitives: `Linear`, `Embedding`, `RMSNorm`, `LayerNorm`, `SiLU`, `GeLU`, `Dropout`, `CrossEntropyLoss`.
   - *DoD:* A 2-layer MLP trains on synthetic data and converges to near-zero loss.
-- [ ] **T-02.7 [P1]** Implement Apple Metal GPU backend (`--features metal`) for Apple Silicon Macs.
+- [x] **T-02.7 [P1]** Implement Apple Metal GPU backend (`--features metal`) for Apple Silicon Macs.
   - *DoD:* Metal MatMul, Softmax, and RMSNorm achieve `>= 5x` speedup over CPU.
 - [ ] **T-02.8 [P2]** Implement NVIDIA CUDA (`--features cuda`) and `wgpu` (`--features wgpu`) backends.
   - *DoD:* Passes the same core tensor test suite as `CpuBackend`.

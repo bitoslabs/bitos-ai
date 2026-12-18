@@ -6,8 +6,12 @@
 pub mod cpu;
 #[cfg(feature = "cpu")]
 pub mod matmul;
+#[cfg(feature = "metal")]
+pub mod metal;
 
 pub use bitos_ai_core::{Backend, BackendError, BackendResult};
 
 #[cfg(feature = "cpu")]
 pub use cpu::CpuBackend;
+#[cfg(feature = "metal")]
+pub use metal::MetalBackend;
