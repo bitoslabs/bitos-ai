@@ -115,9 +115,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Streams multi-GB files with constant memory.
 - [ ] **T-05.2 [P1]** Parquet reader (`--features parquet`) and live Nostr Relay corpus collector.
   - *DoD:* Ingests Parquet datasets and public Nostr notes into unified records.
-- [ ] **T-05.3 [P1]** Text cleaning & quality filters (Unicode NFC, HTML/noise stripping, length bounds, EN/TH language ID).
+- [x] **T-05.3 [P1]** Text cleaning & quality filters (Unicode NFC, HTML/noise stripping, length bounds, EN/TH/LO language ID).
   - *DoD:* Outputs kept/filtered statistics report.
-- [ ] **T-05.4 [P1]** Exact (SHA-256) and fuzzy (**MinHash LSH**) deduplication.
+- [x] **T-05.4 [P1]** Exact (SHA-256) and fuzzy (**MinHash LSH**) deduplication.
   - *DoD:* Eliminates duplicate and near-duplicate documents (`>85%` similarity).
 - [ ] **T-05.5 [P1]** Nostr **Web of Trust (WoT)** anti-spam filter.
   - *DoD:* Retains only notes from trusted follow-graph / Zap-verified pubkeys.

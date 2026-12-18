@@ -2,11 +2,18 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod clean;
+pub mod dedup;
 pub mod error;
 pub mod ingest;
 pub mod loader;
 pub mod shard;
 
+pub use clean::{
+    CleaningStats, Language, QualityFilterConfig, TextCleaner, detect_language,
+    strip_html_and_normalize,
+};
+pub use dedup::{DedupStats, Deduplicator};
 pub use error::{DataError, DataResult};
 pub use ingest::{DEFAULT_CODE_AND_DOC_EXTENSIONS, DirStream, JsonlStream, TextRecord, TxtStream};
 pub use loader::{Batch, DataLoader, DataLoaderConfig, DatasetSplit};
