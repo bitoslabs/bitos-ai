@@ -144,7 +144,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Policy log-prob margin for chosen vs. rejected increases cleanly.
 - [ ] **T-06.6 [P1]** Add Mixed Precision (`BF16`/`F16` + dynamic loss scaling) and activation checkpointing.
   - *DoD:* Cuts training memory ~40–50% without NaNs.
-- [ ] **T-06.7 [P1]** Build **Comprehensive Evaluation Suite** (`bitos-ai eval`):
+- [x] **T-06.7 [P1]** Build **Comprehensive Evaluation Suite** (`bitos-ai eval`):
   - Perplexity (validation shards)
   - Thai / English language benchmarks
   - Instruction-following & Reasoning tasks

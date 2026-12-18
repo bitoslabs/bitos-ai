@@ -9,6 +9,8 @@ repository.workspace = true
 bitos-ai-core.workspace = true
 bitos-ai-model.workspace = true
 bitos-ai-data.workspace = true
+serde.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 
 [lints]

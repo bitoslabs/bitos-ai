@@ -176,6 +176,45 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     )
 }
 
+fn run_eval(args: &cli::EvalArgs) -> Result<()> {
+    use bitos_ai_model::TransformerLM;
+    use bitos_ai_tokenizer::ByteLevelTokenizer;
+    use bitos_ai_train::{EvalSuite, TrainError};
+
+    let tok = ByteLevelTokenizer::new();
+    let cfg = ModelConfig {
+        vocab_size: tok.vocab_size(),
+        d_model: 64,
+        n_layers: 2,
+        n_heads: 4,
+        n_kv_heads: 2,
+        ffn_dim: 128,
+        max_seq_len: 256,
+        rope_theta: 10_000.0,
+        rms_norm_eps: 1e-5,
+        tie_embeddings: true,
+    };
+    let model = TransformerLM::new(cfg, 42).context("failed to initialize eval TransformerLM")?;
+    let suite = EvalSuite::builtin_multilingual();
+    let model_label = args.model.display().to_string();
+
+    let report = suite
+        .run(
+            model_label,
+            &model,
+            |text| {
+                tok.encode(text)
+                    .map(|ids| ids.into_iter().map(|id| id as usize).collect())
+                    .map_err(|err| TrainError::InvalidConfig(err.to_string()))
+            },
+            None,
+        )
+        .context("evaluation suite failed")?;
+
+    println!("{}", report.to_markdown());
+    Ok(())
+}
+
 fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
@@ -218,13 +257,7 @@ fn main() -> Result<()> {
                 args.stage, args.preset, args.max_steps, args.lr, args.diloco
             );
         }
-        Commands::Eval(args) => {
-            println!(
-                "Eval configured (model={}, suite={}). Benchmark suite: T-06.7.",
-                args.model.display(),
-                args.suite
-            );
-        }
+        Commands::Eval(args) => run_eval(args)?,
         Commands::Quantize(args) => {
             println!(
                 "Quantize configured (input={}, output={}, method={:?}). Checkpoint loader: T-04.6.",
