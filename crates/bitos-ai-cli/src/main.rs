@@ -215,6 +215,49 @@ fn run_eval(args: &cli::EvalArgs) -> Result<()> {
     Ok(())
 }
 
+fn run_worker(args: &cli::WorkerArgs) -> Result<()> {
+    println!(
+        "BitOS Intelligence Worker [role={}, layers={}, lan_mdns={}]",
+        args.role, args.layers, args.lan_mdns
+    );
+    #[cfg(feature = "idle-guard")]
+    {
+        use bitos_ai_net::worker::{
+            HostTelemetry, IdleComputeGuard, WorkerGuardConfig, run_startup_compute_benchmark,
+        };
+
+        let bench = run_startup_compute_benchmark(32, 4)
+            .context("startup compute micro-benchmark failed")?;
+        let guard_cfg = WorkerGuardConfig {
+            idle_only: args.idle_only,
+            max_cpu_percent: args.max_cpu,
+            max_ram_mb: args.max_ram,
+            max_temp_celsius: args.max_temp,
+            pause_on_battery: args.pause_on_battery,
+            ..WorkerGuardConfig::default()
+        };
+        let mut guard = IdleComputeGuard::new(guard_cfg);
+        let probe = HostTelemetry {
+            cpu_percent: 10,
+            used_ram_mb: 512,
+            used_vram_mb: 0,
+            temp_celsius: 45,
+            on_battery: false,
+            user_idle_secs: 120,
+        };
+        let status = guard.evaluate(&probe);
+        println!(
+            "Startup micro-benchmark: {:.3} GFLOP/s (compute_score={:.2})",
+            bench.gflops, bench.compute_score
+        );
+        println!(
+            "Idle-Compute Guard: state={:?}, idle_only={}, max_cpu={}%, max_ram={}MB, max_temp={}C",
+            status.state, args.idle_only, args.max_cpu, args.max_ram, args.max_temp
+        );
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     init_tracing();
     let cli = Cli::parse();
@@ -281,18 +324,7 @@ fn main() -> Result<()> {
                 );
             }
         },
-        Commands::Worker(args) => {
-            println!(
-                "Worker configured (role={}, layers={}, lan_mdns={}, idle_only={}, max_cpu={}%, max_ram={}MB, max_temp={}C). Cluster runtime: EPIC-10.",
-                args.role,
-                args.layers,
-                args.lan_mdns,
-                args.idle_only,
-                args.max_cpu,
-                args.max_ram,
-                args.max_temp
-            );
-        }
+        Commands::Worker(args) => run_worker(args)?,
         Commands::Agent(args) => {
             println!(
                 "Agent runtime configured (mode={:?}, tools={}). Runtime: T-11.3.",

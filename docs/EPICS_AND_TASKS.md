@@ -217,11 +217,11 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 **Goal:** Run mini nodes on Raspberry Pi, let users share idle CPU/GPU safely, and scale inference/training across LAN and Internet clusters.
 
-- [ ] **T-10.1 [P1]** **Raspberry Pi ARM64 Edge Build & Local LAN (`mDNS`) Discovery**:
+- [x] **T-10.1 [P1]** **Raspberry Pi ARM64 Edge Build & Local LAN (`mDNS`) Discovery**:
   - Cross-compile static `aarch64-unknown-linux-gnu` / `musl` binary with ARM NEON SIMD + low-RAM `mmap`.
   - Zero-config LAN peer discovery via `mDNS` for home multi-device clusters.
   - *DoD:* Runs quantized `Nano`/`Small` inference on Raspberry Pi 4/5 and auto-discovers LAN peers.
-- [ ] **T-10.2 [P1]** **Volunteer Idle-Compute Mode & Heterogeneous Weighted Scheduler**:
+- [x] **T-10.2 [P1]** **Volunteer Idle-Compute Mode & Heterogeneous Weighted Scheduler**:
   - Host resource monitor (`--idle-only`, `--max-cpu`, `--max-ram`, `--max-vram`, `--max-temp`, `--pause-on-battery`).
   - Startup micro-benchmark advertising compute score so workloads scale proportionally across GPUs, laptops, and Pis.
   - Graceful pause/drain when the user's machine becomes busy.
