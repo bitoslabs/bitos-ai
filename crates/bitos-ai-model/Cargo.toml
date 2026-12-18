@@ -7,3 +7,7 @@ repository.workspace = true
 
 [dependencies]
 bitos-ai-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

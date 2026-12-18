@@ -13,3 +13,7 @@ ws = []
 [dependencies]
 bitos-ai-infer.workspace = true
 bitos-ai-net.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

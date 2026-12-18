@@ -1,5 +1,11 @@
 //! High-performance inference, sampling, streaming, continuous batching, and speculative decoding (EPIC-07).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod error;
+
+pub use error::{InferError, InferResult};
+
 /// Sampling configuration for autoregressive token generation.
 #[derive(Debug, Clone)]
 pub struct SamplingConfig {
@@ -21,5 +27,32 @@ impl Default for SamplingConfig {
             repetition_penalty: 1.1,
             max_new_tokens: 256,
         }
+    }
+}
+
+impl SamplingConfig {
+    /// Validate sampling hyperparameters before starting generation.
+    pub fn validate(&self) -> InferResult<()> {
+        if !self.temperature.is_finite() || self.temperature < 0.0 {
+            return Err(InferError::InvalidSamplingConfig(
+                "temperature must be finite and >= 0.0".into(),
+            ));
+        }
+        if !self.top_p.is_finite() || !(0.0..=1.0).contains(&self.top_p) || self.top_p == 0.0 {
+            return Err(InferError::InvalidSamplingConfig(
+                "top_p must be in (0.0, 1.0]".into(),
+            ));
+        }
+        if !self.min_p.is_finite() || !(0.0..=1.0).contains(&self.min_p) {
+            return Err(InferError::InvalidSamplingConfig(
+                "min_p must be in [0.0, 1.0]".into(),
+            ));
+        }
+        if !self.repetition_penalty.is_finite() || self.repetition_penalty <= 0.0 {
+            return Err(InferError::InvalidSamplingConfig(
+                "repetition_penalty must be finite and > 0.0".into(),
+            ));
+        }
+        Ok(())
     }
 }

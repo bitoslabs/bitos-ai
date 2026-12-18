@@ -17,3 +17,7 @@ idle-guard = []
 bitos-ai-core.workspace = true
 bitos-ai-infer.workspace = true
 bitos-ai-train.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

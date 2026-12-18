@@ -1,35 +1,11 @@
-//! Compute Backend trait and device implementations (CPU, Metal, CUDA, wgpu, Candle/Burn adapters).
+//! Compute Backend adapters (CPU, Metal, CUDA, wgpu, Candle/Burn) implementing [`bitos_ai_core::Backend`].
 
-use bitos_ai_core::{DType, Device, Tensor};
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-/// Backend error placeholder (to be expanded with `thiserror` in T-01.2).
-#[derive(Debug, Clone)]
-pub enum BackendError {
-    UnsupportedDevice(Device),
-    InvalidShape(String),
-}
+#[cfg(feature = "cpu")]
+pub mod cpu;
 
-/// Common compute backend interface (ADR-003).
-pub trait Backend: Send + Sync {
-    fn device(&self) -> Device;
-    fn allocate(&self, shape: &[usize], dtype: DType) -> Result<Tensor, BackendError>;
-    fn synchronize(&self) -> Result<(), BackendError>;
-}
+pub use bitos_ai_core::{Backend, BackendError, BackendResult};
 
-/// Default pure-Rust CPU backend skeleton.
-#[derive(Debug, Default, Clone, Copy)]
-pub struct CpuBackend;
-
-impl Backend for CpuBackend {
-    fn device(&self) -> Device {
-        Device::Cpu
-    }
-
-    fn allocate(&self, shape: &[usize], _dtype: DType) -> Result<Tensor, BackendError> {
-        Ok(Tensor::zeros(shape.to_vec(), Device::Cpu))
-    }
-
-    fn synchronize(&self) -> Result<(), BackendError> {
-        Ok(())
-    }
-}
+#[cfg(feature = "cpu")]
+pub use cpu::CpuBackend;

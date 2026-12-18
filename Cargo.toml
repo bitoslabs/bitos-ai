@@ -21,6 +21,7 @@ license = "Apache-2.0"
 repository = "https://github.com/bitoslabs/bitos-intelligence"
 
 [workspace.dependencies]
+# Workspace crates
 bitos-ai-core = { path = "crates/bitos-ai-core" }
 bitos-ai-backend = { path = "crates/bitos-ai-backend" }
 bitos-ai-tokenizer = { path = "crates/bitos-ai-tokenizer" }
@@ -31,3 +32,21 @@ bitos-ai-infer = { path = "crates/bitos-ai-infer" }
 bitos-ai-quant = { path = "crates/bitos-ai-quant" }
 bitos-ai-net = { path = "crates/bitos-ai-net" }
 bitos-ai-api = { path = "crates/bitos-ai-api" }
+
+# Core external dependencies
+thiserror = "2"
+anyhow = "1"
+
+[workspace.lints.rust]
+unsafe_code = "warn"
+
+[workspace.lints.clippy]
+all = { level = "warn", priority = -1 }
+pedantic = { level = "warn", priority = -1 }
+doc_markdown = "allow"
+module_name_repetitions = "allow"
+missing_errors_doc = "allow"
+missing_panics_doc = "allow"
+cast_precision_loss = "allow"
+cast_possible_truncation = "allow"
+cast_sign_loss = "allow"

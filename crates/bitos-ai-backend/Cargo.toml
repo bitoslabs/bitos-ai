@@ -17,3 +17,6 @@ burn = []
 
 [dependencies]
 bitos-ai-core.workspace = true
+
+[lints]
+workspace = true

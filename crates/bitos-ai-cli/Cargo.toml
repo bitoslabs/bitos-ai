@@ -30,6 +30,7 @@ idle-guard = ["bitos-ai-net/idle-guard"]
 parquet = ["bitos-ai-data/parquet"]
 
 [dependencies]
+anyhow.workspace = true
 bitos-ai-core.workspace = true
 bitos-ai-backend.workspace = true
 bitos-ai-tokenizer.workspace = true
@@ -40,3 +41,6 @@ bitos-ai-infer.workspace = true
 bitos-ai-quant.workspace = true
 bitos-ai-net.workspace = true
 bitos-ai-api.workspace = true
+
+[lints]
+workspace = true

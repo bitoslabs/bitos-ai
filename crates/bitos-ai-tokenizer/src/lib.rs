@@ -1,5 +1,11 @@
 //! Native Byte-level BPE Tokenizer & Chat Template engine (EPIC-03).
 
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
+
+pub mod error;
+
+pub use error::{TokenizerError, TokenizerResult};
+
 /// Special control tokens for chat and sequence boundaries.
 pub struct SpecialTokens;
 
@@ -13,9 +19,15 @@ impl SpecialTokens {
     pub const TOOL: &'static str = "<|tool|>";
 }
 
-/// Tokenizer interface.
-pub trait Tokenizer {
-    fn encode(&self, text: &str) -> Vec<u32>;
-    fn decode(&self, tokens: &[u32]) -> String;
+/// Tokenizer port trait (Hexagonal Architecture / ISP).
+pub trait Tokenizer: Send + Sync {
+    /// Encode UTF-8 text into a sequence of token IDs.
+    fn encode(&self, text: &str) -> TokenizerResult<Vec<u32>>;
+
+    /// Decode a sequence of token IDs back into UTF-8 text.
+    fn decode(&self, tokens: &[u32]) -> TokenizerResult<String>;
+
+    /// Total vocabulary size including special tokens.
+    #[must_use]
     fn vocab_size(&self) -> usize;
 }

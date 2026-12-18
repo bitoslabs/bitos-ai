@@ -31,9 +31,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 - [x] **T-01.1 [P0]** Scaffold 11-crate `bitos-ai-*` Cargo Workspace, `configs/default.toml`, ADRs, `CONTRIBUTING.md`, `SECURITY.md`.
   - *DoD:* `cargo check --workspace --all-features` and `cargo run -p bitos-ai-cli -- info` succeed cleanly.
-- [ ] **T-01.2 [P0]** Define unified error types (`CoreError`, `BackendError`, `ModelError`, `DataError`, `NetError`, `ApiError`) with `thiserror`.
+- [x] **T-01.2 [P0]** Define unified error types (`CoreError`, `BackendError`, `ModelError`, `DataError`, `NetError`, `ApiError`) with `thiserror`.
   - *DoD:* All public APIs return `Result<T, Error>` with zero `.unwrap()` in production paths.
-- [ ] **T-01.3 [P0]** Finalize `Backend` trait (`allocate`, `matmul`, `copy_to_device`, `synchronize`) separating `Tensor` from backend-owned `TensorStorage` (ADR-003).
+- [x] **T-01.3 [P0]** Finalize `Backend` trait (`allocate`, `matmul`, `copy_to_device`, `synchronize`) separating `Tensor` from backend-owned `TensorStorage` (ADR-003).
   - *DoD:* `bitos-ai-core` has zero dependency on network, API, CLI, or GPU vendor crates.
 - [ ] **T-01.4 [P1]** Implement optional **Candle** (`--features candle`) and **Burn** (`--features burn`) optimized backend adapters in `bitos-ai-backend` (ADR-002).
   - *DoD:* Models execute identically on `CpuBackend` and `Candle`/`Burn` adapters.

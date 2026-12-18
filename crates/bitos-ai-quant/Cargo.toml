@@ -12,3 +12,7 @@ q4 = []
 
 [dependencies]
 bitos-ai-core.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true
