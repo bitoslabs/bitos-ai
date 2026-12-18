@@ -1,0 +1,109 @@
+//! Hexagonal `InferenceService` port and `LocalInferenceService` adapter.
+//!
+//! Keeps HTTP/WS handlers thin and decoupled from model/tokenizer internals.
+
+use std::sync::Arc;
+
+use bitos_ai_infer::{GenerationEngine, GenerationOutput, SamplingConfig};
+use bitos_ai_model::TransformerLM;
+use bitos_ai_tokenizer::{ChatMessage, ChatRole, ChatTemplate, SpecialTokenLookup, Tokenizer};
+
+use crate::error::{ApiError, ApiResult};
+
+/// Service-layer chat turn independent of HTTP serialization format.
+#[derive(Debug, Clone)]
+pub struct ServiceChatMessage {
+    pub role: String,
+    pub content: String,
+}
+
+/// Application service port called by thin HTTP/SSE/WS handlers.
+pub trait InferenceService: Send + Sync {
+    /// Identifier of the served model (returned by `GET /v1/models`).
+    fn model_id(&self) -> &str;
+
+    /// Execute a raw prompt completion.
+    fn complete(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<GenerationOutput>;
+
+    /// Execute a multi-turn chat completion using the model's chat template.
+    fn chat_complete(
+        &self,
+        messages: &[ServiceChatMessage],
+        config: &SamplingConfig,
+    ) -> ApiResult<GenerationOutput>;
+}
+
+/// Local in-process inference service backed by [`TransformerLM`] and a [`Tokenizer`].
+pub struct LocalInferenceService<T> {
+    model_id: String,
+    model: Arc<TransformerLM>,
+    tokenizer: Arc<T>,
+    chat_template: ChatTemplate,
+}
+
+impl<T> LocalInferenceService<T>
+where
+    T: Tokenizer + SpecialTokenLookup + Send + Sync + 'static,
+{
+    /// Create a new local inference service for `model` and `tokenizer`.
+    #[must_use]
+    pub fn new(model_id: impl Into<String>, model: Arc<TransformerLM>, tokenizer: Arc<T>) -> Self {
+        Self {
+            model_id: model_id.into(),
+            model,
+            tokenizer,
+            chat_template: ChatTemplate::new(),
+        }
+    }
+}
+
+fn parse_chat_role(role: &str) -> ApiResult<ChatRole> {
+    match role {
+        "system" => Ok(ChatRole::System),
+        "user" => Ok(ChatRole::User),
+        "assistant" => Ok(ChatRole::Assistant),
+        "tool" => Ok(ChatRole::Tool),
+        other => Err(ApiError::BadRequest(format!(
+            "unsupported chat message role `{other}`"
+        ))),
+    }
+}
+
+impl<T> InferenceService for LocalInferenceService<T>
+where
+    T: Tokenizer + SpecialTokenLookup + Send + Sync + 'static,
+{
+    fn model_id(&self) -> &str {
+        &self.model_id
+    }
+
+    fn complete(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<GenerationOutput> {
+        let engine = GenerationEngine::new(&self.model, self.tokenizer.as_ref());
+        Ok(engine.generate(prompt, config)?)
+    }
+
+    fn chat_complete(
+        &self,
+        messages: &[ServiceChatMessage],
+        config: &SamplingConfig,
+    ) -> ApiResult<GenerationOutput> {
+        if messages.is_empty() {
+            return Err(ApiError::BadRequest(
+                "messages array must contain at least one message".into(),
+            ));
+        }
+
+        let mut converted = Vec::with_capacity(messages.len());
+        for m in messages {
+            converted.push(ChatMessage::new(parse_chat_role(&m.role)?, &m.content));
+        }
+
+        let encoded = self
+            .chat_template
+            .encode_messages(self.tokenizer.as_ref(), &converted, true)
+            .map_err(|err| ApiError::Infer(err.into()))?;
+
+        let engine = GenerationEngine::new(&self.model, self.tokenizer.as_ref());
+        Ok(engine.generate_from_ids(&encoded.input_ids, config)?)
+    }
+}

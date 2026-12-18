@@ -7,13 +7,31 @@ repository.workspace = true
 
 [features]
 default = ["http", "ws"]
-http = []
-ws = []
+http = [
+    "dep:axum",
+    "dep:tokio",
+    "dep:serde",
+    "dep:serde_json",
+    "dep:futures-util",
+]
+ws = ["http"]
 
 [dependencies]
 bitos-ai-infer.workspace = true
+bitos-ai-model.workspace = true
 bitos-ai-net.workspace = true
+bitos-ai-tokenizer.workspace = true
 thiserror.workspace = true
+
+axum = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
+serde = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
+
+[dev-dependencies]
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
 
 [lints]
 workspace = true

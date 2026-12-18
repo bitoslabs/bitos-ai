@@ -1,0 +1,433 @@
+//! Thin Axum OpenAI-compatible HTTP & SSE gateway handlers (T-08.1).
+//!
+//! All CPU/GPU inference compute is offloaded to `tokio::task::spawn_blocking`
+//! so async worker threads are never blocked (Rule #7).
+
+use std::convert::Infallible;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use futures_util::stream;
+
+use crate::dto::{
+    ChatChoice, ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk, ChatCompletionRequest,
+    ChatCompletionResponse, CompletionChoice, CompletionRequest, CompletionResponse, ErrorDetail,
+    ErrorResponse, HealthResponse, ModelObject, ModelsListResponse, OpenAiChatMessage, UsageInfo,
+    finish_reason_str,
+};
+use crate::error::{ApiError, ApiResult};
+use crate::service::{InferenceService, ServiceChatMessage};
+
+static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Shared application state injected into Axum handlers.
+#[derive(Clone)]
+pub struct AppState {
+    pub inference: Arc<dyn InferenceService>,
+}
+
+impl AppState {
+    /// Wrap an [`InferenceService`] implementation into shared router state.
+    #[must_use]
+    pub fn new(inference: Arc<dyn InferenceService>) -> Self {
+        Self { inference }
+    }
+}
+
+fn unix_timestamp() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn next_completion_id(prefix: &str) -> String {
+    let id = NEXT_REQ_ID.fetch_add(1, Ordering::Relaxed);
+    format!("{prefix}-bitos-{id}")
+}
+
+/// Convert [`ApiError`] into an OpenAI-formatted JSON HTTP response.
+struct HttpApiError(ApiError);
+
+impl From<ApiError> for HttpApiError {
+    fn from(err: ApiError) -> Self {
+        Self(err)
+    }
+}
+
+impl IntoResponse for HttpApiError {
+    fn into_response(self) -> Response {
+        let (status, error_type) = match &self.0 {
+            ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
+            ApiError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "authentication_error"),
+            ApiError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
+            ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found_error"),
+            ApiError::Server(_) | ApiError::Infer(_) | ApiError::Net(_) => {
+                (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+            }
+        };
+        let body = ErrorResponse {
+            error: ErrorDetail {
+                message: self.0.to_string(),
+                error_type: error_type.to_owned(),
+            },
+        };
+        (status, Json(body)).into_response()
+    }
+}
+
+/// Build the OpenAI-compatible Axum [`Router`].
+pub fn build_router(state: AppState) -> Router {
+    Router::new()
+        .route("/health", get(health_handler))
+        .route("/v1/models", get(models_handler))
+        .route("/v1/completions", post(completions_handler))
+        .route("/v1/chat/completions", post(chat_completions_handler))
+        .with_state(state)
+}
+
+/// Bind and serve the OpenAI-compatible HTTP/SSE server until shutdown.
+pub async fn serve(bind_addr: &str, state: AppState) -> ApiResult<()> {
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .map_err(|err| ApiError::Server(format!("failed to bind {bind_addr}: {err}")))?;
+    let router = build_router(state);
+    axum::serve(listener, router)
+        .await
+        .map_err(|err| ApiError::Server(format!("HTTP server exited with error: {err}")))
+}
+
+async fn health_handler() -> Json<HealthResponse> {
+    Json(HealthResponse {
+        status: "ok".to_owned(),
+        service: "bitos-ai".to_owned(),
+        version: env!("CARGO_PKG_VERSION").to_owned(),
+    })
+}
+
+async fn models_handler(State(state): State<AppState>) -> Json<ModelsListResponse> {
+    Json(ModelsListResponse {
+        object: "list".to_owned(),
+        data: vec![ModelObject {
+            id: state.inference.model_id().to_owned(),
+            object: "model".to_owned(),
+            created: unix_timestamp(),
+            owned_by: "bitos-ai".to_owned(),
+        }],
+    })
+}
+
+async fn completions_handler(
+    State(state): State<AppState>,
+    Json(req): Json<CompletionRequest>,
+) -> Result<Json<CompletionResponse>, HttpApiError> {
+    if req.prompt.is_empty() {
+        return Err(ApiError::BadRequest("prompt must not be empty".into()).into());
+    }
+
+    let model_name = req
+        .model
+        .clone()
+        .unwrap_or_else(|| state.inference.model_id().to_owned());
+    let sampling = req.to_sampling_config();
+    let prompt = req.prompt;
+    let svc = Arc::clone(&state.inference);
+
+    // Rule #7: offload compute to blocking thread pool.
+    let output = tokio::task::spawn_blocking(move || svc.complete(&prompt, &sampling))
+        .await
+        .map_err(|err| ApiError::Server(format!("inference worker panicked: {err}")))??;
+
+    Ok(Json(CompletionResponse {
+        id: next_completion_id("cmpl"),
+        object: "text_completion".to_owned(),
+        created: unix_timestamp(),
+        model: model_name,
+        choices: vec![CompletionChoice {
+            text: output.text,
+            index: 0,
+            finish_reason: finish_reason_str(&output.stop_reason).to_owned(),
+        }],
+        usage: UsageInfo {
+            prompt_tokens: output.prompt_tokens,
+            completion_tokens: output.generated_tokens,
+            total_tokens: output.prompt_tokens + output.generated_tokens,
+        },
+    }))
+}
+
+fn build_chat_sse_response(
+    req_id: String,
+    created: u64,
+    model_name: String,
+    text: String,
+    finish_reason: String,
+) -> Response {
+    let mut events: Vec<Result<Event, Infallible>> = Vec::new();
+
+    let role_chunk = ChatCompletionChunk {
+        id: req_id.clone(),
+        object: "chat.completion.chunk".to_owned(),
+        created,
+        model: model_name.clone(),
+        choices: vec![ChatChunkChoice {
+            index: 0,
+            delta: ChatChunkDelta {
+                role: Some("assistant".to_owned()),
+                content: None,
+            },
+            finish_reason: None,
+        }],
+    };
+    if let Ok(json) = serde_json::to_string(&role_chunk) {
+        events.push(Ok(Event::default().data(json)));
+    }
+
+    if !text.is_empty() {
+        let content_chunk = ChatCompletionChunk {
+            id: req_id.clone(),
+            object: "chat.completion.chunk".to_owned(),
+            created,
+            model: model_name.clone(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatChunkDelta {
+                    role: None,
+                    content: Some(text),
+                },
+                finish_reason: None,
+            }],
+        };
+        if let Ok(json) = serde_json::to_string(&content_chunk) {
+            events.push(Ok(Event::default().data(json)));
+        }
+    }
+
+    let done_chunk = ChatCompletionChunk {
+        id: req_id,
+        object: "chat.completion.chunk".to_owned(),
+        created,
+        model: model_name,
+        choices: vec![ChatChunkChoice {
+            index: 0,
+            delta: ChatChunkDelta {
+                role: None,
+                content: None,
+            },
+            finish_reason: Some(finish_reason),
+        }],
+    };
+    if let Ok(json) = serde_json::to_string(&done_chunk) {
+        events.push(Ok(Event::default().data(json)));
+    }
+    events.push(Ok(Event::default().data("[DONE]")));
+
+    Sse::new(stream::iter(events))
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+async fn chat_completions_handler(
+    State(state): State<AppState>,
+    Json(req): Json<ChatCompletionRequest>,
+) -> Result<Response, HttpApiError> {
+    if req.messages.is_empty() {
+        return Err(ApiError::BadRequest("messages must not be empty".into()).into());
+    }
+
+    let model_name = req
+        .model
+        .clone()
+        .unwrap_or_else(|| state.inference.model_id().to_owned());
+    let stream_mode = req.stream.unwrap_or(false);
+    let sampling = req.to_sampling_config();
+    let messages: Vec<ServiceChatMessage> = req
+        .messages
+        .into_iter()
+        .map(|m| ServiceChatMessage {
+            role: m.role,
+            content: m.content,
+        })
+        .collect();
+    let svc = Arc::clone(&state.inference);
+
+    // Rule #7: offload compute to blocking thread pool.
+    let output = tokio::task::spawn_blocking(move || svc.chat_complete(&messages, &sampling))
+        .await
+        .map_err(|err| ApiError::Server(format!("inference worker panicked: {err}")))??;
+
+    let req_id = next_completion_id("chatcmpl");
+    let created = unix_timestamp();
+    let finish_reason = finish_reason_str(&output.stop_reason).to_owned();
+
+    if stream_mode {
+        return Ok(build_chat_sse_response(
+            req_id,
+            created,
+            model_name,
+            output.text,
+            finish_reason,
+        ));
+    }
+
+    let response = ChatCompletionResponse {
+        id: req_id,
+        object: "chat.completion".to_owned(),
+        created,
+        model: model_name,
+        choices: vec![ChatChoice {
+            index: 0,
+            message: OpenAiChatMessage {
+                role: "assistant".to_owned(),
+                content: output.text,
+            },
+            finish_reason,
+        }],
+        usage: UsageInfo {
+            prompt_tokens: output.prompt_tokens,
+            completion_tokens: output.generated_tokens,
+            total_tokens: output.prompt_tokens + output.generated_tokens,
+        },
+    };
+    Ok(Json(response).into_response())
+}
+
+#[cfg(test)]
+mod tests {
+    use axum::body::Body;
+    use axum::http::{Request, StatusCode};
+    use bitos_ai_model::{ModelConfig, TransformerLM};
+    use bitos_ai_tokenizer::{ByteLevelTokenizer, Tokenizer};
+    use http_body_util::BodyExt;
+    use tower::ServiceExt;
+
+    use super::*;
+    use crate::service::LocalInferenceService;
+
+    fn test_router() -> Router {
+        let tok = Arc::new(ByteLevelTokenizer::new());
+        let cfg = ModelConfig {
+            vocab_size: tok.vocab_size(),
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 64,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let model = Arc::new(TransformerLM::new(cfg, 42).unwrap());
+        let svc: Arc<dyn InferenceService> =
+            Arc::new(LocalInferenceService::new("bitos-nano-test", model, tok));
+        build_router(AppState::new(svc))
+    }
+
+    #[tokio::test]
+    async fn health_and_models_endpoints_return_openai_json() {
+        let app = test_router();
+
+        let health_res = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health_res.status(), StatusCode::OK);
+        let bytes = health_res.into_body().collect().await.unwrap().to_bytes();
+        let health: HealthResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(health.status, "ok");
+        assert_eq!(health.service, "bitos-ai");
+
+        let models_res = app
+            .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(models_res.status(), StatusCode::OK);
+        let bytes = models_res.into_body().collect().await.unwrap().to_bytes();
+        let models: ModelsListResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(models.object, "list");
+        assert_eq!(models.data.len(), 1);
+        assert_eq!(models.data[0].id, "bitos-nano-test");
+    }
+
+    #[tokio::test]
+    async fn completions_and_chat_completions_json_and_sse() {
+        let app = test_router();
+
+        // 1. POST /v1/completions
+        let cmpl_req = Request::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"prompt":"Hello BitOS","max_tokens":4,"temperature":0.0}"#,
+            ))
+            .unwrap();
+        let cmpl_response = app.clone().oneshot(cmpl_req).await.unwrap();
+        assert_eq!(cmpl_response.status(), StatusCode::OK);
+        let bytes = cmpl_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let cmpl: CompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cmpl.object, "text_completion");
+        assert_eq!(cmpl.choices.len(), 1);
+        assert!(cmpl.usage.completion_tokens <= 4);
+
+        // 2. POST /v1/chat/completions (non-streaming JSON with Lao + EN)
+        let chat_req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"messages":[{"role":"user","content":"ສະບາຍດີ Hello"}],"max_tokens":4,"temperature":0.0}"#,
+            ))
+            .unwrap();
+        let chat_response = app.clone().oneshot(chat_req).await.unwrap();
+        assert_eq!(chat_response.status(), StatusCode::OK);
+        let bytes = chat_response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes();
+        let chat: ChatCompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(chat.object, "chat.completion");
+        assert_eq!(chat.choices[0].message.role, "assistant");
+
+        // 3. POST /v1/chat/completions (SSE stream: true)
+        let sse_req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":3,"temperature":0.0,"stream":true}"#,
+            ))
+            .unwrap();
+        let sse_response = app.clone().oneshot(sse_req).await.unwrap();
+        assert_eq!(sse_response.status(), StatusCode::OK);
+        let body_str = String::from_utf8(
+            sse_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(body_str.contains("chat.completion.chunk"));
+        assert!(body_str.contains("data: [DONE]"));
+
+        // 4. Empty messages -> 400 Bad Request
+        let bad_req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"messages":[]}"#))
+            .unwrap();
+        let bad_response = app.oneshot(bad_req).await.unwrap();
+        assert_eq!(bad_response.status(), StatusCode::BAD_REQUEST);
+    }
+}

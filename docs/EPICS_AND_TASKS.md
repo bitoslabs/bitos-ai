@@ -179,7 +179,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 **Goal:** Production HTTP/SSE API, WebSocket streaming, and unified `bitos-ai` CLI.
 
-- [ ] **T-08.1 [P0]** Build OpenAI-compatible HTTP server (`axum` in `bitos-ai-api`):
+- [x] **T-08.1 [P0]** Build OpenAI-compatible HTTP server (`axum` in `bitos-ai-api`):
   - `POST /v1/chat/completions` (SSE streaming & non-streaming)
   - `POST /v1/completions`, `GET /v1/models`, `GET /health`
   - *DoD:* Works out-of-the-box with standard OpenAI SDKs and chat UIs.
