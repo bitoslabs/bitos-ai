@@ -1,0 +1,14 @@
+[package]
+name = "bitos-ai-quant"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["q8", "q4"]
+q8 = []
+q4 = []
+
+[dependencies]
+bitos-ai-core.workspace = true

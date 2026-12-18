@@ -1,0 +1,33 @@
+[workspace]
+resolver = "3"
+members = [
+    "crates/bitos-ai-core",
+    "crates/bitos-ai-backend",
+    "crates/bitos-ai-tokenizer",
+    "crates/bitos-ai-model",
+    "crates/bitos-ai-data",
+    "crates/bitos-ai-train",
+    "crates/bitos-ai-infer",
+    "crates/bitos-ai-quant",
+    "crates/bitos-ai-net",
+    "crates/bitos-ai-api",
+    "crates/bitos-ai-cli",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+repository = "https://github.com/bitoslabs/bitos-intelligence"
+
+[workspace.dependencies]
+bitos-ai-core = { path = "crates/bitos-ai-core" }
+bitos-ai-backend = { path = "crates/bitos-ai-backend" }
+bitos-ai-tokenizer = { path = "crates/bitos-ai-tokenizer" }
+bitos-ai-model = { path = "crates/bitos-ai-model" }
+bitos-ai-data = { path = "crates/bitos-ai-data" }
+bitos-ai-train = { path = "crates/bitos-ai-train" }
+bitos-ai-infer = { path = "crates/bitos-ai-infer" }
+bitos-ai-quant = { path = "crates/bitos-ai-quant" }
+bitos-ai-net = { path = "crates/bitos-ai-net" }
+bitos-ai-api = { path = "crates/bitos-ai-api" }

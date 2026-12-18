@@ -1,0 +1,42 @@
+[package]
+name = "bitos-ai-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[[bin]]
+name = "bitos-ai"
+path = "src/main.rs"
+
+[features]
+default = ["cpu", "q8", "q4", "http", "ws", "nostr", "lan-mdns", "idle-guard"]
+cpu = ["bitos-ai-backend/cpu"]
+simd = ["bitos-ai-backend/simd"]
+metal = ["bitos-ai-backend/metal"]
+cuda = ["bitos-ai-backend/cuda"]
+wgpu = ["bitos-ai-backend/wgpu"]
+candle = ["bitos-ai-backend/candle"]
+burn = ["bitos-ai-backend/burn"]
+q8 = ["bitos-ai-quant/q8"]
+q4 = ["bitos-ai-quant/q4"]
+http = ["bitos-ai-api/http"]
+ws = ["bitos-ai-api/ws"]
+nostr = ["bitos-ai-net/nostr"]
+nostr-payments = ["bitos-ai-net/nostr-payments"]
+p2p-quic = ["bitos-ai-net/p2p-quic"]
+lan-mdns = ["bitos-ai-net/lan-mdns"]
+idle-guard = ["bitos-ai-net/idle-guard"]
+parquet = ["bitos-ai-data/parquet"]
+
+[dependencies]
+bitos-ai-core.workspace = true
+bitos-ai-backend.workspace = true
+bitos-ai-tokenizer.workspace = true
+bitos-ai-model.workspace = true
+bitos-ai-data.workspace = true
+bitos-ai-train.workspace = true
+bitos-ai-infer.workspace = true
+bitos-ai-quant.workspace = true
+bitos-ai-net.workspace = true
+bitos-ai-api.workspace = true

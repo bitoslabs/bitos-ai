@@ -1,0 +1,19 @@
+[package]
+name = "bitos-ai-net"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["nostr", "lan-mdns", "idle-guard"]
+nostr = []
+nostr-payments = ["nostr"]
+p2p-quic = []
+lan-mdns = []
+idle-guard = []
+
+[dependencies]
+bitos-ai-core.workspace = true
+bitos-ai-infer.workspace = true
+bitos-ai-train.workspace = true

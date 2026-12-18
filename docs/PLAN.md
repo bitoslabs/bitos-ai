@@ -1,0 +1,72 @@
+# Master Plan & Roadmap — BitOS Intelligence (`bitoslabs/bitos-intelligence`)
+
+**BitOS Intelligence** is an open-source, **Local-First · Native Rust · Decentralized Compute** AI infrastructure designed for both **research** (building native LLMs from scratch) and **production** (running private local models, OpenAI-compatible servers, Raspberry Pi / idle-compute clusters, and Nostr-coordinated AI networks).
+
+See [`docs/adr/ADR.md`](./adr/ADR.md) for architectural decisions and [`docs/EPICS_AND_TASKS.md`](./EPICS_AND_TASKS.md) for the full 11-Epic developer backlog.
+
+---
+
+## 1. Repository & Workspace Structure
+
+```text
+bitos-intelligence/
+├── Cargo.toml                  # 11-crate Cargo Workspace (Apache-2.0)
+├── README.md
+├── CONTRIBUTING.md
+├── SECURITY.md
+├── configs/
+│   └── default.toml            # Full system config schema
+├── crates/
+│   ├── bitos-ai-core/          # Tensor, Shape, DType, Storage, Autograd, core ops
+│   ├── bitos-ai-backend/       # Backend trait, CPU/SIMD, Metal, CUDA, wgpu, Candle/Burn adapters
+│   ├── bitos-ai-tokenizer/     # Byte-level BPE Trainer, Encoder/Decoder, Chat Templates
+│   ├── bitos-ai-model/         # Transformer (RoPE, GQA, SwiGLU, KV-Cache), External Loader, Registry
+│   ├── bitos-ai-data/          # Ingestion, Cleaning, Dedup, WoT Nostr sync, mmap Shards, DataLoader
+│   ├── bitos-ai-train/         # Optimizers, Pretraining, SFT, DPO, LoRA, Evaluation, DiLoCo
+│   ├── bitos-ai-infer/         # Generation, Sampling, Streaming, Continuous Batching, Speculative Decoding
+│   ├── bitos-ai-quant/         # INT8 (Q8_0) & INT4 (Q4_0 / Q4_K) quantization
+│   ├── bitos-ai-net/           # Nostr (NIP-01/44/57/60/90), Blossom, LAN mDNS, QUIC P2P, Idle Worker
+│   ├── bitos-ai-api/           # OpenAI-compatible HTTP/SSE & WebSocket API Gateway (Axum)
+│   └── bitos-ai-cli/           # Unified `bitos-ai` CLI
+├── models/                     # (gitignored weights + provenance README)
+├── datasets/                   # (gitignored shards + provenance README)
+├── examples/                   # Standalone examples (tensor, tokenizer, tiny-gpt)
+├── benchmarks/                 # Criterion & end-to-end eval benchmarks
+└── docs/
+    ├── PLAN.md
+    ├── EPICS_AND_TASKS.md
+    ├── FEATURES_AND_OPTIONS.md
+    ├── NOSTR_INTERNET_AI.md
+    ├── adr/ADR.md
+    └── archive/                # Archived Thai notes & early drafts
+```
+
+---
+
+## 2. Six-Layer Architecture
+
+| Layer | Crates | Responsibility |
+| :--- | :--- | :--- |
+| **1. AI Core & Backends** | `bitos-ai-core`, `bitos-ai-backend` | Tensor, Autograd, hardware-agnostic `Backend` trait (CPU/SIMD/Metal/CUDA/wgpu + Candle/Burn adapters) |
+| **2. Model Engine** | `bitos-ai-tokenizer`, `bitos-ai-model` | Multilingual BPE, Transformer (RoPE, GQA, SwiGLU, KV-Cache), External Model Loader & Registry |
+| **3. AI Pipeline** | `bitos-ai-data`, `bitos-ai-train` | Dataset ingestion/dedup/shards, Pretraining, SFT, DPO, LoRA, Multi-dimensional Evaluation |
+| **4. AI Runtime** | `bitos-ai-infer`, `bitos-ai-quant` | Fast generation, sampling, streaming, INT8/INT4 quantization, continuous batching, speculative decoding |
+| **5. Network & API** | `bitos-ai-net`, `bitos-ai-api` | OpenAI-compatible API, Nostr Control Plane (NIP-90 DVM), QUIC P2P Data Plane, LAN `mDNS`, Idle Workers |
+| **6. Ecosystem** | `bitos-ai-cli`, Hubs, Agents, SDK | Unified CLI, Model/Dataset Hubs, Compute Marketplace (Lightning/Cashu), AI Agent Runtime & SDK |
+
+---
+
+## 3. Delivery Milestones (`M0`–`M7`)
+
+Following **ADR-008**, Local AI Runtime and Distributed Inference are delivered *before* Distributed Training and Marketplace/Agent layers:
+
+| Milestone | Deliverable | Epics |
+| :--- | :--- | :--- |
+| **M0: Foundation** | Compiling 11-crate workspace, `Backend` trait skeleton, CI, ADRs, and full engineering backlog | EPIC-01 |
+| **M1: Native Tensor & Tiny GPT** | Pure-Rust Tensor/Autograd + BPE Tokenizer + `Nano` Transformer training locally on CPU | EPIC-02, EPIC-03, EPIC-04 |
+| **M2: Local AI Runtime & API** | External model loading (`safetensors`/`GGUF`), INT8/INT4 quantization, CLI chat & OpenAI-compatible API | EPIC-04, EPIC-07, EPIC-08 |
+| **M3: Training & Eval Infrastructure** | Data pipeline (`mmap` shards, dedup), Pretrain/SFT/DPO/LoRA, Evaluation suite (PPL, TH/EN, Reasoning, Hallucination) | EPIC-05, EPIC-06 |
+| **M4: Nostr DVM & Worker Network** | NIP-90 DVM, NIP-44 E2EE, Node Discovery, Blossom storage, Raspberry Pi + Idle-Compute worker pool, Lightning/Cashu | EPIC-09, EPIC-10 (edge/idle) |
+| **M5: Distributed Inference** | QUIC P2P (`iroh`/`quinn`), LAN `mDNS` + Internet Pipeline Parallelism, Edge+Cloud Speculative Decoding | EPIC-10 (inference) |
+| **M6: Distributed Training** | WAN-resilient DiLoCo training and community LoRA Swarm merging over QUIC + Nostr + Blossom | EPIC-10 (training) |
+| **M7: AI Ecosystem & Agents** | Model Hub, Dataset Hub, Compute Marketplace scheduler/billing, AI Agent Runtime (tools/memory), Developer SDK | EPIC-11 |

@@ -1,0 +1,253 @@
+# Full System Epics & Developer Task Backlog — BitOS Intelligence
+
+Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..`EPIC-11`). Every task has a unique ID, priority (`P0`/`P1`/`P2`), target crate, and concrete **Definition of Done (DoD)**.
+
+- **Priority:** `P0` = Core MVP | `P1` = Production / real-world usage | `P2` = Advanced / scale-out / ecosystem
+- **Status:** `[ ]` Todo | `[/]` In Progress | `[x]` Done
+
+---
+
+## Epics Overview
+
+| Epic ID | Epic Name | Primary Crate(s) | Milestone |
+| :--- | :--- | :--- | :--- |
+| **EPIC-01** | Workspace, Hybrid Backends & Observability | root, `bitos-ai-core`, `bitos-ai-backend` | M0–M1 |
+| **EPIC-02** | Native Tensor & Autograd Engine | `bitos-ai-core`, `bitos-ai-backend` | M1 |
+| **EPIC-03** | Multilingual Byte-Level BPE Tokenizer | `bitos-ai-tokenizer` | M1–M2 |
+| **EPIC-04** | Transformer Architecture, External Loader & Model Registry | `bitos-ai-model` | M1–M2 |
+| **EPIC-05** | Training Data Engineering Pipeline | `bitos-ai-data` | M3 |
+| **EPIC-06** | Training, Alignment & Evaluation Suite | `bitos-ai-train` | M1, M3 |
+| **EPIC-07** | High-Performance Inference & Quantization | `bitos-ai-infer`, `bitos-ai-quant` | M2 |
+| **EPIC-08** | OpenAI-Compatible API & CLI Client | `bitos-ai-api`, `bitos-ai-cli` | M2 |
+| **EPIC-09** | Nostr Control Plane & Decentralized Economy | `bitos-ai-net` | M4 |
+| **EPIC-10** | Multi-Device Edge (Raspberry Pi), Idle Workers & Distributed Compute | `bitos-ai-net`, `bitos-ai-infer`, `bitos-ai-train` | M4–M6 |
+| **EPIC-11** | Ecosystem: Model/Dataset Hubs, Compute Marketplace, Agents & SDK | `bitos-ai-api`, `bitos-ai-net`, `bitos-ai-cli` | M7 |
+
+---
+
+## EPIC-01: Workspace, Hybrid Backends & Observability
+
+**Goal:** Establish the 11-crate workspace, unified error handling, backend trait (native + Candle/Burn adapters), telemetry, and CI.
+
+- [x] **T-01.1 [P0]** Scaffold 11-crate `bitos-ai-*` Cargo Workspace, `configs/default.toml`, ADRs, `CONTRIBUTING.md`, `SECURITY.md`.
+  - *DoD:* `cargo check --workspace --all-features` and `cargo run -p bitos-ai-cli -- info` succeed cleanly.
+- [ ] **T-01.2 [P0]** Define unified error types (`CoreError`, `BackendError`, `ModelError`, `DataError`, `NetError`, `ApiError`) with `thiserror`.
+  - *DoD:* All public APIs return `Result<T, Error>` with zero `.unwrap()` in production paths.
+- [ ] **T-01.3 [P0]** Finalize `Backend` trait (`allocate`, `matmul`, `copy_to_device`, `synchronize`) separating `Tensor` from backend-owned `TensorStorage` (ADR-003).
+  - *DoD:* `bitos-ai-core` has zero dependency on network, API, CLI, or GPU vendor crates.
+- [ ] **T-01.4 [P1]** Implement optional **Candle** (`--features candle`) and **Burn** (`--features burn`) optimized backend adapters in `bitos-ai-backend` (ADR-002).
+  - *DoD:* Models execute identically on `CpuBackend` and `Candle`/`Burn` adapters.
+- [ ] **T-01.5 [P1]** Add `tracing` structured logs, `criterion` benchmarks (`512x512` / `1024x1024` MatMul GFLOPS, Tokens/sec), and GitHub Actions CI (Linux + macOS).
+  - *DoD:* `cargo fmt --check`, `cargo clippy`, `cargo test`, and `cargo bench` run cleanly in CI.
+
+---
+
+## EPIC-02: Native Tensor & Autograd Engine (`bitos-ai-core`, `bitos-ai-backend`)
+
+**Goal:** Build the native Rust N-dimensional Tensor and reverse-mode Autograd engine from scratch.
+
+- [ ] **T-02.1 [P0]** Implement `TensorStorage`, `Shape`, `Strides`, and `DType` (`F32`, `F16`, `BF16`, `I8`).
+  - *DoD:* Supports `zeros`, `ones`, `randn`, `from_slice`, `reshape`, `transpose`, `permute`, `slice`, `contiguous`.
+- [ ] **T-02.2 [P0]** Implement broadcasting and element-wise ops (`add`, `sub`, `mul`, `div`, `pow`, `exp`, `log`, `sqrt`, `neg`, `clamp`).
+  - *DoD:* Unit tests pass against reference values (`< 1e-5` tolerance) across 1D–4D broadcasting.
+- [ ] **T-02.3 [P0]** Implement CPU `matmul` & `batched_matmul` (cache-tiled + `rayon` parallel + optional ARM NEON / x86 AVX2 SIMD).
+  - *DoD:* Supports 2D and 3D/4D batched matmul with verified accuracy.
+- [ ] **T-02.4 [P0]** Implement numerically stable reductions (`sum`, `mean`, `max`, `argmax`, `var`, `softmax`, `log_softmax`).
+  - *DoD:* `softmax` never produces `NaN`/`Inf` on large logits.
+- [ ] **T-02.5 [P0]** Implement tape-based reverse-mode Autograd (`requires_grad`, `backward()`, `zero_grad()`).
+  - *DoD:* Numerical gradient checker validates every backward op.
+- [ ] **T-02.6 [P0]** Implement neural primitives: `Linear`, `Embedding`, `RMSNorm`, `LayerNorm`, `SiLU`, `GeLU`, `Dropout`, `CrossEntropyLoss`.
+  - *DoD:* A 2-layer MLP trains on synthetic data and converges to near-zero loss.
+- [ ] **T-02.7 [P1]** Implement Apple Metal GPU backend (`--features metal`) for Apple Silicon Macs.
+  - *DoD:* Metal MatMul, Softmax, and RMSNorm achieve `>= 5x` speedup over CPU.
+- [ ] **T-02.8 [P2]** Implement NVIDIA CUDA (`--features cuda`) and `wgpu` (`--features wgpu`) backends.
+  - *DoD:* Passes the same core tensor test suite as `CpuBackend`.
+
+---
+
+## EPIC-03: Multilingual Byte-Level BPE Tokenizer (`bitos-ai-tokenizer`)
+
+**Goal:** Build a lossless UTF-8 Rust tokenizer supporting English, Thai, code, and emoji with zero `<UNK>` tokens.
+
+- [ ] **T-03.1 [P0]** Implement UTF-8 byte-level pre-tokenizer (handling Latin, Thai scripts, numbers, code punctuation, whitespace).
+  - *DoD:* 100% lossless round-trip `decode(encode(text)) == text` across EN, TH, code, and emoji.
+- [ ] **T-03.2 [P0]** Implement Byte-level BPE Trainer (configurable 8k/32k/64k vocab).
+  - *DoD:* Trains a 32k vocab on a 10MB sample corpus within seconds.
+- [ ] **T-03.3 [P0]** Implement fast merge-rank BPE Encoder & Decoder with batch parallelism.
+  - *DoD:* Single-core encode throughput `> 5 MB/s`.
+- [ ] **T-03.4 [P0]** Implement special tokens & Chat Template engine (`<|bos|>`, `<|eos|>`, `<|pad|>`, `<|system|>`, `<|user|>`, `<|assistant|>`, `<|tool|>`).
+  - *DoD:* Produces token IDs and assistant-only loss masks from `Vec<ChatMessage>`.
+- [ ] **T-03.5 [P1]** Implement native serialization (`vocab.json` / binary) and HuggingFace `tokenizer.json` importer.
+  - *DoD:* Loads both native and HuggingFace tokenizers seamlessly.
+
+---
+
+## EPIC-04: Transformer Architecture, External Loader & Model Registry (`bitos-ai-model`)
+
+**Goal:** Build a modern decoder-only Transformer AND support loading external open-weights models with provenance metadata.
+
+- [ ] **T-04.1 [P0]** Implement **RoPE** (Rotary Positional Embeddings) with sin/cos cache and NTK/YaRN context scaling.
+  - *DoD:* Passes relative-position invariance tests across variable context lengths.
+- [ ] **T-04.2 [P0]** Implement Causal Multi-Head Attention & **Grouped-Query Attention (GQA)**.
+  - *DoD:* Supports `n_kv_heads <= n_heads` with strict causal masking.
+- [ ] **T-04.3 [P0]** Implement **SwiGLU FFN**, Pre-Norm (`RMSNorm`), and residual connections.
+  - *DoD:* Full block forward + backward passes with stable gradient norms.
+- [ ] **T-04.4 [P0]** Assemble `TransformerLM` with presets (`Nano` ~15M, `Small` ~125M, `Base` ~500M, `Large` ~1B+) and scaled weight init.
+  - *DoD:* Verified parameter counts and logits shape `[B, T, vocab_size]`.
+- [ ] **T-04.5 [P0]** Implement per-layer **KV-Cache** for fast autoregressive decoding.
+  - *DoD:* Cached generation matches full-context uncached output within float tolerance.
+- [ ] **T-04.6 [P0]** Implement **`safetensors`** save/load with zero-copy `mmap` AND **External Model Loader** (Llama / Gemma / Qwen weight mapping + `GGUF` reader).
+  - *DoD:* Loads external open-weights checkpoints without requiring training from scratch first.
+- [ ] **T-04.7 [P1]** Implement **Model Registry** (local manifest tracking model ID, architecture, SHA-256 hash, license, provenance per ADR-006).
+  - *DoD:* `bitos-ai` resolves models by name/hash and verifies SHA-256 integrity before loading.
+- [ ] **T-04.8 [P1]** Implement **LoRA / Adapter layers** (`q_proj`, `k_proj`, `v_proj`, `o_proj`, FFN) with merge/unmerge support.
+  - *DoD:* Trains only low-rank `(A, B)` matrices on frozen base weights and merges cleanly.
+- [ ] **T-04.9 [P2]** Implement tiled Flash / Memory-Efficient Attention and Paged KV-Cache.
+  - *DoD:* Reduces attention memory from $O(T^2)$ to $O(T)$.
+
+---
+
+## EPIC-05: Training Data Engineering Pipeline (`bitos-ai-data`)
+
+**Goal:** Ingest, clean, deduplicate, and shard multilingual datasets with explicit license/provenance tracking.
+
+- [ ] **T-05.1 [P0]** Streaming ingestion connectors for `.txt`, `.jsonl`, Markdown, and code repositories.
+  - *DoD:* Streams multi-GB files with constant memory.
+- [ ] **T-05.2 [P1]** Parquet reader (`--features parquet`) and live Nostr Relay corpus collector.
+  - *DoD:* Ingests Parquet datasets and public Nostr notes into unified records.
+- [ ] **T-05.3 [P1]** Text cleaning & quality filters (Unicode NFC, HTML/noise stripping, length bounds, EN/TH language ID).
+  - *DoD:* Outputs kept/filtered statistics report.
+- [ ] **T-05.4 [P1]** Exact (SHA-256) and fuzzy (**MinHash LSH**) deduplication.
+  - *DoD:* Eliminates duplicate and near-duplicate documents (`>85%` similarity).
+- [ ] **T-05.5 [P1]** Nostr **Web of Trust (WoT)** anti-spam filter.
+  - *DoD:* Retains only notes from trusted follow-graph / Zap-verified pubkeys.
+- [ ] **T-05.6 [P0]** Pre-tokenizer & `mmap` binary shard writer/reader (`.bin` with provenance + SHA-256 header).
+  - *DoD:* Zero-copy shard reads via `memmap2`.
+- [ ] **T-05.7 [P0]** `DataLoader` with deterministic shuffling, batching, sequence packing, and Train/Val split.
+  - *DoD:* Yields `(input_ids, target_ids)` `[B, T]` with distributed shard-offset support.
+
+---
+
+## EPIC-06: Training, Alignment & Evaluation Suite (`bitos-ai-train`)
+
+**Goal:** Full training lifecycle (Pretrain → SFT → DPO → LoRA) paired with rigorous multi-dimensional benchmarks.
+
+- [ ] **T-06.1 [P0]** Implement **AdamW** optimizer and global gradient norm clipping with checkpoint state save/resume.
+  - *DoD:* Optimizer state resumes identically across restarts.
+- [ ] **T-06.2 [P0]** Implement LR schedulers (Linear Warmup + Cosine Decay + Constant/Step).
+  - *DoD:* Verified LR curve across steps and resume points.
+- [ ] **T-06.3 [P0]** Implement **Stage 1: Pre-Training Loop** (next-token prediction, gradient accumulation, validation perplexity, auto-checkpoint).
+  - *DoD:* `Nano` model trains locally with decreasing validation loss and coherent generation.
+- [ ] **T-06.4 [P1]** Implement **Stage 2: SFT (Supervised Fine-Tuning)** with assistant-only loss masking.
+  - *DoD:* Loss is computed strictly on `<|assistant|>` response tokens.
+- [ ] **T-06.5 [P1]** Implement **Stage 3: DPO (Direct Preference Optimization)** on `(prompt, chosen, rejected)` tuples.
+  - *DoD:* Policy log-prob margin for chosen vs. rejected increases cleanly.
+- [ ] **T-06.6 [P1]** Add Mixed Precision (`BF16`/`F16` + dynamic loss scaling) and activation checkpointing.
+  - *DoD:* Cuts training memory ~40–50% without NaNs.
+- [ ] **T-06.7 [P1]** Build **Comprehensive Evaluation Suite** (`bitos-ai eval`):
+  - Perplexity (validation shards)
+  - Thai / English language benchmarks
+  - Instruction-following & Reasoning tasks
+  - Hallucination / groundedness check
+  - Hardware telemetry: Tokens/sec & peak RAM/VRAM usage
+  - *DoD:* Produces reproducible JSON/Markdown eval reports for comparing checkpoints and external models.
+
+---
+
+## EPIC-07: High-Performance Inference & Quantization (`bitos-ai-infer`, `bitos-ai-quant`)
+
+**Goal:** Fast, low-memory, real-time generation for Raspberry Pi, laptops, and GPU servers.
+
+- [ ] **T-07.1 [P0]** Implement autoregressive generation engine (Prefill + Decode with KV-Cache, stop strings, `max_new_tokens`).
+  - *DoD:* Generates tokens end-to-end and terminates accurately on `<|eos|>` or custom stop sequences.
+- [ ] **T-07.2 [P0]** Implement sampling pipeline: Greedy, Temperature, Top-K, Top-P, Min-P, Repetition/Frequency/Presence penalties, seeded RNG.
+  - *DoD:* Identical seeds yield deterministic outputs.
+- [ ] **T-07.3 [P0]** Implement async token streaming (`tokio` / `futures::Stream`) with UTF-8 multi-byte buffering.
+  - *DoD:* Streams Thai text and emoji cleanly without split UTF-8 bytes.
+- [ ] **T-07.4 [P0]** Implement **Post-Training Quantization** in `bitos-ai-quant`: **INT8 (`Q8_0`)** and **INT4 (`Q4_0`/`Q4_K`)** + quantized MatMul kernels.
+  - *DoD:* Reduces model RAM 4x–8x with minimal perplexity impact.
+- [ ] **T-07.5 [P2]** Add structured output / constrained decoding (JSON Schema / regex grammar mask) and tool-calling parser.
+  - *DoD:* Guarantees 100% schema-valid JSON output when enabled.
+- [ ] **T-07.6 [P2]** Add Continuous Batching and Prefix Caching for concurrent server workloads.
+  - *DoD:* Shares system-prompt KV-Cache across concurrent requests.
+- [ ] **T-07.7 [P2]** Implement **Speculative Decoding** (local `Nano` draft model + remote/large target model verification).
+  - *DoD:* Achieves 2x–4x speedup with identical target distribution.
+
+---
+
+## EPIC-08: OpenAI-Compatible API & CLI Client (`bitos-ai-api`, `bitos-ai-cli`)
+
+**Goal:** Production HTTP/SSE API, WebSocket streaming, and unified `bitos-ai` CLI.
+
+- [ ] **T-08.1 [P0]** Build OpenAI-compatible HTTP server (`axum` in `bitos-ai-api`):
+  - `POST /v1/chat/completions` (SSE streaming & non-streaming)
+  - `POST /v1/completions`, `GET /v1/models`, `GET /health`
+  - *DoD:* Works out-of-the-box with standard OpenAI SDKs and chat UIs.
+- [ ] **T-08.2 [P1]** Add WebSocket endpoint (`/ws/chat`) with bidirectional streaming and mid-generation abort.
+  - *DoD:* Client abort immediately cancels backend compute.
+- [ ] **T-08.3 [P1]** Add server security: Bearer API keys, **Nostr NIP-98 HTTP Auth**, rate limiting, request timeouts.
+  - *DoD:* Enforces HTTP `401`/`429` cleanly.
+- [ ] **T-08.4 [P0]** Build full `bitos-ai` CLI (`clap`) covering `info`, `tokenizer`, `data`, `train`, `eval`, `quantize`, `chat`, `serve`, `nostr`, `worker`, `agent`.
+  - *DoD:* Every subcommand supports `--help`, `--config`, flag overrides, and `BITOS_AI_*` env vars.
+- [ ] **T-08.5 [P1]** Build interactive terminal chat client (`--mode local | remote | nostr`) with streaming and `/clear`, `/model`, `/save`, `/exit`.
+  - *DoD:* Smooth interactive streaming across all 3 modes.
+
+---
+
+## EPIC-09: Nostr Control Plane & Decentralized Economy (`bitos-ai-net`)
+
+**Goal:** Decentralized identity, discovery, private job execution, blob storage, and Lightning/Cashu micropayments on Nostr.
+
+- [ ] **T-09.1 [P0]** Implement Nostr key management (`npub`/`nsec` keystore) and multi-relay pool (NIP-01) with auto-reconnect and event deduplication.
+  - *DoD:* Maintains resilient connections across multiple relays.
+- [ ] **T-09.2 [P0]** Implement **NIP-90 Data Vending Machine (DVM)** provider & client (`kind: 5050` request, `kind: 7000` streaming feedback, `kind: 6050` result).
+  - *DoD:* Two machines exchange AI prompts and streaming responses over public relays.
+- [ ] **T-09.3 [P1]** Implement **NIP-44 End-to-End Encryption** for private AI jobs.
+  - *DoD:* Relays only see ciphertext; only client and target provider can decrypt.
+- [ ] **T-09.4 [P1]** Implement **Node Discovery & Capability Registry** (replaceable events publishing model, quantization, VRAM, price, P2P ticket, status).
+  - *DoD:* Clients discover active providers dynamically from relays.
+- [ ] **T-09.5 [P1]** Integrate **Blossom (BUD-01)** content-addressed storage for `.safetensors` weights, LoRA adapters, and dataset shards.
+  - *DoD:* Nodes download blobs by SHA-256 hash referenced in Nostr events and verify integrity.
+- [ ] **T-09.6 [P2]** Implement anti-spam & payments: **NIP-13** PoW gate, **NIP-57** Lightning Zaps, **NIP-60/61** Cashu Ecash pay-per-token, and **NIP-32** Reputation labeling.
+  - *DoD:* Providers gate execution on configurable PoW or instant Lightning/Cashu payment.
+
+---
+
+## EPIC-10: Edge (Raspberry Pi), Idle Workers & Distributed Compute (`bitos-ai-net`, `bitos-ai-infer`, `bitos-ai-train`)
+
+**Goal:** Run mini nodes on Raspberry Pi, let users share idle CPU/GPU safely, and scale inference/training across LAN and Internet clusters.
+
+- [ ] **T-10.1 [P1]** **Raspberry Pi ARM64 Edge Build & Local LAN (`mDNS`) Discovery**:
+  - Cross-compile static `aarch64-unknown-linux-gnu` / `musl` binary with ARM NEON SIMD + low-RAM `mmap`.
+  - Zero-config LAN peer discovery via `mDNS` for home multi-device clusters.
+  - *DoD:* Runs quantized `Nano`/`Small` inference on Raspberry Pi 4/5 and auto-discovers LAN peers.
+- [ ] **T-10.2 [P1]** **Volunteer Idle-Compute Mode & Heterogeneous Weighted Scheduler**:
+  - Host resource monitor (`--idle-only`, `--max-cpu`, `--max-ram`, `--max-vram`, `--max-temp`, `--pause-on-battery`).
+  - Startup micro-benchmark advertising compute score so workloads scale proportionally across GPUs, laptops, and Pis.
+  - Graceful pause/drain when the user's machine becomes busy.
+  - *DoD:* Volunteer node joins a cluster, auto-pauses under host load, and hands off work without dropping requests.
+- [ ] **T-10.3 [P1]** **QUIC P2P Data Plane** (`iroh` / `quinn`) with NAT hole punching, relay fallback, TLS 1.3, and Nostr-based signaling.
+  - *DoD:* Two peers behind separate NATs stream binary tensor payloads directly.
+- [ ] **T-10.4 [P1]** **Distributed Inference (Pipeline Parallelism)**: split Transformer layers across weighted nodes with compressed (`INT8`/`FP16`) activations.
+  - *DoD:* 2+ nodes running split layers match single-node inference output.
+- [ ] **T-10.5 [P2]** **DiLoCo Distributed Training** (local AdamW for $H$ steps → compressed pseudo-gradient sync via QUIC/Blossom + Nostr → outer Nesterov Momentum) and **LoRA Swarm Merging** (Linear/TIES/DARE).
+  - *DoD:* 2–4 internet workers collaboratively reduce validation loss and merge community LoRA adapters.
+- [ ] **T-10.6 [P2]** Fault tolerance & dynamic rebalancing (heartbeat timeouts, pipeline rerouting, automatic checkpoint recovery).
+  - *DoD:* Killing a worker mid-session triggers automatic failover without hanging the cluster.
+
+---
+
+## EPIC-11: Ecosystem — Hubs, Compute Marketplace, AI Agent Runtime & SDK
+
+**Goal:** Turn BitOS Intelligence from an AI engine into a complete open AI ecosystem.
+
+- [ ] **T-11.1 [P1]** **Model Hub & Dataset Hub Protocol** (manifest schema with version, license, provenance, SHA-256 hashes, Blossom/HTTP mirrors, and Nostr index events).
+  - *DoD:* `bitos-ai` can publish, search, pull, and verify community models and datasets by ID or hash.
+- [ ] **T-11.2 [P2]** **Compute Marketplace Coordinator** (worker registration, capability matching, latency/price-aware job scheduler, escrow/settlement via Lightning & Cashu).
+  - *DoD:* Users submit jobs with a max budget and the scheduler routes them to the best available worker automatically.
+- [ ] **T-11.3 [P2]** **AI Agent Runtime (`bitos-ai agent`)**:
+  - Tool/Function registry (file, shell, web, Nostr, custom MCP/JSON tools) with sandboxed permissions.
+  - Multi-step Plan → Act → Observe loop with short-term and persistent memory.
+  - *DoD:* Agent autonomously executes multi-step tool workflows using local or Nostr-hosted models.
+- [ ] **T-11.4 [P2]** **Developer SDKs**: ergonomic Rust SDK crate + TypeScript/Python thin clients targeting `bitos-ai-api` and Nostr NIP-90.
+  - *DoD:* External apps can invoke local, server, or Nostr AI inference in `< 10` lines of code.

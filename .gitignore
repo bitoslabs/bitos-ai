@@ -1,0 +1,28 @@
+/target
+**/*.rs.bk
+*.pdb
+.DS_Store
+.idea/
+.vscode/
+
+# Large models, datasets, and training runs
+/data/*
+!/data/.gitkeep
+/models/*
+!/models/README.md
+/datasets/*
+!/datasets/README.md
+checkpoints/
+runs/
+logs/
+*.safetensors
+*.bin
+*.gguf
+*.ckpt
+
+# Local secrets (e.g. Nostr nsec keys, API keys)
+.env
+.env.local
+*.nsec
+
+/docs/archive

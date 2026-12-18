@@ -1,0 +1,86 @@
+# System Features, CLI Commands & Configuration Reference — BitOS Intelligence
+
+Developer reference for all **Cargo Feature Flags**, **CLI Commands & Options**, **Configuration Schema**, and **Runtime Modes** in `bitos-intelligence` (`bitos-ai`).
+
+---
+
+## 1. Cargo Feature Flags (Compile-Time Options)
+
+| Feature Flag | Crate(s) | Default | Description |
+| :--- | :--- | :--- | :--- |
+| `cpu` | `bitos-ai-backend` | Yes | Pure Rust CPU backend with `rayon` multi-threading |
+| `simd` | `bitos-ai-backend` | No | Hardware SIMD acceleration (ARM NEON / x86 AVX2) |
+| `metal` | `bitos-ai-backend` | No | Apple Silicon GPU backend (macOS Metal shaders) |
+| `cuda` | `bitos-ai-backend` | No | NVIDIA GPU backend (`cudarc` + PTX/CUDA kernels) |
+| `wgpu` | `bitos-ai-backend` | No | Cross-platform GPU fallback (Vulkan / DX12 / Metal) |
+| `candle` | `bitos-ai-backend` | No | Optional Candle optimized backend adapter (ADR-002) |
+| `burn` | `bitos-ai-backend` | No | Optional Burn optimized backend adapter (ADR-002) |
+| `q8` | `bitos-ai-quant` | Yes | INT8 (`Q8_0`) quantization and kernels |
+| `q4` | `bitos-ai-quant` | Yes | INT4 (`Q4_0` / `Q4_K`) quantization and kernels |
+| `http` | `bitos-ai-api` | Yes | OpenAI-compatible HTTP/SSE server (`axum`) |
+| `ws` | `bitos-ai-api` | Yes | Bidirectional WebSocket streaming |
+| `nostr` | `bitos-ai-net` | Yes | Nostr NIP-01, NIP-44, NIP-90 DVM, Discovery, Blossom |
+| `nostr-payments` | `bitos-ai-net` | No | NIP-57 Lightning Zaps & NIP-60/61 Cashu Ecash |
+| `p2p-quic` | `bitos-ai-net` | No | QUIC P2P data plane (`iroh`/`quinn`) for Pipeline & DiLoCo |
+| `lan-mdns` | `bitos-ai-net` | Yes | Zero-config local LAN peer discovery (Raspberry Pi / home clusters) |
+| `idle-guard` | `bitos-ai-net` | Yes | Host CPU/RAM/GPU/temp/battery monitor for idle-compute volunteers |
+| `parquet` | `bitos-ai-data` | No | Apache Parquet dataset reader |
+
+### Example Builds
+
+```bash
+# Apple Silicon Mac (Metal + API + Nostr)
+cargo build --release -p bitos-ai-cli --features "metal,http,ws,nostr"
+
+# Raspberry Pi 4 / 5 (ARM64 static build with NEON SIMD + Quantization + LAN mDNS + Nostr)
+cargo build --release -p bitos-ai-cli --target aarch64-unknown-linux-gnu --no-default-features --features "cpu,simd,q8,q4,lan-mdns,nostr,idle-guard"
+
+# Full Distributed Cluster Node (CUDA + Candle + QUIC P2P + Nostr + Payments)
+cargo build --release -p bitos-ai-cli --features "cuda,candle,http,ws,nostr,nostr-payments,p2p-quic"
+```
+
+---
+
+## 2. CLI Commands & Options (`bitos-ai`)
+
+| Command | Purpose | Key Options / Flags |
+| :--- | :--- | :--- |
+| `bitos-ai info` | Show hardware, enabled features, backend & model preset info | `--config <path>` |
+| `bitos-ai tokenizer train` | Train a multilingual Byte-level BPE tokenizer | `--input <dir>`, `--vocab-size 32000`, `--output <file>` |
+| `bitos-ai data prepare` | Clean, deduplicate, and shard text into `mmap` `.bin` files | `--input <src>`, `--output <dir>`, `--tokenizer <file>`, `--lang en,th`, `--dedup minhash` |
+| `bitos-ai data nostr-sync` | Ingest public notes from Nostr relays (WoT-filtered) | `--relays <urls>`, `--wot-seed <npub>`, `--output <dir>` |
+| `bitos-ai train` | Run Pre-training, SFT, DPO, LoRA, or DiLoCo | `--stage pretrain\|sft\|dpo`, `--preset nano\|small\|base`, `--data <dir>`, `--lora-rank 16`, `--resume <ckpt>`, `--diloco` |
+| `bitos-ai eval` | Run Perplexity, TH/EN, Reasoning, Hallucination & throughput eval | `--model <path>`, `--suite all\|ppl\|th-en\|reasoning\|hallucination` |
+| `bitos-ai quantize` | Quantize weights to INT8 (`Q8_0`) or INT4 (`Q4_K`) | `--input <model>`, `--output <out>`, `--method q8_0\|q4_k` |
+| `bitos-ai chat` | Interactive streaming chat client in terminal | `--mode local\|remote\|nostr`, `--model <path>`, `--endpoint <url>`, `--npub <pubkey>`, `--temp 0.7`, `--top-p 0.9` |
+| `bitos-ai serve` | Start OpenAI-compatible HTTP/SSE & WebSocket API server | `--bind 0.0.0.0:8080`, `--model <path>`, `--api-key <key>`, `--nip98-auth` |
+| `bitos-ai nostr dvm` | Run a Nostr NIP-90 AI provider node | `--relays <urls>`, `--nsec <key>`, `--model <path>`, `--require-nip44`, `--pow-bits 16`, `--price-msats 1000` |
+| `bitos-ai worker` | Join a LAN (`mDNS`) or Internet (`QUIC/Nostr`) compute cluster | `--role auto\|inference\|trainer\|draft`, `--layers auto\|0..6`, `--cluster-npub <npub>`, `--lan-mdns`, `--idle-only`, `--max-cpu 50`, `--max-ram 2048`, `--max-temp 70`, `--pause-on-battery` |
+| `bitos-ai agent` | Run AI Agent runtime with tool/function calling & memory | `--model <path>`, `--tools <list>`, `--mode local\|remote\|nostr` |
+
+---
+
+## 3. Configuration Schema (`configs/default.toml`)
+
+All options can be overridden via CLI flags or `BITOS_AI_*` environment variables:
+- `[device]`: `backend` (`auto` | `cpu` | `metal` | `cuda` | `wgpu` | `candle` | `burn`), `threads`, `dtype`
+- `[model]`: `preset`, `vocab_size`, `d_model`, `n_layers`, `n_heads`, `n_kv_heads`, `max_seq_len`, `rope_theta`, `tie_embeddings`
+- `[lora]`: `enabled`, `rank`, `alpha`, `dropout`, `target_modules`
+- `[data]`: `train_shards`, `val_shards`, `seq_packing`, `shuffle_seed`, `dedup_threshold`, `languages`
+- `[training]`: `stage`, `batch_size`, `grad_accum_steps`, `learning_rate`, `min_lr`, `weight_decay`, `grad_clip`, `warmup_steps`, `max_steps`, `save_every_steps`, `eval_every_steps`, `checkpoint_dir`
+- `[inference]`: `quantization`, `temperature`, `top_k`, `top_p`, `min_p`, `repetition_penalty`, `max_new_tokens`, `speculative_draft_model`
+- `[network.server]`: `http_bind`, `enable_ws`, `enable_nip98_auth`, `rate_limit_rpm`, `max_concurrent_requests`
+- `[network.nostr]`: `enabled`, `relays`, `nsec_env`, `dvm_kind_request`, `dvm_kind_result`, `dvm_kind_feedback`, `require_nip44_encryption`, `min_pow_bits`, `blossom_servers`, `wot_enabled`
+- `[network.p2p]`: `enabled`, `quic_port`, `bootstrap_peers`, `pipeline_layer_range`, `diloco_inner_steps`, `activation_compression`
+- `[worker]`: `role`, `lan_mdns_discovery`, `idle_only`, `max_cpu_percent`, `max_ram_mb`, `max_temp_celsius`, `pause_on_battery`
+
+---
+
+## 4. Runtime Modes
+
+1. **Standalone Local Mode:** 100% offline local inference, training, and chat.
+2. **Server + Client Mode:** `bitos-ai serve` exposes OpenAI-compatible HTTP/SSE + WebSocket APIs.
+3. **Nostr DVM & Marketplace Mode:** `bitos-ai nostr dvm` serves NIP-44 encrypted AI jobs on Nostr with optional Lightning Zaps / Cashu payments.
+4. **Hybrid Edge + Cloud/Nostr Mode:** Local `Nano` draft model on Raspberry Pi/laptop paired with a remote target model via speculative decoding.
+5. **Distributed Cluster Mode:** Multi-device LAN (`mDNS`) or Internet (`Nostr + QUIC iroh + Blossom`) clusters for Pipeline Parallelism, DiLoCo training, and volunteer idle-compute pools.
+6. **AI Agent Mode:** `bitos-ai agent` runs autonomous multi-step tool workflows on top of local or decentralized models.

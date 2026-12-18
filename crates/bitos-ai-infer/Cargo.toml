@@ -1,0 +1,12 @@
+[package]
+name = "bitos-ai-infer"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bitos-ai-core.workspace = true
+bitos-ai-tokenizer.workspace = true
+bitos-ai-model.workspace = true
+bitos-ai-quant.workspace = true

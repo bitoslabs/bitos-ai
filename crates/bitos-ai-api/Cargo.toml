@@ -1,0 +1,15 @@
+[package]
+name = "bitos-ai-api"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[features]
+default = ["http", "ws"]
+http = []
+ws = []
+
+[dependencies]
+bitos-ai-infer.workspace = true
+bitos-ai-net.workspace = true

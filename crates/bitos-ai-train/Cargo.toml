@@ -1,0 +1,11 @@
+[package]
+name = "bitos-ai-train"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+bitos-ai-core.workspace = true
+bitos-ai-model.workspace = true
+bitos-ai-data.workspace = true
