@@ -2,9 +2,11 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod attention;
 pub mod error;
 pub mod rope;
 
+pub use attention::CausalSelfAttention;
 pub use error::{ModelError, ModelResult};
 pub use rope::{RopeScaling, RotaryEmbedding};
 

@@ -115,6 +115,11 @@ enum Op {
         cos: Tensor,
         sin: Tensor,
     },
+    RepeatInterleave {
+        input: Var,
+        axis: usize,
+        repeats: usize,
+    },
 }
 
 impl Op {
@@ -146,7 +151,8 @@ impl Op {
             | Self::Softmax { input, .. }
             | Self::LogSoftmax { input, .. }
             | Self::EmbeddingLookup { weight: input, .. }
-            | Self::Rope { input, .. } => SmallParents::One(input.clone()),
+            | Self::Rope { input, .. }
+            | Self::RepeatInterleave { input, .. } => SmallParents::One(input.clone()),
         }
     }
 }
@@ -551,6 +557,35 @@ impl Var {
                 input: self.clone(),
                 cos: cos.clone(),
                 sin: sin.clone(),
+            },
+        ))
+    }
+
+    /// Differentiably repeat each slice along `axis` `repeats` times (used for GQA KV-head expansion).
+    pub fn repeat_interleave(&self, axis: usize, repeats: usize) -> CoreResult<Self> {
+        if repeats == 0 {
+            return Err(CoreError::InvalidShape {
+                shape: self.dims().to_vec(),
+                reason: "repeat_interleave requires repeats >= 1".into(),
+            });
+        }
+        if axis >= self.data().rank() {
+            return Err(CoreError::AxisOutOfBounds {
+                axis,
+                rank: self.data().rank(),
+            });
+        }
+        if repeats == 1 {
+            return Ok(self.clone());
+        }
+        let out = repeat_interleave_raw(self.data(), axis, repeats)?;
+        Ok(Self::from_op(
+            out,
+            self.requires_grad(),
+            Op::RepeatInterleave {
+                input: self.clone(),
+                axis,
+                repeats,
             },
         ))
     }
@@ -1010,7 +1045,78 @@ fn propagate_node(node: &Var, g: &Tensor, store: &mut GradStore) -> CoreResult<(
             }
             Ok(())
         }
+        Op::RepeatInterleave {
+            input,
+            axis,
+            repeats,
+        } => {
+            if input.requires_grad() {
+                let dx = repeat_interleave_backward_raw(g, input.shape(), *axis, *repeats)?;
+                store.accumulate(input.id(), dx)?;
+            }
+            Ok(())
+        }
     }
+}
+
+fn repeat_interleave_raw(x: &Tensor, axis: usize, repeats: usize) -> CoreResult<Tensor> {
+    let dims = x.dims();
+    let outer: usize = dims[..axis].iter().product();
+    let axis_len = dims[axis];
+    let inner: usize = dims[axis + 1..].iter().product();
+
+    let x_c = x.contiguous()?;
+    let src = x_c.as_f32_slice()?;
+
+    let mut out_dims = dims.to_vec();
+    out_dims[axis] = axis_len.checked_mul(repeats).ok_or(CoreError::Overflow {
+        context: "repeat_interleave output axis length",
+    })?;
+    let mut out = Vec::with_capacity(src.len() * repeats);
+
+    for o in 0..outer {
+        for k in 0..axis_len {
+            let start = (o * axis_len + k) * inner;
+            let slice = &src[start..start + inner];
+            for _ in 0..repeats {
+                out.extend_from_slice(slice);
+            }
+        }
+    }
+
+    Tensor::from_storage(Shape::new(out_dims), TensorStorage::from_f32_vec(out))
+}
+
+fn repeat_interleave_backward_raw(
+    g: &Tensor,
+    input_shape: &Shape,
+    axis: usize,
+    repeats: usize,
+) -> CoreResult<Tensor> {
+    let dims = input_shape.dims();
+    let outer: usize = dims[..axis].iter().product();
+    let axis_len = dims[axis];
+    let inner: usize = dims[axis + 1..].iter().product();
+
+    let g_c = g.contiguous()?;
+    let src = g_c.as_f32_slice()?;
+    let mut out = vec![0.0f32; input_shape.numel()?];
+
+    for o in 0..outer {
+        for k in 0..axis_len {
+            let out_start = (o * axis_len + k) * inner;
+            let dst = &mut out[out_start..out_start + inner];
+            for r in 0..repeats {
+                let g_start = ((o * axis_len + k) * repeats + r) * inner;
+                let g_slice = &src[g_start..g_start + inner];
+                for (acc, &gv) in dst.iter_mut().zip(g_slice.iter()) {
+                    *acc += gv;
+                }
+            }
+        }
+    }
+
+    Tensor::from_storage(input_shape.clone(), TensorStorage::from_f32_vec(out))
 }
 
 /// Apply forward (`inverse = false`) or inverse (`inverse = true`, transpose rotation)
