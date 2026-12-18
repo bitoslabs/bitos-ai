@@ -11,6 +11,19 @@ use clap::Parser;
 
 use crate::cli::{Cli, Commands, DataAction, NostrAction, TokenizerAction};
 
+fn init_tracing() {
+    use tracing_subscriber::EnvFilter;
+
+    let filter = EnvFilter::try_from_env("BITOS_AI_LOG")
+        .or_else(|_| EnvFilter::try_from_default_env())
+        .unwrap_or_else(|_| EnvFilter::new("warn"));
+
+    let _ = tracing_subscriber::fmt()
+        .with_env_filter(filter)
+        .with_target(false)
+        .try_init();
+}
+
 fn enabled_features() -> Vec<&'static str> {
     let mut feats = Vec::new();
     if cfg!(feature = "cpu") {
@@ -164,7 +177,9 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    init_tracing();
     let cli = Cli::parse();
+    tracing::info!(config = %cli.config.display(), "starting bitos-ai CLI");
 
     match &cli.command {
         Commands::Info => run_info(&cli.config)?,

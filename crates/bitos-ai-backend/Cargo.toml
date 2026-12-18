@@ -19,5 +19,12 @@ burn = []
 bitos-ai-core.workspace = true
 rayon = { workspace = true, optional = true }
 
+[dev-dependencies]
+criterion.workspace = true
+
+[[bench]]
+name = "matmul_bench"
+harness = false
+
 [lints]
 workspace = true

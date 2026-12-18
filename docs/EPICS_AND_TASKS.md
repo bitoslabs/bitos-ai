@@ -37,7 +37,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* `bitos-ai-core` has zero dependency on network, API, CLI, or GPU vendor crates.
 - [ ] **T-01.4 [P1]** Implement optional **Candle** (`--features candle`) and **Burn** (`--features burn`) optimized backend adapters in `bitos-ai-backend` (ADR-002).
   - *DoD:* Models execute identically on `CpuBackend` and `Candle`/`Burn` adapters.
-- [ ] **T-01.5 [P1]** Add `tracing` structured logs, `criterion` benchmarks (`512x512` / `1024x1024` MatMul GFLOPS, Tokens/sec), and GitHub Actions CI (Linux + macOS).
+- [x] **T-01.5 [P1]** Add `tracing` structured logs, `criterion` benchmarks (`512x512` / `1024x1024` MatMul GFLOPS, Tokens/sec), and GitHub Actions CI (Linux + macOS).
   - *DoD:* `cargo fmt --check`, `cargo clippy`, `cargo test`, and `cargo bench` run cleanly in CI.
 
 ---
