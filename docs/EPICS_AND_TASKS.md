@@ -241,7 +241,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 **Goal:** Turn BitOS Intelligence from an AI engine into a complete open AI ecosystem.
 
-- [ ] **T-11.1 [P1]** **Model Hub & Dataset Hub Protocol** (manifest schema with version, license, provenance, SHA-256 hashes, Blossom/HTTP mirrors, and Nostr index events).
+- [x] **T-11.1 [P1]** **Model Hub & Dataset Hub Protocol** (manifest schema with version, license, provenance, SHA-256 hashes, Blossom/HTTP mirrors, and Nostr index events).
   - *DoD:* `bitos-ai` can publish, search, pull, and verify community models and datasets by ID or hash.
 - [ ] **T-11.2 [P2]** **Compute Marketplace Coordinator** (worker registration, capability matching, latency/price-aware job scheduler, escrow/settlement via Lightning & Cashu).
   - *DoD:* Users submit jobs with a max budget and the scheduler routes them to the best available worker automatically.

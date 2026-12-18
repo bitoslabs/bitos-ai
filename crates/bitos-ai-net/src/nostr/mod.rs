@@ -10,6 +10,8 @@ pub mod dvm;
 #[cfg(feature = "nostr")]
 pub mod event;
 #[cfg(feature = "nostr")]
+pub mod hub;
+#[cfg(feature = "nostr")]
 pub mod keys;
 #[cfg(feature = "nostr")]
 pub mod nip44;
@@ -33,6 +35,11 @@ pub use dvm::{
 };
 #[cfg(feature = "nostr")]
 pub use event::{NostrEvent, NostrFilter};
+#[cfg(feature = "nostr")]
+pub use hub::{
+    ArtifactFile, HubArtifactKind, HubArtifactManifest, HubClient, HubQuery, KIND_HUB_MANIFEST,
+    PulledArtifact,
+};
 #[cfg(feature = "nostr")]
 pub use keys::NostrKeypair;
 #[cfg(feature = "nostr")]
@@ -338,5 +345,112 @@ mod tests {
         // Corrupt 1 byte in Blossom storage -> integrity verification must reject it.
         store.corrupt_blob_for_test(&parsed_desc.sha256);
         assert!(client.download_verified(&parsed_desc.sha256).is_err());
+    }
+
+    #[test]
+    fn hub_publishes_searches_pulls_and_verifies_models_and_datasets_by_id_or_hash() {
+        let relay_bus = InMemoryRelayBus::new();
+        let blossom_store = InMemoryBlossomStore::new("http://blossom.bitos.local");
+        let relays = vec!["wss://relay.bitos.local".to_owned()];
+
+        let publisher_keys = NostrKeypair::generate_seeded(505);
+        let publisher = HubClient::new(
+            RelayPool::new(relays.clone(), relay_bus.clone()).unwrap(),
+            BlossomClient::new(blossom_store.clone()),
+        );
+
+        let model_weights = b"BITOS_NANO_Q4_WEIGHTS_EN_TH_LO_V1";
+        let tokenizer_json = br#"{"format":"bitos-bpe-v1","vocab":32000}"#;
+        let published_model = publisher
+            .publish(
+                &publisher_keys,
+                HubArtifactManifest {
+                    id: "bitos/nano-en-th-lo".to_owned(),
+                    kind: HubArtifactKind::Model,
+                    version: "1.0.0".to_owned(),
+                    license: "Apache-2.0".to_owned(),
+                    provenance: "Trained on open EN/TH/LO web + code corpus".to_owned(),
+                    languages: vec!["en".to_owned(), "th".to_owned(), "lo".to_owned()],
+                    tags: vec!["q4_0".to_owned(), "edge".to_owned()],
+                    files: Vec::new(),
+                    publisher_pubkey: String::new(),
+                    updated_at: 0,
+                },
+                &[
+                    (
+                        "model.safetensors",
+                        "application/octet-stream",
+                        model_weights,
+                    ),
+                    ("tokenizer.json", "application/json", tokenizer_json),
+                ],
+            )
+            .unwrap();
+        assert_eq!(published_model.files.len(), 2);
+
+        let dataset_bytes = b"BITOS_SHARD_LAO_THAI_CLEAN_V1";
+        let published_ds = publisher
+            .publish(
+                &publisher_keys,
+                HubArtifactManifest {
+                    id: "bitos/lao-thai-corpus".to_owned(),
+                    kind: HubArtifactKind::Dataset,
+                    version: "0.2.0".to_owned(),
+                    license: "CC-BY-4.0".to_owned(),
+                    provenance: "Curated public Lao & Thai Wikipedia + Nostr WoT".to_owned(),
+                    languages: vec!["lo".to_owned(), "th".to_owned()],
+                    tags: vec!["pretrain".to_owned()],
+                    files: Vec::new(),
+                    publisher_pubkey: String::new(),
+                    updated_at: 0,
+                },
+                &[("train-000.bin", "application/octet-stream", dataset_bytes)],
+            )
+            .unwrap();
+
+        // Search by language=lo + kind=Model.
+        let reader_a = HubClient::new(
+            RelayPool::new(relays.clone(), relay_bus.clone()).unwrap(),
+            BlossomClient::new(blossom_store.clone()),
+        );
+        let found_models = reader_a
+            .search(&HubQuery {
+                kind: Some(HubArtifactKind::Model),
+                language: Some("lo".to_owned()),
+                ..HubQuery::default()
+            })
+            .unwrap();
+        assert_eq!(found_models.len(), 1);
+        assert_eq!(found_models[0].id, "bitos/nano-en-th-lo");
+
+        // Pull model by ID and verify exact bytes.
+        let reader_b = HubClient::new(
+            RelayPool::new(relays.clone(), relay_bus.clone()).unwrap(),
+            BlossomClient::new(blossom_store.clone()),
+        );
+        let pulled = reader_b.pull_verified("bitos/nano-en-th-lo").unwrap();
+        assert_eq!(pulled.manifest.license, "Apache-2.0");
+        assert_eq!(pulled.files.len(), 2);
+        assert_eq!(pulled.files[0].1, model_weights);
+        assert_eq!(pulled.files[1].1, tokenizer_json);
+
+        // Pull dataset by SHA-256 hash.
+        let reader_c = HubClient::new(
+            RelayPool::new(relays.clone(), relay_bus.clone()).unwrap(),
+            BlossomClient::new(blossom_store.clone()),
+        );
+        let ds_hash = &published_ds.files[0].sha256;
+        let pulled_ds = reader_c.pull_verified(ds_hash).unwrap();
+        assert_eq!(pulled_ds.manifest.id, "bitos/lao-thai-corpus");
+        assert_eq!(pulled_ds.files[0].1, dataset_bytes);
+
+        // Corrupt dataset blob -> verified pull must reject corrupted SHA-256 payload.
+        blossom_store.corrupt_blob_for_test(ds_hash);
+        let reader_d = HubClient::new(
+            RelayPool::new(relays, relay_bus).unwrap(),
+            BlossomClient::new(blossom_store),
+        );
+        let err = reader_d.pull_verified(ds_hash).unwrap_err();
+        assert!(err.to_string().contains("SHA-256 integrity mismatch"));
     }
 }
