@@ -11,6 +11,7 @@ bitos-ai-tokenizer.workspace = true
 bitos-ai-model.workspace = true
 bitos-ai-quant.workspace = true
 futures-util.workspace = true
+serde_json.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 

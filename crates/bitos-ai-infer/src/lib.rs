@@ -6,8 +6,13 @@ pub mod engine;
 pub mod error;
 pub mod sampler;
 pub mod stream;
+pub mod structured;
 
 pub use engine::{GenerationEngine, GenerationOutput, StopReason};
 pub use error::{InferError, InferResult};
 pub use sampler::{Sampler, SamplingConfig, StandardSampler};
 pub use stream::{StreamChunk, TokenStream, Utf8StreamDecoder, generate_stream};
+pub use structured::{
+    ConstrainedDecoder, JsonGrammarState, JsonSchema, ToolCall, ToolDefinition,
+    generate_json_constrained, parse_tool_calls, validate_tool_call,
+};
