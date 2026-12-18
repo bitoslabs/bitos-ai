@@ -40,4 +40,11 @@ pub trait Tokenizer: Send + Sync {
     /// Total vocabulary size including special tokens.
     #[must_use]
     fn vocab_size(&self) -> usize;
+
+    /// Return the raw byte payload of a single token ID for streaming UTF-8 assembly.
+    ///
+    /// Returns `None` for control/special tokens or unknown IDs.
+    fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        self.decode(&[id]).ok().map(String::into_bytes)
+    }
 }

@@ -103,6 +103,14 @@ impl Tokenizer for ByteLevelTokenizer {
     fn vocab_size(&self) -> usize {
         BASE_BYTE_VOCAB_SIZE + self.special_tokens.len()
     }
+
+    fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        if (id as usize) < BASE_BYTE_VOCAB_SIZE {
+            Some(vec![id as u8])
+        } else {
+            None
+        }
+    }
 }
 
 #[cfg(test)]

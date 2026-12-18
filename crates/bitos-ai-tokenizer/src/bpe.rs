@@ -245,4 +245,8 @@ impl Tokenizer for BpeTokenizer {
     fn vocab_size(&self) -> usize {
         self.vocab.len() + self.special_tokens.len()
     }
+
+    fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
+        self.vocab.get(id as usize).cloned()
+    }
 }

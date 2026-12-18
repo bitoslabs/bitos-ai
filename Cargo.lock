@@ -187,7 +187,9 @@ dependencies = [
  "bitos-ai-model",
  "bitos-ai-quant",
  "bitos-ai-tokenizer",
+ "futures-util",
  "thiserror",
+ "tokio",
 ]
 
 [[package]]

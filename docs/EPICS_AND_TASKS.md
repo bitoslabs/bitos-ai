@@ -162,7 +162,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Generates tokens end-to-end and terminates accurately on `<|eos|>` or custom stop sequences.
 - [x] **T-07.2 [P0]** Implement sampling pipeline: Greedy, Temperature, Top-K, Top-P, Min-P, Repetition/Frequency/Presence penalties, seeded RNG.
   - *DoD:* Identical seeds yield deterministic outputs.
-- [ ] **T-07.3 [P0]** Implement async token streaming (`tokio` / `futures::Stream`) with UTF-8 multi-byte buffering.
+- [x] **T-07.3 [P0]** Implement async token streaming (`tokio` / `futures::Stream`) with UTF-8 multi-byte buffering.
   - *DoD:* Streams Thai text and emoji cleanly without split UTF-8 bytes.
 - [x] **T-07.4 [P0]** Implement **Post-Training Quantization** in `bitos-ai-quant`: **INT8 (`Q8_0`)** and **INT4 (`Q4_0`/`Q4_K`)** + quantized MatMul kernels.
   - *DoD:* Reduces model RAM 4x–8x with minimal perplexity impact.
