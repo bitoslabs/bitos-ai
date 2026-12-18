@@ -8,6 +8,7 @@
 pub mod backend;
 pub mod dtype;
 pub mod error;
+pub mod ops;
 pub mod rng;
 pub mod shape;
 pub mod storage;

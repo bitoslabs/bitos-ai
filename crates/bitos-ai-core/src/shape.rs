@@ -73,6 +73,40 @@ impl Shape {
         }
         Ok(Strides::new(strides))
     }
+
+    /// Compute the NumPy/PyTorch-compatible broadcast shape of `self` and `other`.
+    pub fn broadcast_with(&self, other: &Self) -> CoreResult<Self> {
+        let rank = self.rank().max(other.rank());
+        let mut out = vec![0usize; rank];
+
+        for i in 0..rank {
+            let a = if i < rank - self.rank() {
+                1
+            } else {
+                self.dims[i - (rank - self.rank())]
+            };
+            let b = if i < rank - other.rank() {
+                1
+            } else {
+                other.dims[i - (rank - other.rank())]
+            };
+
+            out[i] = if a == b {
+                a
+            } else if a == 1 {
+                b
+            } else if b == 1 {
+                a
+            } else {
+                return Err(CoreError::ShapeMismatch {
+                    expected: self.dims.clone(),
+                    actual: other.dims.clone(),
+                });
+            };
+        }
+
+        Ok(Self::new(out))
+    }
 }
 
 impl From<Vec<usize>> for Shape {
@@ -169,6 +203,42 @@ impl Strides {
             })?;
         }
         Ok(offset)
+    }
+
+    /// Compute zero-copy broadcast strides mapping `from_shape` into `target_shape`.
+    ///
+    /// Broadcast axes (leading prepended axes or dimensions of size 1 expanded to > 1)
+    /// receive a stride of `0`.
+    pub fn broadcast_to(&self, from_shape: &Shape, target_shape: &Shape) -> CoreResult<Self> {
+        if from_shape.rank() > target_shape.rank() {
+            return Err(CoreError::ShapeMismatch {
+                expected: target_shape.dims().to_vec(),
+                actual: from_shape.dims().to_vec(),
+            });
+        }
+        let pad = target_shape.rank() - from_shape.rank();
+        let mut out = vec![0usize; target_shape.rank()];
+
+        for (target_axis, &target_dim) in target_shape.dims().iter().enumerate() {
+            if target_axis < pad {
+                out[target_axis] = 0;
+            } else {
+                let src_axis = target_axis - pad;
+                let src_dim = from_shape.dims()[src_axis];
+                if src_dim == target_dim {
+                    out[target_axis] = self.strides[src_axis];
+                } else if src_dim == 1 {
+                    out[target_axis] = 0;
+                } else {
+                    return Err(CoreError::ShapeMismatch {
+                        expected: target_shape.dims().to_vec(),
+                        actual: from_shape.dims().to_vec(),
+                    });
+                }
+            }
+        }
+
+        Ok(Self::new(out))
     }
 }
 
