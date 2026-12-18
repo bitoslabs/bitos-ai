@@ -36,6 +36,7 @@ bitos-ai-api = { path = "crates/bitos-ai-api" }
 # Core external dependencies
 thiserror = "2"
 anyhow = "1"
+rayon = "1"
 
 [workspace.lints.rust]
 unsafe_code = "warn"

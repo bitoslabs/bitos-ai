@@ -4,6 +4,8 @@
 
 #[cfg(feature = "cpu")]
 pub mod cpu;
+#[cfg(feature = "cpu")]
+pub mod matmul;
 
 pub use bitos_ai_core::{Backend, BackendError, BackendResult};
 

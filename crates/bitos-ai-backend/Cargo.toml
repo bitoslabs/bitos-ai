@@ -7,7 +7,7 @@ repository.workspace = true
 
 [features]
 default = ["cpu"]
-cpu = []
+cpu = ["dep:rayon"]
 simd = []
 metal = []
 cuda = []
@@ -17,6 +17,7 @@ burn = []
 
 [dependencies]
 bitos-ai-core.workspace = true
+rayon = { workspace = true, optional = true }
 
 [lints]
 workspace = true

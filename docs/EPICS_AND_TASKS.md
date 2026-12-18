@@ -50,7 +50,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Supports `zeros`, `ones`, `randn`, `from_slice`, `reshape`, `transpose`, `permute`, `slice`, `contiguous`.
 - [x] **T-02.2 [P0]** Implement broadcasting and element-wise ops (`add`, `sub`, `mul`, `div`, `pow`, `exp`, `log`, `sqrt`, `neg`, `clamp`).
   - *DoD:* Unit tests pass against reference values (`< 1e-5` tolerance) across 1D–4D broadcasting.
-- [ ] **T-02.3 [P0]** Implement CPU `matmul` & `batched_matmul` (cache-tiled + `rayon` parallel + optional ARM NEON / x86 AVX2 SIMD).
+- [x] **T-02.3 [P0]** Implement CPU `matmul` & `batched_matmul` (cache-tiled + `rayon` parallel + optional ARM NEON / x86 AVX2 SIMD).
   - *DoD:* Supports 2D and 3D/4D batched matmul with verified accuracy.
 - [ ] **T-02.4 [P0]** Implement numerically stable reductions (`sum`, `mean`, `max`, `argmax`, `var`, `softmax`, `log_softmax`).
   - *DoD:* `softmax` never produces `NaN`/`Inf` on large logits.
