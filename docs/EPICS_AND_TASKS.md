@@ -142,7 +142,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Loss is computed strictly on `<|assistant|>` response tokens.
 - [x] **T-06.5 [P1]** Implement **Stage 3: DPO (Direct Preference Optimization)** on `(prompt, chosen, rejected)` tuples.
   - *DoD:* Policy log-prob margin for chosen vs. rejected increases cleanly.
-- [ ] **T-06.6 [P1]** Add Mixed Precision (`BF16`/`F16` + dynamic loss scaling) and activation checkpointing.
+- [x] **T-06.6 [P1]** Add Mixed Precision (`BF16`/`F16` + dynamic loss scaling) and activation checkpointing.
   - *DoD:* Cuts training memory ~40–50% without NaNs.
 - [x] **T-06.7 [P1]** Build **Comprehensive Evaluation Suite** (`bitos-ai eval`):
   - Perplexity (validation shards)

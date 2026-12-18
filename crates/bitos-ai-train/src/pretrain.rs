@@ -9,7 +9,9 @@ use bitos_ai_core::nn::CrossEntropyLoss;
 use bitos_ai_core::{DType, Device, Tensor};
 use bitos_ai_model::TransformerLM;
 
+use crate::checkpoint::checkpointed_forward_backward;
 use crate::error::{TrainError, TrainResult};
+use crate::mixed_precision::{GradScaler, PrecisionMode};
 use crate::optimizer::{AdamW, AdamWConfig};
 use crate::scheduler::{LrSchedule, LrScheduler};
 
@@ -121,6 +123,9 @@ pub struct PretrainTrainer {
     config: PretrainConfig,
     optimizer: AdamW,
     scheduler: LrScheduler,
+    precision: PrecisionMode,
+    activation_checkpointing: bool,
+    scaler: GradScaler,
 }
 
 impl PretrainTrainer {
@@ -145,13 +150,74 @@ impl PretrainTrainer {
             config,
             optimizer,
             scheduler,
+            precision: PrecisionMode::Fp32,
+            activation_checkpointing: false,
+            scaler: GradScaler::for_precision(PrecisionMode::Fp32),
         })
+    }
+
+    /// Enable Mixed Precision (`BF16`/`FP16` + dynamic loss scaling) and/or Activation Checkpointing.
+    #[must_use]
+    pub fn with_mixed_precision(
+        mut self,
+        precision: PrecisionMode,
+        activation_checkpointing: bool,
+    ) -> Self {
+        self.precision = precision;
+        self.activation_checkpointing = activation_checkpointing;
+        self.scaler = GradScaler::for_precision(precision);
+        self
+    }
+
+    /// Borrow the active [`GradScaler`] (useful for inspecting loss scale and skipped steps).
+    #[must_use]
+    pub const fn scaler(&self) -> &GradScaler {
+        &self.scaler
     }
 
     /// Borrow the underlying [`AdamW`] optimizer (e.g., for manual checkpoint inspection).
     #[must_use]
     pub const fn optimizer(&self) -> &AdamW {
         &self.optimizer
+    }
+
+    fn micro_batch_forward_backward(
+        &self,
+        model: &TransformerLM,
+        inputs: &[usize],
+        targets: &[usize],
+        loss_fn: &CrossEntropyLoss,
+    ) -> TrainResult<(f32, Vec<Tensor>)> {
+        if self.activation_checkpointing {
+            let res = checkpointed_forward_backward(
+                model,
+                inputs,
+                targets,
+                self.config.batch_size,
+                self.config.seq_len,
+                self.precision,
+                self.scaler.scale(),
+            )?;
+            return Ok((res.loss, res.grads));
+        }
+
+        let vocab = model.config().vocab_size;
+        let logits = model.forward(inputs, self.config.batch_size, self.config.seq_len)?;
+        let flat = logits.reshape([self.config.batch_size * self.config.seq_len, vocab])?;
+        let loss = loss_fn.forward(&flat, targets)?;
+        let raw_loss = loss.data().sum_all()?;
+        let scaled_loss = self.scaler.scale_loss(&loss)?;
+        let store = scaled_loss.backward()?;
+        let params = model.parameters();
+        let mut grads = Vec::with_capacity(params.len());
+        for p in &params {
+            let g = match store.get(p) {
+                Some(t) => t.clone(),
+                None => Tensor::zeros(p.shape().clone(), DType::F32, Device::Cpu)?,
+            };
+            grads.push(g);
+        }
+        Ok((raw_loss, grads))
     }
 
     /// Run Stage 1 pre-training on `train_tokens` (and optional `val_tokens`) for `config.max_steps`.
@@ -162,7 +228,6 @@ impl PretrainTrainer {
         val_tokens: Option<&[usize]>,
     ) -> TrainResult<Vec<StepMetrics>> {
         let loss_fn = CrossEntropyLoss::new();
-        let vocab = model.config().vocab_size;
         let accum = self.config.grad_accum_steps;
         let inv_accum = 1.0 / (accum as f32);
         let mut history = Vec::with_capacity(self.config.max_steps);
@@ -181,10 +246,9 @@ impl PretrainTrainer {
                 )?;
                 cursor = cursor.wrapping_add(self.config.batch_size * self.config.seq_len);
 
-                let logits = model.forward(&inputs, self.config.batch_size, self.config.seq_len)?;
-                let flat = logits.reshape([self.config.batch_size * self.config.seq_len, vocab])?;
-                let loss = loss_fn.forward(&flat, &targets)?;
-                let loss_val = loss.data().sum_all()?;
+                let (loss_val, micro_grads) =
+                    self.micro_batch_forward_backward(model, &inputs, &targets, &loss_fn)?;
+
                 if !loss_val.is_finite() {
                     return Err(TrainError::NumericalInstability {
                         step,
@@ -193,37 +257,31 @@ impl PretrainTrainer {
                 }
                 step_loss += loss_val * inv_accum;
 
-                let store = loss.backward()?;
-                let params = model.parameters();
-
                 match &mut accum_grads {
                     None => {
-                        let mut grads = Vec::with_capacity(params.len());
-                        for p in &params {
-                            let g = match store.get(p) {
-                                Some(t) => t.mul_scalar(inv_accum)?,
-                                None => Tensor::zeros(p.shape().clone(), DType::F32, Device::Cpu)?,
-                            };
-                            grads.push(g);
+                        let mut grads = Vec::with_capacity(micro_grads.len());
+                        for g in micro_grads {
+                            grads.push(g.mul_scalar(inv_accum)?);
                         }
                         accum_grads = Some(grads);
                     }
                     Some(grads) => {
-                        for (idx, p) in params.iter().enumerate() {
-                            if let Some(t) = store.get(p) {
-                                grads[idx] = grads[idx].add(&t.mul_scalar(inv_accum)?)?;
-                            }
+                        for (idx, g) in micro_grads.iter().enumerate() {
+                            grads[idx] = grads[idx].add(&g.mul_scalar(inv_accum)?)?;
                         }
                     }
                 }
             }
 
             let lr = self.scheduler.lr_at(step);
-            let grads = accum_grads.ok_or_else(|| {
+            let mut grads = accum_grads.ok_or_else(|| {
                 TrainError::InvalidConfig("gradient accumulation produced no gradients".into())
             })?;
             let mut params_mut = model.parameters_mut();
-            let grad_norm = self.optimizer.step_with_lr(&mut params_mut, &grads, lr)?;
+            let outcome =
+                self.scaler
+                    .step_optimizer(&mut self.optimizer, &mut params_mut, &mut grads, lr)?;
+            let grad_norm = outcome.grad_norm.unwrap_or(0.0);
 
             let (val_loss, val_ppl) = if let Some(val) = val_tokens
                 && self.config.eval_every_steps > 0
