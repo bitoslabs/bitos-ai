@@ -96,7 +96,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Verified parameter counts and logits shape `[B, T, vocab_size]`.
 - [x] **T-04.5 [P0]** Implement per-layer **KV-Cache** for fast autoregressive decoding.
   - *DoD:* Cached generation matches full-context uncached output within float tolerance.
-- [ ] **T-04.6 [P0]** Implement **`safetensors`** save/load with zero-copy `mmap` AND **External Model Loader** (Llama / Gemma / Qwen weight mapping + `GGUF` reader).
+- [x] **T-04.6 [P0]** Implement **`safetensors`** save/load with zero-copy `mmap` AND **External Model Loader** (Llama / Gemma / Qwen weight mapping + `GGUF` reader).
   - *DoD:* Loads external open-weights checkpoints without requiring training from scratch first.
 - [ ] **T-04.7 [P1]** Implement **Model Registry** (local manifest tracking model ID, architecture, SHA-256 hash, license, provenance per ADR-006).
   - *DoD:* `bitos-ai` resolves models by name/hash and verifies SHA-256 integrity before loading.

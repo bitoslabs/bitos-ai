@@ -197,6 +197,8 @@ name = "bitos-ai-model"
 version = "0.1.0"
 dependencies = [
  "bitos-ai-core",
+ "memmap2",
+ "serde_json",
  "thiserror",
 ]
 

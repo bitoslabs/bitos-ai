@@ -5,17 +5,21 @@
 pub mod attention;
 pub mod block;
 pub mod error;
+pub mod external;
 pub mod ffn;
 pub mod kv_cache;
 pub mod rope;
+pub mod safetensors;
 pub mod transformer;
 
 pub use attention::CausalSelfAttention;
 pub use block::TransformerBlock;
 pub use error::{ModelError, ModelResult};
+pub use external::{ExternalArch, GgufReader, GgufTensorInfo, GgufValue};
 pub use ffn::{SwiGluFfn, default_swiglu_hidden_dim};
 pub use kv_cache::{LayerKvCache, ModelKvCache};
 pub use rope::{RopeScaling, RotaryEmbedding};
+pub use safetensors::{MmapSafetensors, SafetensorInfo, save_safetensors};
 pub use transformer::TransformerLM;
 
 /// Hyperparameters for a decoder-only Transformer (RoPE, GQA, SwiGLU, Pre-Norm RMSNorm).
