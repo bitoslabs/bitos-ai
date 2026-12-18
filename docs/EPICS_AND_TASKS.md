@@ -75,7 +75,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Trains a 32k vocab on a 10MB sample corpus within seconds.
 - [x] **T-03.3 [P0]** Implement fast merge-rank BPE Encoder & Decoder with batch parallelism.
   - *DoD:* Single-core encode throughput `> 5 MB/s`.
-- [ ] **T-03.4 [P0]** Implement special tokens & Chat Template engine (`<|bos|>`, `<|eos|>`, `<|pad|>`, `<|system|>`, `<|user|>`, `<|assistant|>`, `<|tool|>`).
+- [x] **T-03.4 [P0]** Implement special tokens & Chat Template engine (`<|bos|>`, `<|eos|>`, `<|pad|>`, `<|system|>`, `<|user|>`, `<|assistant|>`, `<|tool|>`).
   - *DoD:* Produces token IDs and assistant-only loss masks from `Vec<ChatMessage>`.
 - [ ] **T-03.5 [P1]** Implement native serialization (`vocab.json` / binary) and HuggingFace `tokenizer.json` importer.
   - *DoD:* Loads both native and HuggingFace tokenizers seamlessly.

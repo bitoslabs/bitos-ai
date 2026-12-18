@@ -5,12 +5,14 @@
 pub mod bpe;
 pub mod bpe_trainer;
 pub mod byte_codec;
+pub mod chat_template;
 pub mod error;
 pub mod pre_tokenizer;
 
 pub use bpe::BpeTokenizer;
 pub use bpe_trainer::{BpeTrainer, BpeTrainerConfig};
 pub use byte_codec::{BASE_BYTE_VOCAB_SIZE, ByteLevelTokenizer};
+pub use chat_template::{ChatMessage, ChatRole, ChatTemplate, EncodedChat, SpecialTokenLookup};
 pub use error::{TokenizerError, TokenizerResult};
 pub use pre_tokenizer::PreTokenizer;
 
