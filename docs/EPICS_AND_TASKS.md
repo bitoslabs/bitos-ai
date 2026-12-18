@@ -111,7 +111,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 **Goal:** Ingest, clean, deduplicate, and shard multilingual datasets with explicit license/provenance tracking.
 
-- [ ] **T-05.1 [P0]** Streaming ingestion connectors for `.txt`, `.jsonl`, Markdown, and code repositories.
+- [x] **T-05.1 [P0]** Streaming ingestion connectors for `.txt`, `.jsonl`, Markdown, and code repositories.
   - *DoD:* Streams multi-GB files with constant memory.
 - [ ] **T-05.2 [P1]** Parquet reader (`--features parquet`) and live Nostr Relay corpus collector.
   - *DoD:* Ingests Parquet datasets and public Nostr notes into unified records.
@@ -121,9 +121,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Eliminates duplicate and near-duplicate documents (`>85%` similarity).
 - [ ] **T-05.5 [P1]** Nostr **Web of Trust (WoT)** anti-spam filter.
   - *DoD:* Retains only notes from trusted follow-graph / Zap-verified pubkeys.
-- [ ] **T-05.6 [P0]** Pre-tokenizer & `mmap` binary shard writer/reader (`.bin` with provenance + SHA-256 header).
+- [x] **T-05.6 [P0]** Pre-tokenizer & `mmap` binary shard writer/reader (`.bin` with provenance + SHA-256 header).
   - *DoD:* Zero-copy shard reads via `memmap2`.
-- [ ] **T-05.7 [P0]** `DataLoader` with deterministic shuffling, batching, sequence packing, and Train/Val split.
+- [x] **T-05.7 [P0]** `DataLoader` with deterministic shuffling, batching, sequence packing, and Train/Val split.
   - *DoD:* Yields `(input_ids, target_ids)` `[B, T]` with distributed shard-offset support.
 
 ---
