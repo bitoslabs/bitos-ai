@@ -35,7 +35,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* All public APIs return `Result<T, Error>` with zero `.unwrap()` in production paths.
 - [x] **T-01.3 [P0]** Finalize `Backend` trait (`allocate`, `matmul`, `copy_to_device`, `synchronize`) separating `Tensor` from backend-owned `TensorStorage` (ADR-003).
   - *DoD:* `bitos-ai-core` has zero dependency on network, API, CLI, or GPU vendor crates.
-- [ ] **T-01.4 [P1]** Implement optional **Candle** (`--features candle`) and **Burn** (`--features burn`) optimized backend adapters in `bitos-ai-backend` (ADR-002).
+- [x] **T-01.4 [P1]** Implement optional **Candle** (`--features candle`) and **Burn** (`--features burn`) optimized backend adapters in `bitos-ai-backend` (ADR-002).
   - *DoD:* Models execute identically on `CpuBackend` and `Candle`/`Burn` adapters.
 - [x] **T-01.5 [P1]** Add `tracing` structured logs, `criterion` benchmarks (`512x512` / `1024x1024` MatMul GFLOPS, Tokens/sec), and GitHub Actions CI (Linux + macOS).
   - *DoD:* `cargo fmt --check`, `cargo clippy`, `cargo test`, and `cargo bench` run cleanly in CI.
