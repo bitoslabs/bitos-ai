@@ -71,9 +71,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 - [x] **T-03.1 [P0]** Implement UTF-8 byte-level pre-tokenizer (handling Latin, Thai, Lao scripts, numbers, code punctuation, whitespace).
   - *DoD:* 100% lossless round-trip `decode(encode(text)) == text` across EN, TH, LO, code, and emoji.
-- [ ] **T-03.2 [P0]** Implement Byte-level BPE Trainer (configurable 8k/32k/64k vocab).
+- [x] **T-03.2 [P0]** Implement Byte-level BPE Trainer (configurable 8k/32k/64k vocab).
   - *DoD:* Trains a 32k vocab on a 10MB sample corpus within seconds.
-- [ ] **T-03.3 [P0]** Implement fast merge-rank BPE Encoder & Decoder with batch parallelism.
+- [x] **T-03.3 [P0]** Implement fast merge-rank BPE Encoder & Decoder with batch parallelism.
   - *DoD:* Single-core encode throughput `> 5 MB/s`.
 - [ ] **T-03.4 [P0]** Implement special tokens & Chat Template engine (`<|bos|>`, `<|eos|>`, `<|pad|>`, `<|system|>`, `<|user|>`, `<|assistant|>`, `<|tool|>`).
   - *DoD:* Produces token IDs and assistant-only loss masks from `Vec<ChatMessage>`.

@@ -2,10 +2,14 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod bpe;
+pub mod bpe_trainer;
 pub mod byte_codec;
 pub mod error;
 pub mod pre_tokenizer;
 
+pub use bpe::BpeTokenizer;
+pub use bpe_trainer::{BpeTrainer, BpeTrainerConfig};
 pub use byte_codec::{BASE_BYTE_VOCAB_SIZE, ByteLevelTokenizer};
 pub use error::{TokenizerError, TokenizerResult};
 pub use pre_tokenizer::PreTokenizer;
