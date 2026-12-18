@@ -138,9 +138,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Verified LR curve across steps and resume points.
 - [x] **T-06.3 [P0]** Implement **Stage 1: Pre-Training Loop** (next-token prediction, gradient accumulation, validation perplexity, auto-checkpoint).
   - *DoD:* `Nano` model trains locally with decreasing validation loss and coherent generation.
-- [ ] **T-06.4 [P1]** Implement **Stage 2: SFT (Supervised Fine-Tuning)** with assistant-only loss masking.
+- [x] **T-06.4 [P1]** Implement **Stage 2: SFT (Supervised Fine-Tuning)** with assistant-only loss masking.
   - *DoD:* Loss is computed strictly on `<|assistant|>` response tokens.
-- [ ] **T-06.5 [P1]** Implement **Stage 3: DPO (Direct Preference Optimization)** on `(prompt, chosen, rejected)` tuples.
+- [x] **T-06.5 [P1]** Implement **Stage 3: DPO (Direct Preference Optimization)** on `(prompt, chosen, rejected)` tuples.
   - *DoD:* Policy log-prob margin for chosen vs. rejected increases cleanly.
 - [ ] **T-06.6 [P1]** Add Mixed Precision (`BF16`/`F16` + dynamic loss scaling) and activation checkpointing.
   - *DoD:* Cuts training memory ~40–50% without NaNs.
