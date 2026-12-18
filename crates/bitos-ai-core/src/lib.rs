@@ -8,6 +8,7 @@
 pub mod backend;
 pub mod dtype;
 pub mod error;
+pub mod rng;
 pub mod shape;
 pub mod storage;
 pub mod tensor;
@@ -16,6 +17,7 @@ pub mod types;
 pub use backend::Backend;
 pub use dtype::{DType, Device};
 pub use error::{BackendError, BackendResult, CoreError, CoreResult};
+pub use rng::SeededRng;
 pub use shape::{Shape, Strides};
 pub use storage::{OpaqueDeviceStorage, TensorStorage};
 pub use tensor::Tensor;

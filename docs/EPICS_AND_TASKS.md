@@ -46,7 +46,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 **Goal:** Build the native Rust N-dimensional Tensor and reverse-mode Autograd engine from scratch.
 
-- [ ] **T-02.1 [P0]** Implement `TensorStorage`, `Shape`, `Strides`, and `DType` (`F32`, `F16`, `BF16`, `I8`).
+- [x] **T-02.1 [P0]** Implement `TensorStorage`, `Shape`, `Strides`, and `DType` (`F32`, `F16`, `BF16`, `I8`).
   - *DoD:* Supports `zeros`, `ones`, `randn`, `from_slice`, `reshape`, `transpose`, `permute`, `slice`, `contiguous`.
 - [ ] **T-02.2 [P0]** Implement broadcasting and element-wise ops (`add`, `sub`, `mul`, `div`, `pow`, `exp`, `log`, `sqrt`, `neg`, `clamp`).
   - *DoD:* Unit tests pass against reference values (`< 1e-5` tolerance) across 1D–4D broadcasting.

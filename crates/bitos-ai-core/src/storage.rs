@@ -9,8 +9,9 @@ use std::any::Any;
 use std::fmt;
 use std::sync::Arc;
 
-use crate::dtype::{DType, Device};
+use crate::dtype::{DType, Device, f32_to_bf16_bits, f32_to_f16_bits};
 use crate::error::{CoreError, CoreResult};
+use crate::rng::SeededRng;
 
 /// Opaque device buffer owned by a non-CPU backend (Metal, CUDA, wgpu, Candle, Burn).
 pub struct OpaqueDeviceStorage {
@@ -116,10 +117,79 @@ impl TensorStorage {
         }
     }
 
+    /// Allocate a one-initialized CPU storage buffer for `len` elements of `dtype`.
+    #[must_use]
+    pub fn ones_cpu(len: usize, dtype: DType) -> Self {
+        match dtype {
+            DType::F32 => Self::CpuF32(vec![1.0; len]),
+            DType::F16 => Self::CpuF16(vec![f32_to_f16_bits(1.0); len]),
+            DType::BF16 => Self::CpuBF16(vec![f32_to_bf16_bits(1.0); len]),
+            DType::I8 => Self::CpuI8(vec![1; len]),
+        }
+    }
+
+    /// Allocate a deterministically seeded normal-distributed CPU buffer `N(mean, std^2)`.
+    #[must_use]
+    pub fn randn_cpu(len: usize, mean: f32, std: f32, seed: u64, dtype: DType) -> Self {
+        let mut rng = SeededRng::new(seed);
+        match dtype {
+            DType::F32 => {
+                let mut data = Vec::with_capacity(len);
+                for _ in 0..len {
+                    data.push(mean + std * rng.next_normal_f32());
+                }
+                Self::CpuF32(data)
+            }
+            DType::F16 => {
+                let mut data = Vec::with_capacity(len);
+                for _ in 0..len {
+                    data.push(f32_to_f16_bits(mean + std * rng.next_normal_f32()));
+                }
+                Self::CpuF16(data)
+            }
+            DType::BF16 => {
+                let mut data = Vec::with_capacity(len);
+                for _ in 0..len {
+                    data.push(f32_to_bf16_bits(mean + std * rng.next_normal_f32()));
+                }
+                Self::CpuBF16(data)
+            }
+            DType::I8 => {
+                let mut data = Vec::with_capacity(len);
+                for _ in 0..len {
+                    let v = (mean + std * rng.next_normal_f32())
+                        .round()
+                        .clamp(f32::from(i8::MIN), f32::from(i8::MAX))
+                        as i8;
+                    data.push(v);
+                }
+                Self::CpuI8(data)
+            }
+        }
+    }
+
     /// Create a CPU `f32` storage buffer from an owned `Vec<f32>`.
     #[must_use]
     pub const fn from_f32_vec(data: Vec<f32>) -> Self {
         Self::CpuF32(data)
+    }
+
+    /// Create a CPU `i8` storage buffer from an owned `Vec<i8>`.
+    #[must_use]
+    pub const fn from_i8_vec(data: Vec<i8>) -> Self {
+        Self::CpuI8(data)
+    }
+
+    /// Create a CPU `f16` bit storage buffer from an owned `Vec<u16>`.
+    #[must_use]
+    pub const fn from_f16_bits_vec(data: Vec<u16>) -> Self {
+        Self::CpuF16(data)
+    }
+
+    /// Create a CPU `bf16` bit storage buffer from an owned `Vec<u16>`.
+    #[must_use]
+    pub const fn from_bf16_bits_vec(data: Vec<u16>) -> Self {
+        Self::CpuBF16(data)
     }
 
     /// Scalar data type stored in this buffer.
@@ -175,6 +245,51 @@ impl TensorStorage {
             Self::CpuF32(v) => Ok(v.as_slice()),
             Self::CpuF16(_) | Self::CpuBF16(_) | Self::CpuI8(_) => Err(CoreError::DTypeMismatch {
                 expected: DType::F32,
+                actual: self.dtype(),
+            }),
+            Self::Device(dev) => Err(CoreError::DeviceMismatch {
+                expected: Device::Cpu,
+                actual: dev.device(),
+            }),
+        }
+    }
+
+    /// Borrow the underlying CPU `f16` bit slice, validating device and dtype.
+    pub fn as_f16_bits_slice(&self) -> CoreResult<&[u16]> {
+        match self {
+            Self::CpuF16(v) => Ok(v.as_slice()),
+            Self::CpuF32(_) | Self::CpuBF16(_) | Self::CpuI8(_) => Err(CoreError::DTypeMismatch {
+                expected: DType::F16,
+                actual: self.dtype(),
+            }),
+            Self::Device(dev) => Err(CoreError::DeviceMismatch {
+                expected: Device::Cpu,
+                actual: dev.device(),
+            }),
+        }
+    }
+
+    /// Borrow the underlying CPU `bf16` bit slice, validating device and dtype.
+    pub fn as_bf16_bits_slice(&self) -> CoreResult<&[u16]> {
+        match self {
+            Self::CpuBF16(v) => Ok(v.as_slice()),
+            Self::CpuF32(_) | Self::CpuF16(_) | Self::CpuI8(_) => Err(CoreError::DTypeMismatch {
+                expected: DType::BF16,
+                actual: self.dtype(),
+            }),
+            Self::Device(dev) => Err(CoreError::DeviceMismatch {
+                expected: Device::Cpu,
+                actual: dev.device(),
+            }),
+        }
+    }
+
+    /// Borrow the underlying CPU `i8` slice, validating device and dtype.
+    pub fn as_i8_slice(&self) -> CoreResult<&[i8]> {
+        match self {
+            Self::CpuI8(v) => Ok(v.as_slice()),
+            Self::CpuF32(_) | Self::CpuF16(_) | Self::CpuBF16(_) => Err(CoreError::DTypeMismatch {
+                expected: DType::I8,
                 actual: self.dtype(),
             }),
             Self::Device(dev) => Err(CoreError::DeviceMismatch {

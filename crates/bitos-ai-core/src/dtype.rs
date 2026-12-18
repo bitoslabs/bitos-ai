@@ -75,3 +75,116 @@ impl fmt::Display for DType {
         }
     }
 }
+
+/// Convert `f32` to `bf16` bit representation using round-to-nearest-even.
+#[must_use]
+pub fn f32_to_bf16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    if val.is_nan() {
+        return ((bits >> 16) as u16) | 0x0040;
+    }
+    let lsb = (bits >> 16) & 1;
+    let rounding_bias = 0x7FFF + lsb;
+    (bits.wrapping_add(rounding_bias) >> 16) as u16
+}
+
+/// Convert `bf16` bit representation back to `f32`.
+#[must_use]
+pub const fn bf16_bits_to_f32(bits: u16) -> f32 {
+    f32::from_bits((bits as u32) << 16)
+}
+
+/// Convert `f32` to IEEE 754 binary16 (`f16`) bit representation.
+#[must_use]
+pub fn f32_to_f16_bits(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xFF).cast_signed();
+    let mant = bits & 0x007F_FFFF;
+
+    if exp == 0xFF {
+        // Inf or NaN
+        if mant == 0 {
+            return sign | 0x7C00;
+        }
+        return sign | 0x7C00 | ((mant >> 13) as u16).max(1);
+    }
+
+    let unbiased = exp - 127;
+    if unbiased > 15 {
+        // Overflow to Inf
+        return sign | 0x7C00;
+    }
+    if unbiased < -24 {
+        // Underflow to signed zero
+        return sign;
+    }
+    if unbiased < -14 {
+        // Subnormal f16
+        let full_mant = mant | 0x0080_0000;
+        let shift = (-14 - unbiased + 13) as u32;
+        let sub = (full_mant >> shift) as u16;
+        return sign | sub;
+    }
+
+    let h_exp = ((unbiased + 15) as u16) << 10;
+    let h_mant = (mant >> 13) as u16;
+    let round_bit = (mant >> 12) & 1;
+    let sticky = (mant & 0x0FFF) != 0;
+    let rounded = h_mant + u16::from(round_bit != 0 && (sticky || (h_mant & 1) != 0));
+    sign | (h_exp + rounded)
+}
+
+/// Convert IEEE 754 binary16 (`f16`) bit representation back to `f32`.
+#[must_use]
+pub fn f16_bits_to_f32(bits: u16) -> f32 {
+    let sign = u32::from(bits & 0x8000) << 16;
+    let exp = u32::from((bits >> 10) & 0x1F);
+    let mant = u32::from(bits & 0x03FF);
+
+    if exp == 0 {
+        if mant == 0 {
+            return f32::from_bits(sign);
+        }
+        // Subnormal f16 -> normalize into f32
+        let mut m = mant;
+        let mut e: i32 = -14;
+        while (m & 0x0400) == 0 {
+            m <<= 1;
+            e -= 1;
+        }
+        m &= 0x03FF;
+        let f_exp = ((e + 127) as u32) << 23;
+        return f32::from_bits(sign | f_exp | (m << 13));
+    }
+    if exp == 0x1F {
+        // Inf or NaN
+        return f32::from_bits(sign | 0x7F80_0000 | (mant << 13));
+    }
+    let f_exp = (exp + 112) << 23;
+    f32::from_bits(sign | f_exp | (mant << 13))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bf16_roundtrip_common_values() {
+        for &v in &[0.0f32, 1.0, -1.0, 2.5, -0.125, 1024.0] {
+            let bits = f32_to_bf16_bits(v);
+            assert!((bf16_bits_to_f32(bits) - v).abs() < 1e-2);
+        }
+    }
+
+    #[test]
+    fn f16_roundtrip_common_values() {
+        for &v in &[0.0f32, 1.0, -1.0, 0.5, 3.5, -16.25] {
+            let bits = f32_to_f16_bits(v);
+            assert!((f16_bits_to_f32(bits) - v).abs() < 1e-3);
+        }
+        assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::INFINITY)).is_infinite());
+        assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+    }
+}
