@@ -102,7 +102,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* `bitos-ai` resolves models by name/hash and verifies SHA-256 integrity before loading.
 - [x] **T-04.8 [P1]** Implement **LoRA / Adapter layers** (`q_proj`, `k_proj`, `v_proj`, `o_proj`, FFN) with merge/unmerge support.
   - *DoD:* Trains only low-rank `(A, B)` matrices on frozen base weights and merges cleanly.
-- [ ] **T-04.9 [P2]** Implement tiled Flash / Memory-Efficient Attention and Paged KV-Cache.
+- [x] **T-04.9 [P2]** Implement tiled Flash / Memory-Efficient Attention and Paged KV-Cache.
   - *DoD:* Reduces attention memory from $O(T^2)$ to $O(T)$.
 
 ---

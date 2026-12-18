@@ -7,8 +7,10 @@ pub mod block;
 pub mod error;
 pub mod external;
 pub mod ffn;
+pub mod flash_attention;
 pub mod kv_cache;
 pub mod lora;
+pub mod paged_kv;
 pub mod registry;
 pub mod rope;
 pub mod safetensors;
@@ -19,8 +21,15 @@ pub use block::TransformerBlock;
 pub use error::{ModelError, ModelResult};
 pub use external::{ExternalArch, GgufReader, GgufTensorInfo, GgufValue};
 pub use ffn::{SwiGluFfn, default_swiglu_hidden_dim};
+pub use flash_attention::{
+    FlashAttentionConfig, flash_attention_forward, flash_attention_scratch_bytes,
+    standard_attention_score_bytes,
+};
 pub use kv_cache::{LayerKvCache, ModelKvCache};
 pub use lora::{LoraConfig, LoraLinear};
+pub use paged_kv::{
+    BlockId, PagedKvConfig, PagedKvPool, SequenceKvTable, paged_flash_attention_forward,
+};
 pub use registry::{ModelManifestEntry, ModelRegistry, compute_file_sha256};
 pub use rope::{RopeScaling, RotaryEmbedding};
 pub use safetensors::{MmapSafetensors, SafetensorInfo, save_safetensors};
