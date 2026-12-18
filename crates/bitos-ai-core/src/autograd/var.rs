@@ -110,6 +110,11 @@ enum Op {
         weight: Var,
         indices: Vec<usize>,
     },
+    Rope {
+        input: Var,
+        cos: Tensor,
+        sin: Tensor,
+    },
 }
 
 impl Op {
@@ -140,7 +145,8 @@ impl Op {
             | Self::Mean { input, .. }
             | Self::Softmax { input, .. }
             | Self::LogSoftmax { input, .. }
-            | Self::EmbeddingLookup { weight: input, .. } => SmallParents::One(input.clone()),
+            | Self::EmbeddingLookup { weight: input, .. }
+            | Self::Rope { input, .. } => SmallParents::One(input.clone()),
         }
     }
 }
@@ -529,6 +535,22 @@ impl Var {
             Op::EmbeddingLookup {
                 weight: weight.clone(),
                 indices: indices.to_vec(),
+            },
+        ))
+    }
+
+    /// Differentiable half-split Rotary Positional Embedding (RoPE) rotation.
+    ///
+    /// Expects `self` of shape `[B, H, T, D]` (even `D`) and `cos`/`sin` of shape `[T, D / 2]`.
+    pub fn apply_rope(&self, cos: &Tensor, sin: &Tensor) -> CoreResult<Self> {
+        let out = apply_rope_raw(self.data(), cos, sin, false)?;
+        Ok(Self::from_op(
+            out,
+            self.requires_grad(),
+            Op::Rope {
+                input: self.clone(),
+                cos: cos.clone(),
+                sin: sin.clone(),
             },
         ))
     }
@@ -981,5 +1003,77 @@ fn propagate_node(node: &Var, g: &Tensor, store: &mut GradStore) -> CoreResult<(
             }
             Ok(())
         }
+        Op::Rope { input, cos, sin } => {
+            if input.requires_grad() {
+                let dx = apply_rope_raw(g, cos, sin, true)?;
+                store.accumulate(input.id(), dx)?;
+            }
+            Ok(())
+        }
     }
+}
+
+/// Apply forward (`inverse = false`) or inverse (`inverse = true`, transpose rotation)
+/// half-split RoPE to a 4-D tensor `[B, H, T, D]` with `cos`/`sin` of shape `[T, D/2]`.
+fn apply_rope_raw(x: &Tensor, cos: &Tensor, sin: &Tensor, inverse: bool) -> CoreResult<Tensor> {
+    if x.rank() != 4 {
+        return Err(CoreError::RankMismatch {
+            expected: 4,
+            actual: x.rank(),
+        });
+    }
+    let dims = x.dims();
+    let (batch, heads, seq_len, head_dim) = (dims[0], dims[1], dims[2], dims[3]);
+    if head_dim == 0 || !head_dim.is_multiple_of(2) {
+        return Err(CoreError::InvalidShape {
+            shape: dims.to_vec(),
+            reason: format!("RoPE requires positive even head_dim, got {head_dim}"),
+        });
+    }
+    let half = head_dim / 2;
+    let expected_cache = [seq_len, half];
+    if cos.dims() != expected_cache {
+        return Err(CoreError::ShapeMismatch {
+            expected: expected_cache.to_vec(),
+            actual: cos.dims().to_vec(),
+        });
+    }
+    if sin.dims() != expected_cache {
+        return Err(CoreError::ShapeMismatch {
+            expected: expected_cache.to_vec(),
+            actual: sin.dims().to_vec(),
+        });
+    }
+
+    let x_c = x.contiguous()?;
+    let cos_c = cos.contiguous()?;
+    let sin_c = sin.contiguous()?;
+    let x_data = x_c.as_f32_slice()?;
+    let cos_data = cos_c.as_f32_slice()?;
+    let sin_data = sin_c.as_f32_slice()?;
+
+    let mut out = vec![0.0f32; x_data.len()];
+    let bh = batch * heads;
+
+    for bh_idx in 0..bh {
+        for t in 0..seq_len {
+            let base = (bh_idx * seq_len + t) * head_dim;
+            let trig_base = t * half;
+            for d in 0..half {
+                let x1 = x_data[base + d];
+                let x2 = x_data[base + half + d];
+                let c = cos_data[trig_base + d];
+                let s = sin_data[trig_base + d];
+                if inverse {
+                    out[base + d] = x1 * c + x2 * s;
+                    out[base + half + d] = x2 * c - x1 * s;
+                } else {
+                    out[base + d] = x1 * c - x2 * s;
+                    out[base + half + d] = x2 * c + x1 * s;
+                }
+            }
+        }
+    }
+
+    Tensor::from_storage(x.shape().clone(), TensorStorage::from_f32_vec(out))
 }

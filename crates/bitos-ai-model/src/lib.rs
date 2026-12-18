@@ -3,8 +3,10 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod error;
+pub mod rope;
 
 pub use error::{ModelError, ModelResult};
+pub use rope::{RopeScaling, RotaryEmbedding};
 
 /// Hyperparameters for a decoder-only Transformer (RoPE, GQA, SwiGLU, RMSNorm).
 #[derive(Debug, Clone, PartialEq, Eq)]

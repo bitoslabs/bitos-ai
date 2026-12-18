@@ -86,7 +86,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
 
 **Goal:** Build a modern decoder-only Transformer AND support loading external open-weights models with provenance metadata.
 
-- [ ] **T-04.1 [P0]** Implement **RoPE** (Rotary Positional Embeddings) with sin/cos cache and NTK/YaRN context scaling.
+- [x] **T-04.1 [P0]** Implement **RoPE** (Rotary Positional Embeddings) with sin/cos cache and NTK/YaRN context scaling.
   - *DoD:* Passes relative-position invariance tests across variable context lengths.
 - [ ] **T-04.2 [P0]** Implement Causal Multi-Head Attention & **Grouped-Query Attention (GQA)**.
   - *DoD:* Supports `n_kv_heads <= n_heads` with strict causal masking.
