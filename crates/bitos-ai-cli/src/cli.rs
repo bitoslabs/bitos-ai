@@ -50,6 +50,8 @@ pub enum Commands {
     Chat(ChatArgs),
     /// Start OpenAI-compatible HTTP/SSE & WebSocket API server.
     Serve(ServeArgs),
+    /// Start a self-hosted BUD-01 content-addressed Blossom blob server.
+    Blossom(BlossomServeArgs),
     /// Run Nostr NIP-90 DVM AI provider node.
     Nostr {
         #[command(subcommand)]
@@ -452,6 +454,36 @@ pub struct ServeArgs {
     /// Draft tokens proposed per target verification step (1..=16; default 4).
     #[arg(long, env = "BITOS_AI_DRAFT_K", default_value_t = 4)]
     pub draft_k: usize,
+}
+
+#[derive(Debug, Args)]
+pub struct BlossomServeArgs {
+    /// Address to bind the self-hosted BUD-01 Blossom blob server.
+    #[arg(long, env = "BITOS_AI_BLOSSOM_BIND", default_value = "127.0.0.1:9095")]
+    pub bind: String,
+    /// Directory where content-addressed blobs are stored (created if missing).
+    #[arg(
+        long,
+        env = "BITOS_AI_BLOSSOM_DATA_DIR",
+        default_value = "data/blossom"
+    )]
+    pub data_dir: PathBuf,
+    /// Maximum accepted upload size in bytes (must be > 0; default 64 MiB).
+    #[arg(
+        long,
+        env = "BITOS_AI_BLOSSOM_MAX_UPLOAD_BYTES",
+        default_value_t = 67_108_864
+    )]
+    pub max_upload_bytes: usize,
+    /// Reject uploads and deletes while still serving existing blobs.
+    #[arg(long, env = "BITOS_AI_BLOSSOM_READ_ONLY", default_value_t = false)]
+    pub read_only: bool,
+    /// TLS certificate chain files, DER or PEM (leaf first; comma-separated or repeated), to serve HTTPS.
+    #[arg(long, env = "BITOS_AI_TLS_CERT", value_delimiter = ',')]
+    pub tls_cert: Vec<PathBuf>,
+    /// PKCS#8 private key file, DER or PEM, for native HTTPS (required with `--tls-cert`).
+    #[arg(long, env = "BITOS_AI_TLS_KEY")]
+    pub tls_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2330,5 +2362,53 @@ mod tests {
         assert_eq!(agent.top_k, 0);
         assert!(agent.min_p.abs() < 1e-6);
         assert!((agent.repetition_penalty - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn parses_blossom_flags_and_defaults() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "blossom"]).unwrap();
+        let Commands::Blossom(args) = defaults.command else {
+            panic!("expected blossom subcommand");
+        };
+        assert_eq!(args.bind, "127.0.0.1:9095");
+        assert_eq!(args.data_dir, PathBuf::from("data/blossom"));
+        assert_eq!(args.max_upload_bytes, 67_108_864);
+        assert!(!args.read_only);
+        assert_eq!(args.tls_cert, Vec::<PathBuf>::new());
+        assert_eq!(args.tls_key, None);
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "blossom",
+            "--bind",
+            "0.0.0.0:9195",
+            "--data-dir",
+            "/tmp/blossom-data",
+            "--max-upload-bytes",
+            "4096",
+            "--read-only",
+            "--tls-cert",
+            "leaf.der,ca.der",
+            "--tls-key",
+            "key.der",
+        ])
+        .unwrap();
+        let Commands::Blossom(args) = parsed.command else {
+            panic!("expected blossom subcommand");
+        };
+        assert_eq!(args.bind, "0.0.0.0:9195");
+        assert_eq!(args.data_dir, PathBuf::from("/tmp/blossom-data"));
+        assert_eq!(args.max_upload_bytes, 4096);
+        assert!(args.read_only);
+        assert_eq!(
+            args.tls_cert,
+            vec![PathBuf::from("leaf.der"), PathBuf::from("ca.der")]
+        );
+        assert_eq!(args.tls_key, Some(PathBuf::from("key.der")));
+
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "blossom", "--max-upload-bytes", "nope"]).is_err(),
+            "invalid --max-upload-bytes must be rejected"
+        );
     }
 }

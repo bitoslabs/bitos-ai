@@ -16,6 +16,10 @@ pub enum SdkError {
     #[error("transport error: {0}")]
     Transport(String),
 
+    /// WebSocket connection, transport, or protocol failure.
+    #[error("WebSocket error: {0}")]
+    WebSocket(String),
+
     /// Server returned a non-success HTTP status.
     #[error("HTTP request failed with status {status}: {message}")]
     HttpStatus {

@@ -26,6 +26,9 @@
 //! println!("{}", reply.text);
 //! # Ok::<(), Box<dyn std::error::Error>>(())
 //! ```
+//!
+//! WebSocket streaming is available through `WsChatClient` when the default
+//! `ws` feature is enabled; see the `ws` module for a quick-start example.
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
@@ -35,6 +38,8 @@ pub mod local;
 pub mod marketplace;
 pub mod nostr;
 pub mod types;
+#[cfg(feature = "ws")]
+pub mod ws;
 
 pub use bitos_ai_net::nostr::{InMemoryRelayBus, NostrKeypair, RelayPool, RelayTransport};
 pub use error::{SdkError, SdkResult};
@@ -50,6 +55,8 @@ pub use types::{
     ChatMessage, ChatReply, ChatRole, CompletionReply, InferenceBackend, SamplingConfig,
     ServerHealth,
 };
+#[cfg(feature = "ws")]
+pub use ws::WsChatClient;
 
 use bitos_ai_model::TransformerLM;
 use bitos_ai_tokenizer::{SpecialTokenLookup, Tokenizer};

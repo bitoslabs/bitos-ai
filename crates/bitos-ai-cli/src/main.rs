@@ -3,6 +3,7 @@
 mod agent;
 mod chat;
 mod cli;
+mod cmd_blossom;
 mod cmd_data;
 mod cmd_hub;
 mod cmd_lora;
@@ -539,6 +540,7 @@ fn main() -> Result<()> {
             } => run_tokenizer_train(input, *vocab_size, output.as_deref())?,
         },
         Commands::Serve(args) => run_serve(args)?,
+        Commands::Blossom(args) => cmd_blossom::run_blossom(args)?,
         Commands::Data { action } => match action {
             DataAction::Prepare {
                 input,

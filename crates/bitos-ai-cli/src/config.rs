@@ -362,6 +362,7 @@ impl AppConfig {
             Commands::Info
             | Commands::Tokenizer { .. }
             | Commands::Hub { .. }
+            | Commands::Blossom(_)
             | Commands::Eval(_)
             | Commands::Quantize(_)
             | Commands::Data { .. }

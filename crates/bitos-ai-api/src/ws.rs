@@ -35,6 +35,16 @@ pub enum WsClientMessage {
         #[serde(default)]
         stop: Option<Vec<String>>,
         #[serde(default)]
+        top_k: Option<usize>,
+        #[serde(default)]
+        min_p: Option<f32>,
+        #[serde(default)]
+        repetition_penalty: Option<f32>,
+        #[serde(default)]
+        frequency_penalty: Option<f32>,
+        #[serde(default)]
+        presence_penalty: Option<f32>,
+        #[serde(default)]
         seed: Option<u64>,
     },
     /// Immediately cancel the active generation and drop backend compute.
@@ -128,6 +138,21 @@ async fn handle_axum_socket(mut socket: WebSocket, inference: Arc<dyn InferenceS
     let _ = session_task.await;
 }
 
+/// Validate optional sampling overrides that the inference engine does not
+/// already normalize, matching the HTTP API's range checks.
+fn validate_sampling_overrides(
+    min_p: Option<f32>,
+    repetition_penalty: Option<f32>,
+) -> Result<(), String> {
+    if min_p.is_some_and(|value| !value.is_finite() || !(0.0..1.0).contains(&value)) {
+        return Err("min_p must be finite and in [0.0, 1.0)".to_owned());
+    }
+    if repetition_penalty.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+        return Err("repetition_penalty must be finite and > 0.0".to_owned());
+    }
+    Ok(())
+}
+
 async fn handle_client_frame(
     raw: &str,
     inference: &Arc<dyn InferenceService>,
@@ -169,8 +194,26 @@ async fn handle_client_frame(
             top_p,
             max_tokens,
             stop,
+            top_k,
+            min_p,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
             seed,
         }) => {
+            *req_counter += 1;
+            let req_id = request_id.unwrap_or_else(|| format!("ws-bitos-{req_counter}"));
+
+            if let Err(message) = validate_sampling_overrides(min_p, repetition_penalty) {
+                let _ = outgoing
+                    .send(WsServerMessage::Error {
+                        request_id: Some(req_id),
+                        message,
+                    })
+                    .await;
+                return;
+            }
+
             if let Some(prev) = active.take() {
                 drop(prev.stream);
                 let _ = outgoing
@@ -180,8 +223,6 @@ async fn handle_client_frame(
                     .await;
             }
 
-            *req_counter += 1;
-            let req_id = request_id.unwrap_or_else(|| format!("ws-bitos-{req_counter}"));
             let svc_msgs: Vec<ServiceChatMessage> = messages
                 .into_iter()
                 .map(|m| ServiceChatMessage {
@@ -189,13 +230,18 @@ async fn handle_client_frame(
                     content: m.content,
                 })
                 .collect();
+            let defaults = SamplingConfig::default();
             let sampling = SamplingConfig {
-                temperature: temperature.unwrap_or(0.7),
-                top_p: top_p.unwrap_or(0.9),
-                max_new_tokens: max_tokens.unwrap_or(256),
+                temperature: temperature.unwrap_or(defaults.temperature),
+                top_k: top_k.unwrap_or(defaults.top_k),
+                top_p: top_p.unwrap_or(defaults.top_p),
+                min_p: min_p.unwrap_or(defaults.min_p),
+                repetition_penalty: repetition_penalty.unwrap_or(defaults.repetition_penalty),
+                max_new_tokens: max_tokens.unwrap_or(defaults.max_new_tokens),
+                frequency_penalty: frequency_penalty.unwrap_or(defaults.frequency_penalty),
+                presence_penalty: presence_penalty.unwrap_or(defaults.presence_penalty),
+                seed: seed.unwrap_or(defaults.seed),
                 stop_sequences: stop.unwrap_or_default(),
-                seed: seed.unwrap_or(42),
-                ..SamplingConfig::default()
             };
 
             match inference.chat_stream(&svc_msgs, &sampling) {
@@ -291,10 +337,11 @@ pub async fn drive_ws_session(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
     use std::time::Duration;
 
-    use bitos_ai_infer::{GenerationOutput, InferResult, StreamChunk};
+    use bitos_ai_infer::{GenerationOutput, InferResult, StopReason, StreamChunk};
     use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_tokenizer::{ByteLevelTokenizer, Tokenizer};
 
@@ -360,6 +407,224 @@ mod tests {
         ) -> ApiResult<TokenStream> {
             unreachable!()
         }
+    }
+
+    type CaptureSlot = Arc<Mutex<Option<(Vec<ServiceChatMessage>, SamplingConfig)>>>;
+
+    /// Mock service that records the messages and [`SamplingConfig`] passed to `chat_stream`.
+    struct CaptureService {
+        captured: CaptureSlot,
+    }
+
+    impl InferenceService for CaptureService {
+        fn model_id(&self) -> &'static str {
+            "mock-capture"
+        }
+
+        fn complete(&self, _prompt: &str, _config: &SamplingConfig) -> ApiResult<GenerationOutput> {
+            unreachable!()
+        }
+
+        fn chat_complete(
+            &self,
+            _messages: &[ServiceChatMessage],
+            _config: &SamplingConfig,
+        ) -> ApiResult<GenerationOutput> {
+            unreachable!()
+        }
+
+        fn chat_stream(
+            &self,
+            messages: &[ServiceChatMessage],
+            config: &SamplingConfig,
+        ) -> ApiResult<TokenStream> {
+            *self.captured.lock().unwrap() = Some((messages.to_vec(), config.clone()));
+            let (tx, rx) = mpsc::channel::<InferResult<StreamChunk>>(1);
+            tokio::spawn(async move {
+                let _ = tx
+                    .send(Ok(StreamChunk {
+                        token_id: Some(1),
+                        text_delta: "ok".to_owned(),
+                        stop_reason: Some(StopReason::EosToken),
+                    }))
+                    .await;
+            });
+            Ok(TokenStream::from_receiver(rx))
+        }
+
+        fn complete_stream(
+            &self,
+            _prompt: &str,
+            _config: &SamplingConfig,
+        ) -> ApiResult<TokenStream> {
+            unreachable!()
+        }
+    }
+
+    #[test]
+    fn ws_client_message_parses_extended_sampling_fields() {
+        let parsed: WsClientMessage = serde_json::from_str(
+            r#"{"type":"chat","request_id":"req-ext","messages":[{"role":"user","content":"hi"}],"temperature":0.3,"top_p":0.8,"max_tokens":12,"stop":["END"],"top_k":17,"min_p":0.1,"repetition_penalty":1.2,"frequency_penalty":0.25,"presence_penalty":0.35,"seed":7}"#,
+        )
+        .unwrap();
+        match parsed {
+            WsClientMessage::Chat {
+                request_id,
+                messages,
+                temperature,
+                top_p,
+                max_tokens,
+                stop,
+                top_k,
+                min_p,
+                repetition_penalty,
+                frequency_penalty,
+                presence_penalty,
+                seed,
+            } => {
+                assert_eq!(request_id.as_deref(), Some("req-ext"));
+                assert_eq!(messages.len(), 1);
+                assert_eq!(messages[0].role, "user");
+                assert_eq!(messages[0].content, "hi");
+                assert!((temperature.unwrap() - 0.3).abs() < 1e-6);
+                assert!((top_p.unwrap() - 0.8).abs() < 1e-6);
+                assert_eq!(max_tokens, Some(12));
+                assert_eq!(stop, Some(vec!["END".to_owned()]));
+                assert_eq!(top_k, Some(17));
+                assert!((min_p.unwrap() - 0.1).abs() < 1e-6);
+                assert!((repetition_penalty.unwrap() - 1.2).abs() < 1e-6);
+                assert!((frequency_penalty.unwrap() - 0.25).abs() < 1e-6);
+                assert!((presence_penalty.unwrap() - 0.35).abs() < 1e-6);
+                assert_eq!(seed, Some(7));
+            }
+            other => panic!("unexpected ws client message: {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn ws_chat_propagates_extended_sampling_fields_and_messages() {
+        let captured = Arc::new(Mutex::new(None));
+        let svc: Arc<dyn InferenceService> = Arc::new(CaptureService {
+            captured: Arc::clone(&captured),
+        });
+
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (out_tx, mut out_rx) = mpsc::channel(32);
+        let handle = tokio::spawn(drive_ws_session(svc, in_rx, out_tx));
+
+        in_tx
+            .send(
+                r#"{"type":"chat","request_id":"ext-1","messages":[{"role":"system","content":"be brief"},{"role":"user","content":"hi"}],"temperature":0.25,"top_p":0.8,"max_tokens":9,"stop":["STOP"],"top_k":13,"min_p":0.12,"repetition_penalty":1.3,"frequency_penalty":0.2,"presence_penalty":0.3,"seed":77}"#
+                    .to_owned(),
+            )
+            .await
+            .unwrap();
+
+        let mut saw_delta = false;
+        loop {
+            match out_rx.recv().await.unwrap() {
+                WsServerMessage::Delta {
+                    request_id,
+                    content,
+                } => {
+                    assert_eq!(request_id, "ext-1");
+                    assert_eq!(content, "ok");
+                    saw_delta = true;
+                }
+                WsServerMessage::Done {
+                    request_id,
+                    finish_reason,
+                } => {
+                    assert_eq!(request_id, "ext-1");
+                    assert_eq!(finish_reason, "stop");
+                    break;
+                }
+                other => panic!("unexpected ws message: {other:?}"),
+            }
+        }
+        assert!(saw_delta);
+
+        {
+            let guard = captured.lock().unwrap();
+            let (messages, config) = guard.as_ref().expect("chat_stream should be called");
+            assert_eq!(messages.len(), 2);
+            assert_eq!(messages[0].role, "system");
+            assert_eq!(messages[0].content, "be brief");
+            assert_eq!(messages[1].role, "user");
+            assert_eq!(messages[1].content, "hi");
+            assert!((config.temperature - 0.25).abs() < 1e-6);
+            assert_eq!(config.top_k, 13);
+            assert!((config.top_p - 0.8).abs() < 1e-6);
+            assert!((config.min_p - 0.12).abs() < 1e-6);
+            assert!((config.repetition_penalty - 1.3).abs() < 1e-6);
+            assert!((config.frequency_penalty - 0.2).abs() < 1e-6);
+            assert!((config.presence_penalty - 0.3).abs() < 1e-6);
+            assert_eq!(config.max_new_tokens, 9);
+            assert_eq!(config.seed, 77);
+            assert_eq!(config.stop_sequences, vec!["STOP".to_owned()]);
+        }
+
+        drop(in_tx);
+        handle.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ws_chat_invalid_sampling_emits_error_without_generation() {
+        let captured = Arc::new(Mutex::new(None));
+        let svc: Arc<dyn InferenceService> = Arc::new(CaptureService {
+            captured: Arc::clone(&captured),
+        });
+
+        let (in_tx, in_rx) = mpsc::channel(16);
+        let (out_tx, mut out_rx) = mpsc::channel(32);
+        let handle = tokio::spawn(drive_ws_session(svc, in_rx, out_tx));
+
+        in_tx
+            .send(
+                r#"{"type":"chat","request_id":"bad-min-p","messages":[{"role":"user","content":"hi"}],"min_p":1.0}"#
+                    .to_owned(),
+            )
+            .await
+            .unwrap();
+        match out_rx.recv().await.unwrap() {
+            WsServerMessage::Error {
+                request_id,
+                message,
+            } => {
+                assert_eq!(request_id.as_deref(), Some("bad-min-p"));
+                assert!(message.contains("min_p"), "unexpected message: {message}");
+            }
+            other => panic!("unexpected ws message: {other:?}"),
+        }
+
+        in_tx
+            .send(
+                r#"{"type":"chat","request_id":"bad-rep","messages":[{"role":"user","content":"hi"}],"repetition_penalty":0.0}"#
+                    .to_owned(),
+            )
+            .await
+            .unwrap();
+        match out_rx.recv().await.unwrap() {
+            WsServerMessage::Error {
+                request_id,
+                message,
+            } => {
+                assert_eq!(request_id.as_deref(), Some("bad-rep"));
+                assert!(
+                    message.contains("repetition_penalty"),
+                    "unexpected message: {message}"
+                );
+            }
+            other => panic!("unexpected ws message: {other:?}"),
+        }
+
+        assert!(
+            captured.lock().unwrap().is_none(),
+            "invalid sampling must not start generation"
+        );
+
+        drop(in_tx);
+        handle.await.unwrap();
     }
 
     #[tokio::test]

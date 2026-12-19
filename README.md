@@ -31,8 +31,8 @@
 | `bitos-ai-quant` | Post-training quantization (`Q8_0`, `Q4_0`, `Q4_K`) and quantized kernels |
 | `bitos-ai-net` | Nostr (NIP-01/44/57/60/90), Blossom (HTTP/HTTPS), LAN `mDNS`, QUIC P2P (`quinn`, TLS 1.3), idle-compute worker |
 | `bitos-ai-api` | OpenAI-compatible HTTP/SSE & WebSocket API gateway (`axum`) |
-| `bitos-ai-cli` | Unified `bitos-ai` CLI (`train`, `lora`, `eval`, `chat`, `serve`, `nostr`, `worker`, `agent`, `hub`, `marketplace`, `p2p`) |
-| `bitos-ai-sdk` | Ergonomic Rust SDK for local, HTTP server (`bitos-ai-api`, including Marketplace + HTTPS), and Nostr NIP-90 inference; thin TypeScript/Python clients in `sdks/` |
+| `bitos-ai-cli` | Unified `bitos-ai` CLI (`train`, `lora`, `eval`, `chat`, `serve`, `blossom`, `nostr`, `worker`, `agent`, `hub`, `marketplace`, `p2p`) |
+| `bitos-ai-sdk` | Ergonomic Rust SDK for local, HTTP/WS server (`bitos-ai-api`, including Marketplace + HTTPS + WebSocket chat), and Nostr NIP-90 inference; thin TypeScript/Python clients in `sdks/` |
 
 ## Quick Start
 

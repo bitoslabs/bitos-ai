@@ -3,6 +3,8 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 #[cfg(feature = "http")]
+pub mod blossom;
+#[cfg(feature = "http")]
 pub mod dto;
 pub mod error;
 #[cfg(feature = "http")]
@@ -17,6 +19,8 @@ pub mod tls;
 #[cfg(feature = "ws")]
 pub mod ws;
 
+#[cfg(feature = "http")]
+pub use blossom::{BlossomServerConfig, BlossomStore, serve_blossom};
 pub use error::{ApiError, ApiResult};
 #[cfg(feature = "http")]
 pub use marketplace::{

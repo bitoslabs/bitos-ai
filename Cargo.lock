@@ -406,6 +406,7 @@ dependencies = [
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "tungstenite",
  "webpki-roots 0.26.11",
 ]
 
