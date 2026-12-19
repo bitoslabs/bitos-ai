@@ -1,7 +1,9 @@
 //! Complete Decoder-Only `TransformerLM` (RoPE + GQA + SwiGLU + Pre-Norm RMSNorm + KV-Cache) (T-04.4 & T-04.5).
 
-use bitos_ai_core::Var;
+use std::collections::{BTreeMap, BTreeSet};
+
 use bitos_ai_core::nn::{Embedding, Linear, RmsNorm};
+use bitos_ai_core::{DType, Device, Tensor, Var};
 
 use crate::ModelConfig;
 use crate::block::TransformerBlock;
@@ -69,6 +71,117 @@ impl TransformerLM {
             final_norm,
             lm_head,
         })
+    }
+
+    /// Construct a model from validated named CPU F32 tensors using canonical safetensors names.
+    ///
+    /// Every required canonical weight must be present with the exact shape implied by `config`,
+    /// be a CPU `F32` tensor, and contain only finite values. Unknown tensor names are rejected,
+    /// except `lm_head.weight` when `config.tie_embeddings` is `true`, which is ignored to match
+    /// [`Self::load_safetensors`] behavior.
+    #[allow(clippy::too_many_lines)]
+    pub fn from_tensors(
+        config: ModelConfig,
+        tensors: &BTreeMap<String, Tensor>,
+    ) -> ModelResult<Self> {
+        config.validate()?;
+        let vocab_size = config.vocab_size;
+        let d_model = config.d_model;
+        let n_layers = config.n_layers;
+        let ffn_dim = config.ffn_dim;
+        let tie_embeddings = config.tie_embeddings;
+        let head_dim = d_model / config.n_heads;
+        let kv_dim = config.n_kv_heads * head_dim;
+
+        let mut canonical_keys = BTreeSet::new();
+        canonical_keys.insert("model.embed_tokens.weight".to_owned());
+        for i in 0..n_layers {
+            let prefix = format!("model.layers.{i}");
+            for suffix in [
+                "input_layernorm.weight",
+                "self_attn.q_proj.weight",
+                "self_attn.k_proj.weight",
+                "self_attn.v_proj.weight",
+                "self_attn.o_proj.weight",
+                "post_attention_layernorm.weight",
+                "mlp.gate_proj.weight",
+                "mlp.up_proj.weight",
+                "mlp.down_proj.weight",
+            ] {
+                canonical_keys.insert(format!("{prefix}.{suffix}"));
+            }
+        }
+        canonical_keys.insert("model.norm.weight".to_owned());
+        if !tie_embeddings {
+            canonical_keys.insert("lm_head.weight".to_owned());
+        }
+        for key in tensors.keys() {
+            let allowed_tied_lm_head = tie_embeddings && key == "lm_head.weight";
+            if !canonical_keys.contains(key) && !allowed_tied_lm_head {
+                return Err(ModelError::UnsupportedFormat(format!(
+                    "unexpected tensor `{key}` in weight map"
+                )));
+            }
+        }
+
+        let mut model = Self::new(config, 0)?;
+        model.tok_embeddings.weight =
+            weight_var(tensors, "model.embed_tokens.weight", &[vocab_size, d_model])?;
+
+        for (i, layer) in model.layers.iter_mut().enumerate() {
+            let prefix = format!("model.layers.{i}");
+            layer.attn_norm.weight = weight_var(
+                tensors,
+                &format!("{prefix}.input_layernorm.weight"),
+                &[d_model],
+            )?;
+            layer.attn.q_proj.weight = weight_var(
+                tensors,
+                &format!("{prefix}.self_attn.q_proj.weight"),
+                &[d_model, d_model],
+            )?;
+            layer.attn.k_proj.weight = weight_var(
+                tensors,
+                &format!("{prefix}.self_attn.k_proj.weight"),
+                &[kv_dim, d_model],
+            )?;
+            layer.attn.v_proj.weight = weight_var(
+                tensors,
+                &format!("{prefix}.self_attn.v_proj.weight"),
+                &[kv_dim, d_model],
+            )?;
+            layer.attn.o_proj.weight = weight_var(
+                tensors,
+                &format!("{prefix}.self_attn.o_proj.weight"),
+                &[d_model, d_model],
+            )?;
+            layer.ffn_norm.weight = weight_var(
+                tensors,
+                &format!("{prefix}.post_attention_layernorm.weight"),
+                &[d_model],
+            )?;
+            layer.ffn.gate_proj.weight = weight_var(
+                tensors,
+                &format!("{prefix}.mlp.gate_proj.weight"),
+                &[ffn_dim, d_model],
+            )?;
+            layer.ffn.up_proj.weight = weight_var(
+                tensors,
+                &format!("{prefix}.mlp.up_proj.weight"),
+                &[ffn_dim, d_model],
+            )?;
+            layer.ffn.down_proj.weight = weight_var(
+                tensors,
+                &format!("{prefix}.mlp.down_proj.weight"),
+                &[d_model, ffn_dim],
+            )?;
+        }
+
+        model.final_norm.weight = weight_var(tensors, "model.norm.weight", &[d_model])?;
+        if let Some(head) = &mut model.lm_head {
+            head.weight = weight_var(tensors, "lm_head.weight", &[vocab_size, d_model])?;
+        }
+        Ok(model)
     }
 
     /// Borrow the model configuration.
@@ -189,6 +302,43 @@ impl TransformerLM {
     }
 }
 
+fn weight_var(
+    tensors: &BTreeMap<String, Tensor>,
+    name: &str,
+    expected_shape: &[usize],
+) -> ModelResult<Var> {
+    let Some(tensor) = tensors.get(name) else {
+        return Err(ModelError::MissingWeight {
+            name: name.to_owned(),
+        });
+    };
+    if tensor.dims() != expected_shape {
+        return Err(ModelError::WeightShapeMismatch {
+            name: name.to_owned(),
+            expected: expected_shape.to_vec(),
+            actual: tensor.dims().to_vec(),
+        });
+    }
+    if tensor.dtype() != DType::F32 || tensor.device() != Device::Cpu {
+        return Err(ModelError::UnsupportedFormat(format!(
+            "weight `{name}` must be a CPU F32 tensor, got {:?} on {:?}",
+            tensor.dtype(),
+            tensor.device()
+        )));
+    }
+    let values = tensor.to_vec_f32()?;
+    if let Some((index, &value)) = values
+        .iter()
+        .enumerate()
+        .find(|(_, value)| !value.is_finite())
+    {
+        return Err(ModelError::UnsupportedFormat(format!(
+            "weight `{name}` contains non-finite value {value} at flat index {index}"
+        )));
+    }
+    Ok(Var::param(Tensor::from_slice(&values, expected_shape)?))
+}
+
 #[cfg(test)]
 mod tests {
     use bitos_ai_core::nn::CrossEntropyLoss;
@@ -248,6 +398,177 @@ mod tests {
                 );
             }
         }
+    }
+
+    fn weight_map(model: &TransformerLM) -> BTreeMap<String, Tensor> {
+        let mut map = BTreeMap::new();
+        map.insert(
+            "model.embed_tokens.weight".to_owned(),
+            model.tok_embeddings.weight.data().clone(),
+        );
+        for (i, layer) in model.layers.iter().enumerate() {
+            let prefix = format!("model.layers.{i}");
+            map.insert(
+                format!("{prefix}.input_layernorm.weight"),
+                layer.attn_norm.weight.data().clone(),
+            );
+            map.insert(
+                format!("{prefix}.self_attn.q_proj.weight"),
+                layer.attn.q_proj.weight.data().clone(),
+            );
+            map.insert(
+                format!("{prefix}.self_attn.k_proj.weight"),
+                layer.attn.k_proj.weight.data().clone(),
+            );
+            map.insert(
+                format!("{prefix}.self_attn.v_proj.weight"),
+                layer.attn.v_proj.weight.data().clone(),
+            );
+            map.insert(
+                format!("{prefix}.self_attn.o_proj.weight"),
+                layer.attn.o_proj.weight.data().clone(),
+            );
+            map.insert(
+                format!("{prefix}.post_attention_layernorm.weight"),
+                layer.ffn_norm.weight.data().clone(),
+            );
+            map.insert(
+                format!("{prefix}.mlp.gate_proj.weight"),
+                layer.ffn.gate_proj.weight.data().clone(),
+            );
+            map.insert(
+                format!("{prefix}.mlp.up_proj.weight"),
+                layer.ffn.up_proj.weight.data().clone(),
+            );
+            map.insert(
+                format!("{prefix}.mlp.down_proj.weight"),
+                layer.ffn.down_proj.weight.data().clone(),
+            );
+        }
+        map.insert(
+            "model.norm.weight".to_owned(),
+            model.final_norm.weight.data().clone(),
+        );
+        if let Some(head) = &model.lm_head {
+            map.insert("lm_head.weight".to_owned(), head.weight.data().clone());
+        }
+        map
+    }
+
+    #[test]
+    fn from_tensors_rebuilds_tied_and_untied_models_with_matching_logits() {
+        let tokens = [1usize, 4, 7, 9];
+        for tie in [true, false] {
+            let cfg = tiny_config(tie);
+            let model = TransformerLM::new(cfg.clone(), 42).unwrap();
+            let expected = model
+                .forward(&tokens, 1, tokens.len())
+                .unwrap()
+                .data()
+                .as_f32_slice()
+                .unwrap()
+                .to_vec();
+            let map = weight_map(&model);
+            let rebuilt = TransformerLM::from_tensors(cfg, &map).unwrap();
+            assert_eq!(rebuilt.num_parameters(), model.num_parameters());
+            assert_eq!(rebuilt.lm_head.is_some(), !tie);
+            let actual = rebuilt
+                .forward(&tokens, 1, tokens.len())
+                .unwrap()
+                .data()
+                .as_f32_slice()
+                .unwrap()
+                .to_vec();
+            assert_eq!(actual.len(), expected.len());
+            for (a, b) in actual.iter().zip(&expected) {
+                assert!((a - b).abs() < 1e-6, "logits differ: {a} vs {b}");
+            }
+        }
+    }
+
+    #[test]
+    fn from_tensors_validates_weights_and_rejects_unknown_tensors() {
+        let cfg = tiny_config(false);
+        let model = TransformerLM::new(cfg.clone(), 11).unwrap();
+        let base = weight_map(&model);
+
+        // Untied models require lm_head.weight.
+        let mut missing_head = base.clone();
+        missing_head.remove("lm_head.weight");
+        assert!(matches!(
+            TransformerLM::from_tensors(cfg.clone(), &missing_head),
+            Err(ModelError::MissingWeight { ref name }) if name == "lm_head.weight"
+        ));
+
+        // Missing per-layer weight reports the canonical name.
+        let mut missing_layer = base.clone();
+        missing_layer.remove("model.layers.1.mlp.down_proj.weight");
+        assert!(matches!(
+            TransformerLM::from_tensors(cfg.clone(), &missing_layer),
+            Err(ModelError::MissingWeight { ref name })
+                if name == "model.layers.1.mlp.down_proj.weight"
+        ));
+
+        // Shape mismatch.
+        let mut bad_shape = base.clone();
+        bad_shape.insert(
+            "model.norm.weight".to_owned(),
+            Tensor::ones([3], DType::F32, Device::Cpu).unwrap(),
+        );
+        assert!(matches!(
+            TransformerLM::from_tensors(cfg.clone(), &bad_shape),
+            Err(ModelError::WeightShapeMismatch { ref name, .. }) if name == "model.norm.weight"
+        ));
+
+        // Non-finite values.
+        let mut nonfinite = base.clone();
+        let mut vals = vec![1.0f32; 32];
+        vals[5] = f32::NAN;
+        nonfinite.insert(
+            "model.norm.weight".to_owned(),
+            Tensor::from_slice(&vals, [32]).unwrap(),
+        );
+        let err = TransformerLM::from_tensors(cfg.clone(), &nonfinite).unwrap_err();
+        let rendered = err.to_string();
+        assert!(
+            rendered.contains("non-finite"),
+            "unexpected error: {rendered}"
+        );
+        assert!(rendered.contains("model.norm.weight"));
+
+        // Wrong dtype.
+        let mut wrong_dtype = base.clone();
+        wrong_dtype.insert(
+            "model.norm.weight".to_owned(),
+            Tensor::from_slice_i8(&[1i8; 32], [32]).unwrap(),
+        );
+        let err = TransformerLM::from_tensors(cfg.clone(), &wrong_dtype).unwrap_err();
+        assert!(err.to_string().contains("CPU F32"));
+
+        // Unknown key rejected.
+        let mut extra = base.clone();
+        extra.insert(
+            "model.layers.0.unexpected.weight".to_owned(),
+            Tensor::zeros([2, 2], DType::F32, Device::Cpu).unwrap(),
+        );
+        let err = TransformerLM::from_tensors(cfg, &extra).unwrap_err();
+        assert!(err.to_string().contains("unexpected tensor"));
+
+        // Tied models build without lm_head and ignore a stray lm_head when present.
+        let tied_cfg = tiny_config(true);
+        let tied = TransformerLM::new(tied_cfg.clone(), 11).unwrap();
+        let tied_map = weight_map(&tied);
+        assert!(!tied_map.contains_key("lm_head.weight"));
+        let rebuilt = TransformerLM::from_tensors(tied_cfg.clone(), &tied_map).unwrap();
+        assert!(rebuilt.lm_head.is_none());
+
+        let mut with_lm_head = tied_map;
+        with_lm_head.insert(
+            "lm_head.weight".to_owned(),
+            Tensor::zeros([64, 32], DType::F32, Device::Cpu).unwrap(),
+        );
+        let rebuilt = TransformerLM::from_tensors(tied_cfg, &with_lm_head).unwrap();
+        assert!(rebuilt.lm_head.is_none());
     }
 
     #[test]

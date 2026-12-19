@@ -4,18 +4,24 @@
 //! `Q8_0` / `Q4_0` (32-element blocks) or GGUF-layout `Q4_K` (256-element super-blocks),
 //! keeps unaligned or rank < 2 tensors raw `F32`, and writes a self-contained `.btq` file.
 
+use std::collections::BTreeMap;
 use std::fs;
 use std::io::{BufWriter, Write};
 use std::path::Path;
 
-use anyhow::{Context, Result, bail};
-use bitos_ai_model::MmapSafetensors;
-use bitos_ai_quant::{Q4K_BLOCK_SIZE, QuantFormat, QuantizedTensor};
+use anyhow::{Context, Result, anyhow, bail};
+use bitos_ai_core::{Shape, Tensor};
+use bitos_ai_model::{MODEL_CONFIG_METADATA_KEY, MmapSafetensors, ModelConfig, infer_model_config};
+use bitos_ai_quant::{
+    BlockQ4_0, BlockQ4K, BlockQ8_0, Q4_0Tensor, Q4K_BLOCK_SIZE, Q4KTensor, Q8_0Tensor, QuantFormat,
+    QuantizedTensor,
+};
 
 use crate::cli::{QuantMethodArg, QuantizeArgs};
 
 const MAGIC: &[u8; 4] = b"BTQ1";
-const ARTIFACT_VERSION: u32 = 1;
+const ARTIFACT_VERSION: u32 = 2;
+const LEGACY_ARTIFACT_VERSION: u32 = 1;
 const KIND_RAW_F32: u8 = 0;
 const KIND_QUANTIZED: u8 = 1;
 
@@ -38,9 +44,10 @@ pub struct QuantArtifactEntry {
 
 /// Decoded `.btq` artifact returned by [`read_artifact`].
 #[derive(Debug, Clone, PartialEq)]
-#[allow(dead_code)] // Public helper API used by tests/future loaders.
 pub struct QuantArtifact {
     pub format_tag: u8,
+    /// Embedded metadata (v2+), including `bitos.model_config` when available.
+    pub metadata: BTreeMap<String, String>,
     pub tensors: Vec<QuantArtifactEntry>,
 }
 
@@ -169,17 +176,28 @@ fn push_u64(buf: &mut Vec<u8>, value: u64) {
     buf.extend_from_slice(&value.to_le_bytes());
 }
 
-fn serialize_artifact(format_tag: u8, entries: &[QuantArtifactEntry]) -> Result<Vec<u8>> {
+fn serialize_artifact(
+    format_tag: u8,
+    metadata: &BTreeMap<String, String>,
+    entries: &[QuantArtifactEntry],
+) -> Result<Vec<u8>> {
     let tensor_count: u32 = entries
         .len()
         .try_into()
         .context("tensor count exceeds u32::MAX")?;
+    let metadata_bytes = serde_json::to_vec(metadata).context("failed to serialize metadata")?;
+    let metadata_len: u32 = metadata_bytes
+        .len()
+        .try_into()
+        .context("metadata length exceeds u32::MAX")?;
 
     let mut out = Vec::new();
     out.extend_from_slice(MAGIC);
     push_u32(&mut out, ARTIFACT_VERSION);
     out.push(format_tag);
     push_u32(&mut out, tensor_count);
+    push_u32(&mut out, metadata_len);
+    out.extend_from_slice(&metadata_bytes);
 
     for entry in entries {
         let name_len: u32 = entry
@@ -216,7 +234,6 @@ fn serialize_artifact(format_tag: u8, entries: &[QuantArtifactEntry]) -> Result<
     Ok(out)
 }
 
-#[allow(dead_code)] // Public artifact read-back helpers used by tests/future loaders.
 fn take<'a>(data: &'a [u8], cursor: &mut usize, len: usize, what: &str) -> Result<&'a [u8]> {
     let end = cursor
         .checked_add(len)
@@ -233,14 +250,12 @@ fn take<'a>(data: &'a [u8], cursor: &mut usize, len: usize, what: &str) -> Resul
     Ok(slice)
 }
 
-#[allow(dead_code)]
 fn read_u32(data: &[u8], cursor: &mut usize, what: &str) -> Result<u32> {
     let raw = take(data, cursor, 4, what)?;
     let bytes: [u8; 4] = raw.try_into().context("internal slice length mismatch")?;
     Ok(u32::from_le_bytes(bytes))
 }
 
-#[allow(dead_code)]
 fn read_u64(data: &[u8], cursor: &mut usize, what: &str) -> Result<u64> {
     let raw = take(data, cursor, 8, what)?;
     let bytes: [u8; 8] = raw.try_into().context("internal slice length mismatch")?;
@@ -248,14 +263,12 @@ fn read_u64(data: &[u8], cursor: &mut usize, what: &str) -> Result<u64> {
 }
 
 /// Parse and validate a `.btq` artifact written by [`run_quantize`].
-#[allow(dead_code)]
 pub fn read_artifact(path: &Path) -> Result<QuantArtifact> {
     let data = fs::read(path)
         .with_context(|| format!("failed to read .btq artifact {}", path.display()))?;
     parse_artifact(&data).with_context(|| format!("invalid .btq artifact {}", path.display()))
 }
 
-#[allow(dead_code)]
 fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
     let mut cursor = 0usize;
 
@@ -265,8 +278,10 @@ fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
     }
 
     let version = read_u32(data, &mut cursor, "version")?;
-    if version != ARTIFACT_VERSION {
-        bail!("unsupported .btq version {version} (expected {ARTIFACT_VERSION})");
+    if version != LEGACY_ARTIFACT_VERSION && version != ARTIFACT_VERSION {
+        bail!(
+            "unsupported .btq version {version} (supported: {LEGACY_ARTIFACT_VERSION} and {ARTIFACT_VERSION})"
+        );
     }
 
     let format_tag = take(data, &mut cursor, 1, "format tag")?[0];
@@ -278,6 +293,15 @@ fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
     }
 
     let tensor_count = read_u32(data, &mut cursor, "tensor count")?;
+    let metadata = if version == LEGACY_ARTIFACT_VERSION {
+        BTreeMap::new()
+    } else {
+        let metadata_len = read_u32(data, &mut cursor, "metadata length")? as usize;
+        let metadata_bytes = take(data, &mut cursor, metadata_len, "metadata JSON")?;
+        serde_json::from_slice::<BTreeMap<String, String>>(metadata_bytes)
+            .context("invalid .btq metadata JSON (expected a JSON object with string values)")?
+    };
+
     // Each entry needs at least 4 + 4 + 1 + 8 = 17 bytes; guard against absurd counts
     // before allocating capacity from untrusted input.
     let min_entry_bytes = 17usize;
@@ -338,8 +362,170 @@ fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
 
     Ok(QuantArtifact {
         format_tag,
+        metadata,
         tensors,
     })
+}
+
+/// Extract the embedded model config from a `.btq` artifact's metadata.
+pub fn artifact_model_config(artifact: &QuantArtifact) -> Result<ModelConfig> {
+    let config = ModelConfig::from_safetensors_metadata(&artifact.metadata)
+        .map_err(anyhow::Error::from)
+        .context("invalid embedded model config metadata in .btq artifact")?;
+    config.ok_or_else(|| {
+        anyhow!(
+            "artifact does not embed model config metadata (`{MODEL_CONFIG_METADATA_KEY}`); \
+             re-quantize from a checkpoint with model config metadata"
+        )
+    })
+}
+
+fn checked_numel(name: &str, dims: &[usize]) -> Result<usize> {
+    dims.iter().try_fold(1usize, |acc, &dim| {
+        acc.checked_mul(dim).ok_or_else(|| {
+            anyhow!("tensor `{name}` element count overflows usize for shape {dims:?}")
+        })
+    })
+}
+
+fn decode_q8_0_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Tensor> {
+    let mut blocks = Vec::with_capacity(payload.len() / BlockQ8_0::BYTE_SIZE);
+    for chunk in payload.as_chunks::<{ BlockQ8_0::BYTE_SIZE }>().0 {
+        let scale_f16 = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let mut quants = [0i8; 32];
+        for (dst, &src) in quants.iter_mut().zip(&chunk[2..]) {
+            *dst = src.cast_signed();
+        }
+        blocks.push(BlockQ8_0 { scale_f16, quants });
+    }
+    let tensor = Q8_0Tensor::from_blocks(shape, blocks)
+        .with_context(|| format!("invalid Q8_0 block payload for tensor `{name}`"))?;
+    tensor
+        .dequantize()
+        .with_context(|| format!("failed to dequantize Q8_0 tensor `{name}`"))
+}
+
+fn decode_q4_0_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Tensor> {
+    let mut blocks = Vec::with_capacity(payload.len() / BlockQ4_0::BYTE_SIZE);
+    for chunk in payload.as_chunks::<{ BlockQ4_0::BYTE_SIZE }>().0 {
+        let scale_f16 = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let mut packed = [0u8; 16];
+        packed.copy_from_slice(&chunk[2..]);
+        blocks.push(BlockQ4_0 { scale_f16, packed });
+    }
+    let tensor = Q4_0Tensor::from_blocks(shape, blocks)
+        .with_context(|| format!("invalid Q4_0 block payload for tensor `{name}`"))?;
+    tensor
+        .dequantize()
+        .with_context(|| format!("failed to dequantize Q4_0 tensor `{name}`"))
+}
+
+fn decode_q4_k_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Tensor> {
+    let mut blocks = Vec::with_capacity(payload.len() / BlockQ4K::BYTE_SIZE);
+    for chunk in payload.as_chunks::<{ BlockQ4K::BYTE_SIZE }>().0 {
+        let d_f16 = u16::from_le_bytes([chunk[0], chunk[1]]);
+        let dmin_f16 = u16::from_le_bytes([chunk[2], chunk[3]]);
+        let mut scales = [0u8; 12];
+        scales.copy_from_slice(&chunk[4..16]);
+        let mut qs = [0u8; 128];
+        qs.copy_from_slice(&chunk[16..144]);
+        blocks.push(BlockQ4K {
+            d_f16,
+            dmin_f16,
+            scales,
+            qs,
+        });
+    }
+    let tensor = Q4KTensor::from_blocks(shape, blocks)
+        .with_context(|| format!("invalid Q4_K block payload for tensor `{name}`"))?;
+    tensor
+        .dequantize()
+        .with_context(|| format!("failed to dequantize Q4_K tensor `{name}`"))
+}
+
+fn decode_entry(entry: &QuantArtifactEntry, format_tag: u8) -> Result<Tensor> {
+    let numel = checked_numel(&entry.name, &entry.dims)?;
+    match entry.kind {
+        KIND_RAW_F32 => {
+            let expected_len = numel.checked_mul(4).ok_or_else(|| {
+                anyhow!("raw tensor `{}` byte length overflows usize", entry.name)
+            })?;
+            if entry.payload.len() != expected_len {
+                bail!(
+                    "raw tensor `{}` payload is {} bytes, expected {expected_len} bytes for shape {:?}",
+                    entry.name,
+                    entry.payload.len(),
+                    entry.dims
+                );
+            }
+            let mut values = Vec::with_capacity(numel);
+            for chunk in entry.payload.as_chunks::<4>().0 {
+                values.push(f32::from_le_bytes(*chunk));
+            }
+            Tensor::from_slice(&values, Shape::new(entry.dims.clone()))
+                .with_context(|| format!("failed to decode raw tensor `{}`", entry.name))
+        }
+        KIND_QUANTIZED => {
+            if entry.dims.len() < 2 {
+                bail!(
+                    "quantized tensor `{}` must have rank >= 2, got shape {:?}",
+                    entry.name,
+                    entry.dims
+                );
+            }
+            let (block_size, block_bytes, label) = match format_tag {
+                FORMAT_TAG_Q8_0 => (32usize, BlockQ8_0::BYTE_SIZE, "Q8_0"),
+                FORMAT_TAG_Q4_0 => (32usize, BlockQ4_0::BYTE_SIZE, "Q4_0"),
+                FORMAT_TAG_Q4_K => (Q4K_BLOCK_SIZE, BlockQ4K::BYTE_SIZE, "Q4_K"),
+                other => bail!("unsupported .btq format tag {other}"),
+            };
+            let last_dim = entry.dims.last().copied().unwrap_or(0);
+            if last_dim == 0 || !last_dim.is_multiple_of(block_size) {
+                bail!(
+                    "quantized tensor `{}` shape {:?} is not aligned to {label} block size {block_size}",
+                    entry.name,
+                    entry.dims
+                );
+            }
+            let expected_blocks = numel / block_size;
+            let expected_len = expected_blocks.checked_mul(block_bytes).ok_or_else(|| {
+                anyhow!(
+                    "quantized tensor `{}` payload length overflows usize",
+                    entry.name
+                )
+            })?;
+            if entry.payload.len() != expected_len {
+                bail!(
+                    "quantized tensor `{}` ({label}) payload is {} bytes, expected {expected_len} bytes for shape {:?} ({expected_blocks} blocks)",
+                    entry.name,
+                    entry.payload.len(),
+                    entry.dims
+                );
+            }
+            let shape = Shape::new(entry.dims.clone());
+            match format_tag {
+                FORMAT_TAG_Q8_0 => decode_q8_0_blocks(&entry.name, shape, &entry.payload),
+                FORMAT_TAG_Q4_0 => decode_q4_0_blocks(&entry.name, shape, &entry.payload),
+                FORMAT_TAG_Q4_K => decode_q4_k_blocks(&entry.name, shape, &entry.payload),
+                other => bail!("unsupported .btq format tag {other}"),
+            }
+        }
+        other => bail!("tensor `{}` has unsupported kind {other}", entry.name),
+    }
+}
+
+/// Decode all quantized/raw tensors in a `.btq` artifact back into named CPU F32 tensors.
+pub fn decode_artifact_tensors(artifact: &QuantArtifact) -> Result<BTreeMap<String, Tensor>> {
+    let mut tensors = BTreeMap::new();
+    for entry in &artifact.tensors {
+        if tensors.contains_key(&entry.name) {
+            bail!("duplicate tensor `{}` in .btq artifact", entry.name);
+        }
+        let tensor = decode_entry(entry, artifact.format_tag)
+            .with_context(|| format!("failed to decode tensor `{}`", entry.name))?;
+        tensors.insert(entry.name.clone(), tensor);
+    }
+    Ok(tensors)
 }
 
 fn write_atomic(output: &Path, bytes: &[u8]) -> Result<()> {
@@ -387,6 +573,19 @@ fn write_atomic(output: &Path, bytes: &[u8]) -> Result<()> {
     result
 }
 
+fn artifact_metadata(input: &Path, st: &MmapSafetensors) -> Result<BTreeMap<String, String>> {
+    let mut metadata = st.metadata().clone();
+    if !metadata.contains_key(MODEL_CONFIG_METADATA_KEY)
+        && let Ok(config) = infer_model_config(input)
+    {
+        config
+            .insert_safetensors_metadata(&mut metadata)
+            .map_err(anyhow::Error::from)
+            .context("failed to embed inferred model config metadata")?;
+    }
+    Ok(metadata)
+}
+
 /// Quantize a `.safetensors` checkpoint into a self-contained `.btq` artifact.
 pub fn run_quantize(args: &QuantizeArgs) -> Result<()> {
     let (format, format_tag, method_label) = resolve_method(args.method);
@@ -399,6 +598,8 @@ pub fn run_quantize(args: &QuantizeArgs) -> Result<()> {
             args.input.display()
         );
     }
+
+    let metadata = artifact_metadata(&args.input, &st)?;
 
     let mut entries: Vec<QuantArtifactEntry> = Vec::with_capacity(st.tensors().len());
     let mut quantized_count = 0usize;
@@ -455,7 +656,7 @@ pub fn run_quantize(args: &QuantizeArgs) -> Result<()> {
         }
     }
 
-    let serialized = serialize_artifact(format_tag, &entries)?;
+    let serialized = serialize_artifact(format_tag, &metadata, &entries)?;
     write_atomic(&args.output, &serialized).with_context(|| {
         format!(
             "failed to write quantized artifact {}",
@@ -501,7 +702,9 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use bitos_ai_core::{DType, Device, Shape, Tensor};
-    use bitos_ai_model::{MmapSafetensors, save_safetensors};
+    use bitos_ai_model::{
+        MODEL_CONFIG_METADATA_KEY, MmapSafetensors, ModelConfig, TransformerLM, save_safetensors,
+    };
     use bitos_ai_quant::{BlockQ4_0, BlockQ4K, BlockQ8_0, Q4_0Tensor, Q4KTensor, Q8_0Tensor};
 
     use super::*;
@@ -906,5 +1109,224 @@ mod tests {
         assert!(read_artifact(&trailing_path).is_err());
 
         assert!(read_artifact(&dir.path().join("does_not_exist.btq")).is_err());
+    }
+    fn roundtrip_config() -> ModelConfig {
+        ModelConfig {
+            vocab_size: 64,
+            d_model: 256,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 256,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        }
+    }
+
+    fn build_checkpoint(dir: &Path) -> (PathBuf, ModelConfig, TransformerLM) {
+        let config = roundtrip_config();
+        let model = TransformerLM::new(config.clone(), 17).unwrap();
+        let mut metadata = BTreeMap::new();
+        metadata.insert("license".to_owned(), "Apache-2.0".to_owned());
+        config.insert_safetensors_metadata(&mut metadata).unwrap();
+        let path = dir.join("model.safetensors");
+        model.save_safetensors(&path, &metadata).unwrap();
+        (path, config, model)
+    }
+
+    #[test]
+    fn parse_v1_artifact_without_metadata_is_backward_compatible() {
+        let values = [1.5f32, -2.0, 0.25, 3.0];
+        let mut payload = Vec::new();
+        for value in values {
+            payload.extend_from_slice(&value.to_le_bytes());
+        }
+        let name = "legacy.weight";
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(MAGIC);
+        push_u32(&mut bytes, 1);
+        bytes.push(FORMAT_TAG_Q8_0);
+        push_u32(&mut bytes, 1);
+        push_u32(&mut bytes, name.len() as u32);
+        bytes.extend_from_slice(name.as_bytes());
+        push_u32(&mut bytes, 2);
+        push_u64(&mut bytes, 2);
+        push_u64(&mut bytes, 2);
+        bytes.push(KIND_RAW_F32);
+        push_u64(&mut bytes, payload.len() as u64);
+        bytes.extend_from_slice(&payload);
+
+        let artifact = parse_artifact(&bytes).unwrap();
+        assert_eq!(artifact.format_tag, FORMAT_TAG_Q8_0);
+        assert!(artifact.metadata.is_empty());
+        assert_eq!(artifact.tensors.len(), 1);
+        assert_eq!(artifact.tensors[0].name, name);
+        assert_eq!(artifact.tensors[0].dims, vec![2, 2]);
+        assert_eq!(artifact.tensors[0].payload, payload);
+        let tensors = decode_artifact_tensors(&artifact).unwrap();
+        assert_eq!(tensors["legacy.weight"].as_f32_slice().unwrap(), &values);
+    }
+
+    #[test]
+    fn quantize_embeds_model_config_metadata_and_roundtrips_models() {
+        let dir = TempDirectory::new("roundtrip");
+        let (source, config, original) = build_checkpoint(dir.path());
+        let probe = [1usize, 7, 13, 21];
+        let expected = original
+            .forward(&probe, 1, probe.len())
+            .unwrap()
+            .data()
+            .as_f32_slice()
+            .unwrap()
+            .to_vec();
+
+        for (method, tag, min_cosine, max_diff_limit) in [
+            (QuantMethodArg::Q8_0, FORMAT_TAG_Q8_0, 0.999, 0.05f32),
+            (QuantMethodArg::Q4_0, FORMAT_TAG_Q4_0, 0.96, 0.5),
+            (QuantMethodArg::Q4K, FORMAT_TAG_Q4_K, 0.97, 0.5),
+        ] {
+            let output = dir.path().join(format!("roundtrip-{tag}.btq"));
+            run_quantize(&QuantizeArgs {
+                input: source.clone(),
+                output: output.clone(),
+                method,
+            })
+            .unwrap();
+
+            let raw_bytes = fs::read(&output).unwrap();
+            assert_eq!(u32::from_le_bytes(raw_bytes[4..8].try_into().unwrap()), 2);
+            assert_eq!(raw_bytes[8], tag);
+
+            let artifact = read_artifact(&output).unwrap();
+            assert_eq!(artifact.format_tag, tag);
+            assert_eq!(
+                artifact.metadata.get("license").map(String::as_str),
+                Some("Apache-2.0")
+            );
+            assert_eq!(
+                artifact
+                    .metadata
+                    .get(MODEL_CONFIG_METADATA_KEY)
+                    .map(String::as_str),
+                Some(config.to_metadata_json().unwrap().as_str())
+            );
+            assert_eq!(artifact_model_config(&artifact).unwrap(), config);
+            assert_eq!(artifact.tensors.len(), 11);
+            let quantized = artifact
+                .tensors
+                .iter()
+                .filter(|entry| entry.kind == KIND_QUANTIZED)
+                .count();
+            assert_eq!(quantized, 8);
+            assert_eq!(artifact.tensors.len() - quantized, 3);
+
+            let tensors = decode_artifact_tensors(&artifact).unwrap();
+            assert_eq!(tensors.len(), 11);
+            assert_eq!(tensors["model.norm.weight"].dims(), &[256]);
+            assert_eq!(
+                tensors["model.layers.0.mlp.down_proj.weight"].dims(),
+                &[256, 256]
+            );
+            let rebuilt = TransformerLM::from_tensors(config.clone(), &tensors).unwrap();
+
+            let actual = rebuilt
+                .forward(&probe, 1, probe.len())
+                .unwrap()
+                .data()
+                .as_f32_slice()
+                .unwrap()
+                .to_vec();
+            assert!(actual.iter().all(|value| value.is_finite()));
+            let sim = cosine(&expected, &actual);
+            let max_diff = expected
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!("roundtrip tag={tag}: logits cosine={sim:.6}, max_abs_diff={max_diff:.6}");
+            assert!(
+                sim > min_cosine,
+                "tag {tag} logits cosine {sim} below {min_cosine}"
+            );
+            assert!(
+                max_diff < max_diff_limit,
+                "tag {tag} max diff {max_diff} above {max_diff_limit}"
+            );
+        }
+    }
+
+    #[test]
+    fn decode_helpers_report_corrupt_and_missing_metadata_errors() {
+        let dir = TempDirectory::new("decode_errors");
+        let source = build_source(dir.path());
+        let output = dir.path().join("source.btq");
+        run_quantize(&QuantizeArgs {
+            input: source,
+            output: output.clone(),
+            method: QuantMethodArg::Q8_0,
+        })
+        .unwrap();
+        let artifact = read_artifact(&output).unwrap();
+        assert!(artifact.metadata.is_empty());
+        let err = artifact_model_config(&artifact).unwrap_err();
+        assert!(format!("{err:#}").contains("model config metadata"));
+
+        // Every tensor decodes for the valid artifact, with quantized/raw shapes preserved.
+        let tensors = decode_artifact_tensors(&artifact).unwrap();
+        assert_eq!(
+            tensors["model.layers.0.attn.q_proj.weight"].dims(),
+            &[64, 64]
+        );
+        assert_eq!(tensors["tiny.aligned.2d"].dims(), &[4, 16]);
+
+        // Wrong payload length for a quantized entry.
+        let mut bad_len = artifact.clone();
+        bad_len.tensors[0].payload.push(0);
+        let err = decode_artifact_tensors(&bad_len).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("payload"), "unexpected error: {rendered}");
+        assert!(rendered.contains("model.layers.0.attn.q_proj.weight"));
+
+        // Unaligned quantized shape.
+        let mut unaligned = artifact.clone();
+        unaligned.tensors[0].dims = vec![64, 63];
+        let err = decode_artifact_tensors(&unaligned).unwrap_err();
+        assert!(format!("{err:#}").contains("not aligned"));
+
+        // Raw tensor payload length mismatch.
+        let mut bad_raw = artifact.clone();
+        bad_raw.tensors[2].payload.truncate(3);
+        let err = decode_artifact_tensors(&bad_raw).unwrap_err();
+        assert!(format!("{err:#}").contains("expected 256 bytes"));
+
+        // Unknown kind and duplicate names.
+        let mut bad_kind = artifact.clone();
+        bad_kind.tensors[0].kind = 9;
+        let err = decode_artifact_tensors(&bad_kind).unwrap_err();
+        assert!(format!("{err:#}").contains("unsupported kind"));
+        let mut duplicate = artifact;
+        duplicate.tensors.push(duplicate.tensors[0].clone());
+        let err = decode_artifact_tensors(&duplicate).unwrap_err();
+        assert!(format!("{err:#}").contains("duplicate tensor"));
+
+        // Invalid model config metadata JSON.
+        let mut bad_metadata = BTreeMap::new();
+        bad_metadata.insert(MODEL_CONFIG_METADATA_KEY.to_owned(), "not-json".to_owned());
+        let artifact = QuantArtifact {
+            format_tag: FORMAT_TAG_Q8_0,
+            metadata: bad_metadata,
+            tensors: Vec::new(),
+        };
+        assert!(artifact_model_config(&artifact).is_err());
+
+        // Corrupt metadata JSON encoding is rejected by the parser.
+        let valid_bytes = fs::read(&output).unwrap();
+        let metadata_len = u32::from_le_bytes(valid_bytes[13..17].try_into().unwrap()) as usize;
+        let mut corrupt_metadata = valid_bytes.clone();
+        let metadata_start = 17;
+        corrupt_metadata[metadata_start..metadata_start + metadata_len].fill(b'x');
+        assert!(parse_artifact(&corrupt_metadata).is_err());
     }
 }

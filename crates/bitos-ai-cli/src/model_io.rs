@@ -1,8 +1,9 @@
 //! Model & tokenizer loading shared by `serve`, `eval`, `chat`, `agent`, and DVM commands.
 //!
-//! Loads real `.safetensors` checkpoints (with embedded model config metadata) plus
-//! native `bitos-bpe-v1` or HuggingFace `tokenizer.json` tokenizers, and falls back
-//! to a deterministic tiny demo model + byte-level tokenizer when no path is given.
+//! Loads real `.safetensors` checkpoints and quantized `.btq` artifacts (with embedded
+//! model config metadata) plus native `bitos-bpe-v1` or HuggingFace `tokenizer.json`
+//! tokenizers, and falls back to a deterministic tiny demo model + byte-level tokenizer
+//! when no path is given.
 
 use std::path::Path;
 
@@ -188,8 +189,32 @@ fn resolve_tokenizer(
     )
 }
 
-/// Load a real `.safetensors` model when `model_path` is provided, otherwise build the
-/// deterministic tiny demo model and byte-level tokenizer.
+fn has_btq_extension(path: &Path) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("btq"))
+}
+
+fn load_btq_model(model_path: &Path) -> Result<(ModelConfig, TransformerLM)> {
+    let artifact = crate::cmd_quantize::read_artifact(model_path)
+        .with_context(|| format!("failed to load .btq artifact {}", model_path.display()))?;
+    let config = crate::cmd_quantize::artifact_model_config(&artifact)
+        .with_context(|| format!("failed to read model config from {}", model_path.display()))?;
+    let tensors = crate::cmd_quantize::decode_artifact_tensors(&artifact)
+        .with_context(|| format!("failed to decode tensors from {}", model_path.display()))?;
+    let model = TransformerLM::from_tensors(config.clone(), &tensors)
+        .map_err(anyhow::Error::from)
+        .with_context(|| {
+            format!(
+                "failed to construct model weights from {}",
+                model_path.display()
+            )
+        })?;
+    Ok((config, model))
+}
+
+/// Load a real `.safetensors` or `.btq` model when `model_path` is provided, otherwise build
+/// the deterministic tiny demo model and byte-level tokenizer.
 pub fn load_local_model(
     model_path: Option<&Path>,
     tokenizer_path: Option<&Path>,
@@ -212,8 +237,12 @@ pub fn load_local_model(
         bail!("model file does not exist: {}", model_path.display());
     }
 
-    let (config, model) = bitos_ai_model::load_safetensors_auto(model_path)
-        .with_context(|| format!("failed to load model from {}", model_path.display()))?;
+    let (config, model) = if has_btq_extension(model_path) {
+        load_btq_model(model_path)?
+    } else {
+        bitos_ai_model::load_safetensors_auto(model_path)
+            .with_context(|| format!("failed to load model from {}", model_path.display()))?
+    };
     let tokenizer = resolve_tokenizer(model_path, tokenizer_path, &config)?;
 
     let tokenizer_vocab = tokenizer.vocab_size();
@@ -256,6 +285,8 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::PathBuf;
     use std::time::{SystemTime, UNIX_EPOCH};
+
+    use crate::cli::{QuantMethodArg, QuantizeArgs};
 
     use super::*;
 
@@ -466,6 +497,242 @@ mod tests {
         );
         assert!(rendered.contains("256"), "unexpected error: {rendered}");
         assert!(rendered.contains("263"), "unexpected error: {rendered}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+    fn cosine(a: &[f32], b: &[f32]) -> f64 {
+        let mut dot = 0.0f64;
+        let mut na = 0.0f64;
+        let mut nb = 0.0f64;
+        for (&x, &y) in a.iter().zip(b) {
+            let xf = f64::from(x);
+            let yf = f64::from(y);
+            dot += xf * yf;
+            na += xf * xf;
+            nb += yf * yf;
+        }
+        dot / (na.sqrt() * nb.sqrt())
+    }
+
+    fn quantize_model(source: &Path, output: &Path, method: QuantMethodArg) {
+        crate::cmd_quantize::run_quantize(&QuantizeArgs {
+            input: source.to_path_buf(),
+            output: output.to_path_buf(),
+            method,
+        })
+        .unwrap();
+    }
+
+    fn probe_logits(model: &TransformerLM) -> Vec<f32> {
+        let probe = [2usize, 7, 15, 21];
+        model
+            .forward(&probe, 1, probe.len())
+            .unwrap()
+            .data()
+            .as_f32_slice()
+            .unwrap()
+            .to_vec()
+    }
+
+    #[test]
+    fn btq_models_load_with_config_and_similar_logits_for_q8_and_q4() {
+        let dir = temp_dir("btq_q8_q4");
+        let config = tiny_config();
+        let source = dir.join("model.safetensors");
+        save_model_with_config(&source, &config, 7).unwrap();
+        let original = TransformerLM::new(config.clone(), 7).unwrap();
+        let expected = probe_logits(&original);
+
+        for (method, tag, min_cosine, max_diff) in [
+            (QuantMethodArg::Q8_0, "q8", 0.999, 0.05f32),
+            (QuantMethodArg::Q4_0, "q4", 0.96, 0.5f32),
+        ] {
+            let output = dir.join(format!("model-{tag}.btq"));
+            quantize_model(&source, &output, method);
+
+            let loaded = load_local_model(Some(&output), None, "demo").unwrap();
+            assert_eq!(loaded.config, config);
+            assert_eq!(loaded.tokenizer.kind(), "byte");
+            assert_eq!(loaded.config.vocab_size, loaded.tokenizer.vocab_size());
+            assert_eq!(loaded.model_name, output.display().to_string());
+
+            let actual = probe_logits(&loaded.model);
+            assert!(actual.iter().all(|value| value.is_finite()));
+            let sim = cosine(&expected, &actual);
+            let max_diff_observed = expected
+                .iter()
+                .zip(&actual)
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            println!("btq {tag}: logits cosine={sim:.6}, max_abs_diff={max_diff_observed:.6}");
+            assert!(sim > min_cosine, "btq {tag} cosine {sim} too low");
+            assert!(
+                max_diff_observed < max_diff,
+                "btq {tag} max diff {max_diff_observed} too large"
+            );
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn btq_q4k_quantized_and_raw_models_load() {
+        let dir = temp_dir("btq_q4k");
+
+        // d_model = 256 aligns every matrix inner dimension to Q4_K's 256-weight super-block.
+        let config = ModelConfig {
+            vocab_size: ByteLevelTokenizer::new().vocab_size(),
+            d_model: 256,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 256,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let source = dir.join("q4k.safetensors");
+        save_model_with_config(&source, &config, 9).unwrap();
+        let original = TransformerLM::new(config.clone(), 9).unwrap();
+        let expected = probe_logits(&original);
+        let output = dir.join("model-q4k.btq");
+        quantize_model(&source, &output, QuantMethodArg::Q4K);
+
+        let loaded = load_local_model(Some(&output), None, "demo").unwrap();
+        assert_eq!(loaded.config, config);
+        let actual = probe_logits(&loaded.model);
+        assert!(actual.iter().all(|value| value.is_finite()));
+        let sim = cosine(&expected, &actual);
+        let max_diff = expected
+            .iter()
+            .zip(&actual)
+            .map(|(a, b)| (a - b).abs())
+            .fold(0.0f32, f32::max);
+        println!("btq q4k: logits cosine={sim:.6}, max_abs_diff={max_diff:.6}");
+        assert!(sim > 0.97, "Q4_K logits cosine {sim} too low");
+        assert!(max_diff < 0.5, "Q4_K max diff {max_diff} too large");
+
+        // With d_model = 32 no tensor is Q4_K-aligned, so this exercises the raw F32 path
+        // inside a Q4_K-tagged artifact.
+        let raw_config = tiny_config();
+        let raw_source = dir.join("raw.safetensors");
+        save_model_with_config(&raw_source, &raw_config, 5).unwrap();
+        let raw_original = TransformerLM::new(raw_config.clone(), 5).unwrap();
+        let raw_expected = probe_logits(&raw_original);
+        let raw_output = dir.join("raw-q4k.btq");
+        quantize_model(&raw_source, &raw_output, QuantMethodArg::Q4K);
+        let raw_loaded = load_local_model(Some(&raw_output), None, "demo").unwrap();
+        assert_eq!(raw_loaded.config, raw_config);
+        let raw_actual = probe_logits(&raw_loaded.model);
+        for (a, b) in raw_expected.iter().zip(&raw_actual) {
+            assert!((a - b).abs() < 1e-6, "raw .btq logits differ: {a} vs {b}");
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn btq_resolves_tokenizer_and_accepts_uppercase_extension() {
+        let dir = temp_dir("btq_tokenizer");
+        let config = tiny_config();
+        let source = dir.join("model.safetensors");
+        save_model_with_config(&source, &config, 7).unwrap();
+        let output = dir.join("model.btq");
+        quantize_model(&source, &output, QuantMethodArg::Q8_0);
+
+        // Case-insensitive extension detection.
+        let uppercase = dir.join("UPPERCASED.BTQ");
+        std::fs::copy(&output, &uppercase).unwrap();
+        let loaded = load_local_model(Some(&uppercase), None, "demo").unwrap();
+        assert_eq!(loaded.tokenizer.kind(), "byte");
+        assert_eq!(loaded.model_name, uppercase.display().to_string());
+
+        // Secondary sidecar `<stem>.tokenizer.json` beside the .btq artifact.
+        let bpe =
+            BpeTokenizer::from_merges(Vec::new(), BpeTokenizer::default_special_tokens()).unwrap();
+        let sidecar = dir.join("model.tokenizer.json");
+        bpe.save_json(&sidecar).unwrap();
+        let loaded = load_local_model(Some(&output), None, "demo").unwrap();
+        assert_eq!(loaded.tokenizer.kind(), "bpe");
+        assert_eq!(loaded.tokenizer.vocab_size(), config.vocab_size);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn btq_reports_missing_metadata_corrupt_artifacts_and_vocab_mismatch() {
+        let dir = temp_dir("btq_errors");
+
+        // A checkpoint with no canonical tensors cannot infer config, so the artifact has
+        // no embedded model config metadata.
+        let stray = dir.join("stray.safetensors");
+        let tensor = bitos_ai_core::Tensor::randn(
+            [4, 32],
+            3,
+            bitos_ai_core::DType::F32,
+            bitos_ai_core::Device::Cpu,
+        )
+        .unwrap();
+        bitos_ai_model::save_safetensors(
+            &stray,
+            &[("foo.weight".to_owned(), &tensor)],
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        let no_metadata = dir.join("no_metadata.btq");
+        quantize_model(&stray, &no_metadata, QuantMethodArg::Q8_0);
+        let err = load_local_model(Some(&no_metadata), None, "demo")
+            .err()
+            .expect("missing model config metadata should fail");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("model config metadata"),
+            "unexpected error: {rendered}"
+        );
+
+        // Invalid magic with a .btq extension.
+        let bad_magic = dir.join("bad.btq");
+        std::fs::write(&bad_magic, b"not a btq artifact").unwrap();
+        let err = load_local_model(Some(&bad_magic), None, "demo")
+            .err()
+            .expect("bad magic should fail");
+        assert!(format!("{err:#}").contains("invalid .btq"));
+
+        // Truncated artifact.
+        let config = tiny_config();
+        let source = dir.join("model.safetensors");
+        save_model_with_config(&source, &config, 7).unwrap();
+        let valid = dir.join("valid.btq");
+        quantize_model(&source, &valid, QuantMethodArg::Q8_0);
+        let bytes = std::fs::read(&valid).unwrap();
+        let truncated = dir.join("truncated.btq");
+        std::fs::write(&truncated, &bytes[..bytes.len() - 5]).unwrap();
+        assert!(load_local_model(Some(&truncated), None, "demo").is_err());
+
+        // Tokenizer vocab mismatch against the artifact config.
+        let bpe = BpeTokenizer::from_merges(Vec::new(), Vec::new()).unwrap();
+        let tok_path = dir.join("tokenizer.json");
+        bpe.save_json(&tok_path).unwrap();
+        let err = load_local_model(Some(&valid), None, "demo")
+            .err()
+            .expect("vocab mismatch should fail");
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("vocab_size"),
+            "unexpected error: {rendered}"
+        );
+        assert!(rendered.contains("256"), "unexpected error: {rendered}");
+        assert!(rendered.contains("263"), "unexpected error: {rendered}");
+
+        // Explicit tokenizer path is honored for .btq artifacts when the vocab matches.
+        let matching =
+            BpeTokenizer::from_merges(Vec::new(), BpeTokenizer::default_special_tokens()).unwrap();
+        let matching_path = dir.join("matching-tokenizer.json");
+        matching.save_json(&matching_path).unwrap();
+        let loaded = load_local_model(Some(&valid), Some(&matching_path), "demo").unwrap();
+        assert_eq!(loaded.tokenizer.kind(), "bpe");
+        assert_eq!(loaded.tokenizer.vocab_size(), config.vocab_size);
 
         let _ = std::fs::remove_dir_all(&dir);
     }
