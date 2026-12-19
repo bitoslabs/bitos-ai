@@ -22,7 +22,7 @@ Developer reference for all **Cargo Feature Flags**, **CLI Commands & Options**,
 | `nostr` | `bitos-ai-net` | Yes | Nostr NIP-01, NIP-44, NIP-90 DVM, Discovery, Blossom (HTTP/HTTPS via rustls) |
 | `nostr-ws` | `bitos-ai-net` | Yes | Blocking WebSocket `ws://`/`wss://` relay transport (`tungstenite` + rustls) for live relays |
 | `nostr-payments` | `bitos-ai-net` | No | NIP-57 Lightning Zaps & NIP-60/61 Cashu Ecash |
-| `p2p-quic` | `bitos-ai-net` | No | QUIC P2P data plane (`iroh`/`quinn`) for Pipeline & DiLoCo |
+| `p2p-quic` | `bitos-ai-net` | No | Real QUIC P2P data plane (`quinn` + rustls TLS 1.3, `QuicP2pTransport` framed tensor streams) for Pipeline, DiLoCo & failover |
 | `lan-mdns` | `bitos-ai-net` | Yes | Zero-config local LAN peer discovery (Raspberry Pi / home clusters) |
 | `idle-guard` | `bitos-ai-net` | Yes | Host CPU/RAM/GPU/temp/battery monitor for idle-compute volunteers |
 | `parquet` | `bitos-ai-data` | No | Apache Parquet dataset reader |
@@ -59,6 +59,7 @@ cargo build --release -p bitos-ai-cli --features "cuda,candle,http,ws,nostr,nost
 | `bitos-ai worker` | Join a LAN (`mDNS`) or Internet (`Nostr`) compute cluster with idle-guard pause/drain, capability heartbeats, and peer discovery | `--role auto\|inference\|trainer\|draft`, `--layers auto\|0..6`, `--cluster-npub <npub>`, `--relays <urls>`, `--lan-mdns`, `--idle-only`, `--max-cpu 50`, `--max-ram 2048`, `--max-temp 70`, `--pause-on-battery`, `--interval-ms 1000`, `--max-cycles` |
 | `bitos-ai agent` | Run AI Agent runtime with tool/function calling & memory | `--model <path>`, `--tokenizer <file>`, `--tools <list>`, `--mode local\|remote\|nostr`, `--relays <urls>`, `--task`, `--workspace`, `--memory` |
 | `bitos-ai hub publish\|search\|pull\|verify` | Publish, search, pull, and SHA-256 verify community models, datasets, tokenizers, and LoRA adapters via Nostr kind `31995` manifests + Blossom (HTTP or HTTPS) | `publish`: `--relays`, `--blossom`, `--nsec`, `--kind model\|lora_adapter\|dataset\|tokenizer`, `--id`, `--version`, `--license`, `--provenance`, `--languages`, `--tags`, `--file <path>` (repeatable), `--manifest <out.json>`; `search`: `--relays`, `--kind`, `--id`, `--language`, `--license`, `--sha256`, `--tag`, `--json`; `pull`: `--relays`, `--blossom`, `--id-or-hash`, `--output <dir>`, `--manifest`; `verify`: `--relays`, `--blossom`, `--id-or-hash`, `--manifest` |
+| `bitos-ai marketplace` | Interact with the Compute Marketplace HTTP API via the Rust SDK (workers, jobs, escrow deposit, tick) | common: `--endpoint <url>` (`BITOS_AI_ENDPOINT`, default `http://127.0.0.1:8080`), `--api-key <key>` (`BITOS_AI_API_KEY`, never printed), `--json`; `workers list\|register --profile <json>\|deregister --worker-id`; `jobs list\|submit --request <json> [--now-ms]\|complete --job-id --cost-msats --latency-ms --settlement-ref\|fail --job-id --reason [--latency-ms]\|cancel --job-id`; `deposit --owner-id --rail lightning\|cashu:<mint> --amount-msats [--now-ms]`; `tick --heartbeat-timeout-ms --escrow-timeout-ms [--now-ms]` |
 
 ---
 
@@ -106,7 +107,7 @@ The API server exposes the in-memory compute marketplace coordinator under the s
 
 Request bodies accept an optional `now_ms` logical timestamp on mutation endpoints for deterministic testing/time-travel; otherwise wall-clock milliseconds are used.
 
-Typed clients cover the full endpoint set: Rust SDK `ServerClient::marketplace_*`, TypeScript `BitosClient.marketplace*`, and Python `BitosClient.marketplace_*` (workers, jobs, escrow deposit, complete/fail/cancel, tick). All honor the client's configured base URL, Bearer API key, and HTTPS settings.
+Typed clients cover the full endpoint set: the `bitos-ai marketplace` CLI, Rust SDK `ServerClient::marketplace_*`, TypeScript `BitosClient.marketplace*`, and Python `BitosClient.marketplace_*` (workers, jobs, escrow deposit, complete/fail/cancel, tick). All honor the client's configured base URL, Bearer API key, and HTTPS settings.
 
 ---
 
@@ -116,7 +117,7 @@ Typed clients cover the full endpoint set: Rust SDK `ServerClient::marketplace_*
 2. **Server + Client Mode:** `bitos-ai serve` exposes OpenAI-compatible HTTP/SSE + WebSocket APIs.
 3. **Nostr DVM & Marketplace Mode:** `bitos-ai nostr dvm` serves NIP-44 encrypted AI jobs on Nostr with optional Lightning Zaps / Cashu payments.
 4. **Hybrid Edge + Cloud/Nostr Mode:** Local `Nano` draft model on Raspberry Pi/laptop paired with a remote target model via speculative decoding.
-5. **Distributed Cluster Mode:** Multi-device LAN (`mDNS`) or Internet (`Nostr + QUIC iroh + Blossom`) clusters for Pipeline Parallelism, DiLoCo training, and volunteer idle-compute pools.
+5. **Distributed Cluster Mode:** Multi-device LAN (`mDNS`) or Internet (`Nostr + QUIC (quinn/TLS 1.3) + Blossom`) clusters for Pipeline Parallelism, DiLoCo training, and volunteer idle-compute pools. Build with `p2p-quic` to use `QuicP2pTransport` (`QuicTransportConfig` cert/key/root DER, peer/ticket registration, framed tensor streams, failed-peer tracking).
 6. **AI Agent Mode:** `bitos-ai agent` runs autonomous multi-step tool workflows on top of local or decentralized models. The sandboxed `web` tool performs allowlisted `http://` and `https://` GET fetches (TLS via rustls + webpki roots).
 7. **Model & Dataset Hub Mode:** `bitos-ai hub` publishes artifact files to Blossom (`http://` or `https://` with rustls/webpki roots), indexes signed kind `31995` manifests on Nostr relays, and searches, pulls, and SHA-256-verifies community models, datasets, tokenizers, and LoRA adapters by ID, `id@version`, or file hash. Pull validates manifest filenames as single safe path components before writing anything.
 

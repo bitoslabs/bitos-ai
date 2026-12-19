@@ -69,6 +69,6 @@ Following **ADR-008**, Local AI Runtime and Distributed Inference are delivered 
 | **M2: Local AI Runtime & API** | External model loading (`safetensors`/`GGUF`), INT8/INT4 quantization, CLI chat & OpenAI-compatible API | EPIC-04, EPIC-07, EPIC-08 |
 | **M3: Training & Eval Infrastructure** | Data pipeline (`mmap` shards, dedup), Pretrain/SFT/DPO/LoRA, Evaluation suite (PPL, TH/EN, Reasoning, Hallucination) | EPIC-05, EPIC-06 |
 | **M4: Nostr DVM & Worker Network** | NIP-90 DVM, NIP-44 E2EE, Node Discovery, Blossom storage, Raspberry Pi + Idle-Compute worker pool, Lightning/Cashu | EPIC-09, EPIC-10 (edge/idle) |
-| **M5: Distributed Inference** | QUIC P2P (`iroh`/`quinn`), LAN `mDNS` + Internet Pipeline Parallelism, Edge+Cloud Speculative Decoding | EPIC-10 (inference) |
+| **M5: Distributed Inference** | QUIC P2P (`quinn`, TLS 1.3), LAN `mDNS` + Internet Pipeline Parallelism, Edge+Cloud Speculative Decoding | EPIC-10 (inference) |
 | **M6: Distributed Training** | WAN-resilient DiLoCo training and community LoRA Swarm merging over QUIC + Nostr + Blossom | EPIC-10 (training) |
 | **M7: AI Ecosystem & Agents** | Model Hub, Dataset Hub, Compute Marketplace scheduler/billing, AI Agent Runtime (tools/memory), Developer SDK | EPIC-11 |
