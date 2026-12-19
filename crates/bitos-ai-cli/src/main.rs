@@ -82,6 +82,53 @@ fn enabled_features() -> Vec<&'static str> {
     feats
 }
 
+fn backend_kind_from_config(name: &str) -> Result<Option<bitos_ai_backend::BackendKind>> {
+    use bitos_ai_backend::BackendKind;
+
+    match name.trim().to_ascii_lowercase().as_str() {
+        "auto" => Ok(None),
+        "cpu" => Ok(Some(BackendKind::Cpu)),
+        "metal" => Ok(Some(BackendKind::Metal)),
+        "cuda" => Ok(Some(BackendKind::Cuda)),
+        "wgpu" => Ok(Some(BackendKind::Wgpu)),
+        "candle" => Ok(Some(BackendKind::Candle)),
+        "burn" => Ok(Some(BackendKind::Burn)),
+        other => bail!(
+            "config: [device].backend has invalid value `{other}` (expected auto | cpu | metal | cuda | wgpu | candle | burn)"
+        ),
+    }
+}
+
+/// Validate the configured compute backend and apply global thread-pool settings.
+fn configure_device(config: &config::AppConfig) -> Result<()> {
+    use bitos_ai_backend::available_backends;
+
+    if let Some(kind) = backend_kind_from_config(&config.device.backend)? {
+        let available = available_backends();
+        if !available.contains(&kind) {
+            let names: Vec<String> = available
+                .iter()
+                .map(|backend| format!("{backend:?}").to_ascii_lowercase())
+                .collect();
+            bail!(
+                "configured [device].backend `{}` is not compiled into this binary (available: {}); rebuild with the matching Cargo feature",
+                config.device.backend,
+                names.join(", ")
+            );
+        }
+    }
+    if config.device.threads > 0 {
+        let threads = config.device.threads;
+        if let Err(err) = rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build_global()
+        {
+            tracing::debug!("global thread pool already initialized: {err}");
+        }
+    }
+    Ok(())
+}
+
 fn run_info(
     config_path: &std::path::Path,
     loaded_config: Option<&config::AppConfig>,
@@ -524,6 +571,10 @@ fn main() -> Result<()> {
     init_tracing();
     let matches = Cli::command().get_matches();
     let (cli, loaded_config) = resolve_cli(&matches)?;
+    if let Some(cfg) = &loaded_config {
+        configure_device(cfg)
+            .with_context(|| format!("failed to apply device config {}", cli.config.display()))?;
+    }
     tracing::info!(
         config = %cli.config.display(),
         config_loaded = loaded_config.is_some(),
@@ -563,6 +614,9 @@ fn main() -> Result<()> {
             NostrAction::Dvm {
                 relays,
                 nsec,
+                kind_request,
+                kind_result,
+                kind_feedback,
                 model,
                 require_nip44,
                 pow_bits,
@@ -572,6 +626,9 @@ fn main() -> Result<()> {
             } => cmd_nostr::run_nostr_dvm(
                 relays,
                 nsec.as_deref(),
+                *kind_request,
+                *kind_result,
+                *kind_feedback,
                 model.as_deref(),
                 *require_nip44,
                 *pow_bits,

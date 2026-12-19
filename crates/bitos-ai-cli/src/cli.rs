@@ -210,7 +210,7 @@ pub enum DataAction {
     },
     /// Ingest public notes from Nostr relays (Web of Trust filtered).
     NostrSync {
-        #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+        #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
         relays: String,
         #[arg(long, env = "BITOS_AI_WOT_SEED")]
         wot_seed: Option<String>,
@@ -226,12 +226,47 @@ pub enum TrainStageArg {
     Dpo,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum PresetArg {
     Nano,
     Small,
     Base,
     Large,
+}
+
+/// Training compute precision selected via `--dtype`/`[device].dtype`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DtypeArg {
+    F32,
+    Bf16,
+    F16,
+}
+
+impl DtypeArg {
+    /// Parse a config `[device].dtype` value.
+    pub fn from_config_str(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "f32" => Ok(Self::F32),
+            "bf16" => Ok(Self::Bf16),
+            "f16" | "fp16" => Ok(Self::F16),
+            other => Err(format!(
+                "unknown dtype `{other}` (expected f32 | bf16 | f16)"
+            )),
+        }
+    }
+}
+
+/// Custom transformer architecture dimensions resolved from `[model]` config.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ModelDimsArg {
+    pub vocab_size: usize,
+    pub d_model: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub max_seq_len: usize,
+    pub rope_theta: f32,
+    pub tie_embeddings: bool,
 }
 
 /// Activation/pseudo-gradient compression codec for DiLoCo.
@@ -322,6 +357,30 @@ pub struct TrainArgs {
     /// Number of linear learning-rate warmup steps.
     #[arg(long, env = "BITOS_AI_WARMUP_STEPS", default_value_t = 0)]
     pub warmup_steps: usize,
+    /// Minimum cosine-decay learning rate (defaults to 10% of `--lr`).
+    #[arg(long, env = "BITOS_AI_MIN_LR")]
+    pub min_lr: Option<f32>,
+    /// Save optimizer checkpoints every N steps (0 disables; requires `--checkpoint-dir`).
+    #[arg(long, env = "BITOS_AI_SAVE_EVERY_STEPS")]
+    pub save_every_steps: Option<usize>,
+    /// Evaluate validation perplexity every N steps (0 disables periodic evaluation).
+    #[arg(long, env = "BITOS_AI_EVAL_EVERY_STEPS")]
+    pub eval_every_steps: Option<usize>,
+    /// Directory for optimizer checkpoints saved during pre-training.
+    #[arg(long, env = "BITOS_AI_CHECKPOINT_DIR")]
+    pub checkpoint_dir: Option<PathBuf>,
+    /// LoRA training dropout probability in `[0, 1)`.
+    #[arg(long, env = "BITOS_AI_LORA_DROPOUT")]
+    pub lora_dropout: Option<f32>,
+    /// Comma-separated LoRA target projections (`q_proj,k_proj,v_proj,o_proj`).
+    #[arg(long, env = "BITOS_AI_LORA_TARGET_MODULES")]
+    pub lora_target_modules: Option<String>,
+    /// Training precision (`f32`, `bf16`, or `f16`; `bf16`/`f16` enable mixed precision for pre-training).
+    #[arg(long, env = "BITOS_AI_DTYPE", value_enum)]
+    pub dtype: Option<DtypeArg>,
+    /// Custom model dimensions resolved from `[model]` config (preset is used when absent).
+    #[arg(skip)]
+    pub model_dims: Option<ModelDimsArg>,
     /// Optional output `.safetensors` path for the trained model weights.
     #[arg(long, env = "BITOS_AI_TRAIN_OUTPUT")]
     pub output: Option<PathBuf>,
@@ -490,10 +549,19 @@ pub struct BlossomServeArgs {
 pub enum NostrAction {
     /// Start a Nostr NIP-90 Data Vending Machine (DVM) provider node.
     Dvm {
-        #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+        #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
         relays: String,
         #[arg(long, env = "BITOS_AI_NOSTR_NSEC")]
         nsec: Option<String>,
+        /// Override the NIP-90 job request kind (default 5050 or `[network.nostr].dvm_kind_request`).
+        #[arg(long, env = "BITOS_AI_DVM_KIND_REQUEST")]
+        kind_request: Option<u16>,
+        /// Override the NIP-90 job result kind (default 6050 or `[network.nostr].dvm_kind_result`).
+        #[arg(long, env = "BITOS_AI_DVM_KIND_RESULT")]
+        kind_result: Option<u16>,
+        /// Override the NIP-90 feedback kind (default 7000 or `[network.nostr].dvm_kind_feedback`).
+        #[arg(long, env = "BITOS_AI_DVM_KIND_FEEDBACK")]
+        kind_feedback: Option<u16>,
         #[arg(long, env = "BITOS_AI_MODEL")]
         model: Option<PathBuf>,
         #[arg(long, env = "BITOS_AI_REQUIRE_NIP44", default_value_t = true)]
@@ -641,10 +709,10 @@ pub struct LoraPublishArgs {
     #[arg(long, value_name = "PATH")]
     pub input: PathBuf,
     /// Comma-separated Nostr relay URLs used to publish the manifest.
-    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
     pub relays: String,
     /// Blossom HTTP blob server URL (for example `http://127.0.0.1:3000`).
-    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER", default_value = "")]
     pub blossom: String,
     /// NIP-19 `nsec1...` publisher secret key (never logged).
     #[arg(long, env = "BITOS_AI_NOSTR_NSEC")]
@@ -673,7 +741,7 @@ pub struct LoraPublishArgs {
 #[derive(Debug, Args)]
 pub struct LoraListArgs {
     /// Comma-separated Nostr relay URLs to query for LoRA manifests.
-    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
     pub relays: String,
     /// Optional Blossom HTTP blob server URL (listing only reads relays).
     #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
@@ -687,10 +755,10 @@ pub struct LoraListArgs {
 #[derive(Debug, Args)]
 pub struct LoraPullArgs {
     /// Comma-separated Nostr relay URLs to query for LoRA manifests.
-    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
     pub relays: String,
     /// Blossom HTTP blob server URL used to download the adapter blob.
-    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER", default_value = "")]
     pub blossom: String,
     /// Adapter ID, `id@version`, or any file SHA-256 hash.
     #[arg(long = "id-or-hash", value_name = "TARGET")]
@@ -707,10 +775,10 @@ pub struct LoraPullArgs {
 #[derive(Debug, Args)]
 pub struct LoraFetchArgs {
     /// Comma-separated Nostr relay URLs to query for LoRA manifests.
-    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
     pub relays: String,
     /// Blossom HTTP blob server URL used to download adapter blobs.
-    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER", default_value = "")]
     pub blossom: String,
     /// Output directory for fetched `.btla` adapter files (created if missing).
     #[arg(long, value_name = "DIR")]
@@ -752,10 +820,10 @@ pub enum HubKindArg {
 #[derive(Debug, Args)]
 pub struct HubPublishArgs {
     /// Comma-separated Nostr relay URLs used to publish the manifest.
-    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
     pub relays: String,
     /// Blossom HTTP blob server URL (for example `http://127.0.0.1:3000`).
-    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER", default_value = "")]
     pub blossom: String,
     /// NIP-19 `nsec1...` publisher secret key (never logged).
     #[arg(long, env = "BITOS_AI_NOSTR_NSEC")]
@@ -793,7 +861,7 @@ pub struct HubPublishArgs {
 #[derive(Debug, Args)]
 pub struct HubSearchArgs {
     /// Comma-separated Nostr relay URLs to query.
-    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
     pub relays: String,
     /// Filter by artifact kind.
     #[arg(long, value_enum)]
@@ -822,10 +890,10 @@ pub struct HubSearchArgs {
 #[derive(Debug, Args)]
 pub struct HubPullArgs {
     /// Comma-separated Nostr relay URLs to query for manifests.
-    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
     pub relays: String,
     /// Blossom HTTP blob server URL used to download artifact files.
-    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER", default_value = "")]
     pub blossom: String,
     /// Artifact ID, `id@version`, or any file SHA-256 hash.
     #[arg(long = "id-or-hash", value_name = "TARGET")]
@@ -842,10 +910,10 @@ pub struct HubPullArgs {
 #[derive(Debug, Args)]
 pub struct HubVerifyArgs {
     /// Comma-separated Nostr relay URLs to query for manifests.
-    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
     pub relays: String,
     /// Blossom HTTP blob server URL used to download artifact files for verification.
-    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER", default_value = "")]
     pub blossom: String,
     /// Artifact ID, `id@version`, or any file SHA-256 hash.
     #[arg(long = "id-or-hash", value_name = "TARGET")]

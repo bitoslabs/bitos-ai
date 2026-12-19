@@ -13,6 +13,59 @@ pub const KIND_DVM_TEXT_GEN_RESULT: u16 = 6050;
 /// NIP-90 Job Status / Streaming Feedback kind.
 pub const KIND_DVM_JOB_FEEDBACK: u16 = 7000;
 
+/// Configurable NIP-90 DVM event kinds (`request`, `result`, `feedback`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DvmKinds {
+    pub request: u16,
+    pub result: u16,
+    pub feedback: u16,
+}
+
+impl DvmKinds {
+    /// Default NIP-90 text generation kinds (`5050` / `6050` / `7000`).
+    pub const DEFAULT: Self = Self {
+        request: KIND_DVM_TEXT_GEN_REQUEST,
+        result: KIND_DVM_TEXT_GEN_RESULT,
+        feedback: KIND_DVM_JOB_FEEDBACK,
+    };
+
+    /// Construct validated DVM kinds, rejecting zero or duplicate values.
+    pub fn new(request: u16, result: u16, feedback: u16) -> NetResult<Self> {
+        let kinds = Self {
+            request,
+            result,
+            feedback,
+        };
+        kinds.validate()?;
+        Ok(kinds)
+    }
+
+    /// Validate that all kinds are nonzero and distinct.
+    pub fn validate(&self) -> NetResult<()> {
+        if self.request == 0 || self.result == 0 || self.feedback == 0 {
+            return Err(NetError::Nostr(
+                "DVM event kinds must all be nonzero".into(),
+            ));
+        }
+        if self.request == self.result
+            || self.request == self.feedback
+            || self.result == self.feedback
+        {
+            return Err(NetError::Nostr(format!(
+                "DVM event kinds must be distinct (request={}, result={}, feedback={})",
+                self.request, self.result, self.feedback
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Default for DvmKinds {
+    fn default() -> Self {
+        Self::DEFAULT
+    }
+}
+
 /// Returns `true` when the event declares a NIP-44 encrypted payload.
 #[must_use]
 fn is_encrypted_event(event: &NostrEvent) -> bool {
@@ -58,6 +111,25 @@ impl DvmTextRequest {
         max_tokens: Option<usize>,
         target_provider_pubkey: Option<&str>,
     ) -> NetResult<NostrEvent> {
+        Self::build_event_with_kind(
+            client_keys,
+            prompt,
+            model,
+            max_tokens,
+            target_provider_pubkey,
+            KIND_DVM_TEXT_GEN_REQUEST,
+        )
+    }
+
+    /// Build and sign a NIP-90 text generation request event with a custom kind.
+    pub fn build_event_with_kind(
+        client_keys: &NostrKeypair,
+        prompt: &str,
+        model: Option<&str>,
+        max_tokens: Option<usize>,
+        target_provider_pubkey: Option<&str>,
+        kind: u16,
+    ) -> NetResult<NostrEvent> {
         if prompt.is_empty() {
             return Err(NetError::Nostr("DVM prompt must not be empty".into()));
         }
@@ -75,7 +147,7 @@ impl DvmTextRequest {
         if let Some(provider_pk) = target_provider_pubkey {
             tags.push(vec!["p".to_owned(), provider_pk.to_owned()]);
         }
-        NostrEvent::new_signed(client_keys, KIND_DVM_TEXT_GEN_REQUEST, tags, "")
+        NostrEvent::new_signed(client_keys, kind, tags, "")
     }
 
     /// Build and sign a NIP-44 encrypted NIP-90 `kind: 5050` request event.
@@ -86,6 +158,28 @@ impl DvmTextRequest {
         model: Option<&str>,
         max_tokens: Option<usize>,
         target_provider_pubkey: Option<&str>,
+    ) -> NetResult<NostrEvent> {
+        Self::build_encrypted_event_with_kind(
+            client_keys,
+            provider_x25519_pub_hex,
+            prompt,
+            model,
+            max_tokens,
+            target_provider_pubkey,
+            KIND_DVM_TEXT_GEN_REQUEST,
+        )
+    }
+
+    /// Build and sign a NIP-44 encrypted NIP-90 request event with a custom kind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_encrypted_event_with_kind(
+        client_keys: &NostrKeypair,
+        provider_x25519_pub_hex: &str,
+        prompt: &str,
+        model: Option<&str>,
+        max_tokens: Option<usize>,
+        target_provider_pubkey: Option<&str>,
+        kind: u16,
     ) -> NetResult<NostrEvent> {
         if prompt.is_empty() {
             return Err(NetError::Nostr("DVM prompt must not be empty".into()));
@@ -114,14 +208,19 @@ impl DvmTextRequest {
         tags.push(vec!["encrypted".to_owned(), "nip44".to_owned()]);
         tags.push(vec!["x25519".to_owned(), client_x25519_hex]);
 
-        NostrEvent::new_signed(client_keys, KIND_DVM_TEXT_GEN_REQUEST, tags, "")
+        NostrEvent::new_signed(client_keys, kind, tags, "")
     }
 
     /// Parse a `DvmTextRequest` from a received `kind: 5050` [`NostrEvent`].
     pub fn from_event(event: &NostrEvent) -> NetResult<Self> {
-        if event.kind != KIND_DVM_TEXT_GEN_REQUEST {
+        Self::from_event_with_kind(event, KIND_DVM_TEXT_GEN_REQUEST)
+    }
+
+    /// Parse a `DvmTextRequest` from a received [`NostrEvent`] with the expected kind.
+    pub fn from_event_with_kind(event: &NostrEvent, kind: u16) -> NetResult<Self> {
+        if event.kind != kind {
             return Err(NetError::Nostr(format!(
-                "expected DVM request kind {KIND_DVM_TEXT_GEN_REQUEST}, got {}",
+                "expected DVM request kind {kind}, got {}",
                 event.kind
             )));
         }
@@ -176,12 +275,31 @@ impl DvmFeedback {
         status: &str,
         partial_content: &str,
     ) -> NetResult<NostrEvent> {
+        Self::build_event_with_kind(
+            provider_keys,
+            request_id,
+            client_pubkey,
+            status,
+            partial_content,
+            KIND_DVM_JOB_FEEDBACK,
+        )
+    }
+
+    /// Build and sign a NIP-90 status / streaming feedback event with a custom kind.
+    pub fn build_event_with_kind(
+        provider_keys: &NostrKeypair,
+        request_id: &str,
+        client_pubkey: &str,
+        status: &str,
+        partial_content: &str,
+        kind: u16,
+    ) -> NetResult<NostrEvent> {
         let tags = vec![
             vec!["status".to_owned(), status.to_owned()],
             vec!["e".to_owned(), request_id.to_owned()],
             vec!["p".to_owned(), client_pubkey.to_owned()],
         ];
-        NostrEvent::new_signed(provider_keys, KIND_DVM_JOB_FEEDBACK, tags, partial_content)
+        NostrEvent::new_signed(provider_keys, kind, tags, partial_content)
     }
 
     /// Build and sign a NIP-44 encrypted NIP-90 `kind: 7000` feedback event.
@@ -195,6 +313,28 @@ impl DvmFeedback {
         client_pubkey: &str,
         status: &str,
         plaintext_content: &str,
+    ) -> NetResult<NostrEvent> {
+        Self::build_event_encrypted_with_kind(
+            provider_keys,
+            peer_x25519_pub_hex,
+            request_id,
+            client_pubkey,
+            status,
+            plaintext_content,
+            KIND_DVM_JOB_FEEDBACK,
+        )
+    }
+
+    /// Build and sign a NIP-44 encrypted NIP-90 feedback event with a custom kind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_event_encrypted_with_kind(
+        provider_keys: &NostrKeypair,
+        peer_x25519_pub_hex: &str,
+        request_id: &str,
+        client_pubkey: &str,
+        status: &str,
+        plaintext_content: &str,
+        kind: u16,
     ) -> NetResult<NostrEvent> {
         let peer_x25519 = from_hex_32(peer_x25519_pub_hex)?;
         let content = if plaintext_content.is_empty() {
@@ -211,14 +351,19 @@ impl DvmFeedback {
             vec!["encrypted".to_owned(), "nip44".to_owned()],
             vec!["x25519".to_owned(), provider_x25519_hex],
         ];
-        NostrEvent::new_signed(provider_keys, KIND_DVM_JOB_FEEDBACK, tags, content)
+        NostrEvent::new_signed(provider_keys, kind, tags, content)
     }
 
     /// Parse a `DvmFeedback` from a `kind: 7000` [`NostrEvent`].
     pub fn from_event(event: &NostrEvent) -> NetResult<Self> {
-        if event.kind != KIND_DVM_JOB_FEEDBACK {
+        Self::from_event_with_kind(event, KIND_DVM_JOB_FEEDBACK)
+    }
+
+    /// Parse a `DvmFeedback` from a [`NostrEvent`] with the expected kind.
+    pub fn from_event_with_kind(event: &NostrEvent, kind: u16) -> NetResult<Self> {
+        if event.kind != kind {
             return Err(NetError::Nostr(format!(
-                "expected DVM feedback kind {KIND_DVM_JOB_FEEDBACK}, got {}",
+                "expected DVM feedback kind {kind}, got {}",
                 event.kind
             )));
         }
@@ -259,11 +404,28 @@ impl DvmResult {
         client_pubkey: &str,
         output_text: &str,
     ) -> NetResult<NostrEvent> {
+        Self::build_event_with_kind(
+            provider_keys,
+            request_id,
+            client_pubkey,
+            output_text,
+            KIND_DVM_TEXT_GEN_RESULT,
+        )
+    }
+
+    /// Build and sign a NIP-90 final result event with a custom kind.
+    pub fn build_event_with_kind(
+        provider_keys: &NostrKeypair,
+        request_id: &str,
+        client_pubkey: &str,
+        output_text: &str,
+        kind: u16,
+    ) -> NetResult<NostrEvent> {
         let tags = vec![
             vec!["e".to_owned(), request_id.to_owned()],
             vec!["p".to_owned(), client_pubkey.to_owned()],
         ];
-        NostrEvent::new_signed(provider_keys, KIND_DVM_TEXT_GEN_RESULT, tags, output_text)
+        NostrEvent::new_signed(provider_keys, kind, tags, output_text)
     }
 
     /// Build and sign a NIP-44 encrypted NIP-90 `kind: 6050` result event.
@@ -276,6 +438,26 @@ impl DvmResult {
         request_id: &str,
         client_pubkey: &str,
         plaintext_content: &str,
+    ) -> NetResult<NostrEvent> {
+        Self::build_event_encrypted_with_kind(
+            provider_keys,
+            peer_x25519_pub_hex,
+            request_id,
+            client_pubkey,
+            plaintext_content,
+            KIND_DVM_TEXT_GEN_RESULT,
+        )
+    }
+
+    /// Build and sign a NIP-44 encrypted NIP-90 result event with a custom kind.
+    #[allow(clippy::too_many_arguments)]
+    pub fn build_event_encrypted_with_kind(
+        provider_keys: &NostrKeypair,
+        peer_x25519_pub_hex: &str,
+        request_id: &str,
+        client_pubkey: &str,
+        plaintext_content: &str,
+        kind: u16,
     ) -> NetResult<NostrEvent> {
         let peer_x25519 = from_hex_32(peer_x25519_pub_hex)?;
         let content = if plaintext_content.is_empty() {
@@ -291,14 +473,19 @@ impl DvmResult {
             vec!["encrypted".to_owned(), "nip44".to_owned()],
             vec!["x25519".to_owned(), provider_x25519_hex],
         ];
-        NostrEvent::new_signed(provider_keys, KIND_DVM_TEXT_GEN_RESULT, tags, content)
+        NostrEvent::new_signed(provider_keys, kind, tags, content)
     }
 
     /// Parse a `DvmResult` from a `kind: 6050` [`NostrEvent`].
     pub fn from_event(event: &NostrEvent) -> NetResult<Self> {
-        if event.kind != KIND_DVM_TEXT_GEN_RESULT {
+        Self::from_event_with_kind(event, KIND_DVM_TEXT_GEN_RESULT)
+    }
+
+    /// Parse a `DvmResult` from a [`NostrEvent`] with the expected kind.
+    pub fn from_event_with_kind(event: &NostrEvent, kind: u16) -> NetResult<Self> {
+        if event.kind != kind {
             return Err(NetError::Nostr(format!(
-                "expected DVM result kind {KIND_DVM_TEXT_GEN_RESULT}, got {}",
+                "expected DVM result kind {kind}, got {}",
                 event.kind
             )));
         }
@@ -332,13 +519,31 @@ fn decrypt_with_peer(
 pub struct DvmClient<T: RelayTransport> {
     keys: NostrKeypair,
     pool: RelayPool<T>,
+    kinds: DvmKinds,
 }
 
 impl<T: RelayTransport> DvmClient<T> {
     /// Create a new [`DvmClient`] bound to `keys` and `pool`.
     #[must_use]
     pub const fn new(keys: NostrKeypair, pool: RelayPool<T>) -> Self {
-        Self { keys, pool }
+        Self {
+            keys,
+            pool,
+            kinds: DvmKinds::DEFAULT,
+        }
+    }
+
+    /// Configure custom NIP-90 DVM event kinds for this client.
+    #[must_use]
+    pub const fn with_kinds(mut self, kinds: DvmKinds) -> Self {
+        self.kinds = kinds;
+        self
+    }
+
+    /// Returns the NIP-90 DVM event kinds used by this client.
+    #[must_use]
+    pub const fn kinds(&self) -> DvmKinds {
+        self.kinds
     }
 
     /// Publish a `kind: 5050` AI text generation request and return its event ID.
@@ -349,12 +554,14 @@ impl<T: RelayTransport> DvmClient<T> {
         max_tokens: Option<usize>,
         target_provider_pubkey: Option<&str>,
     ) -> NetResult<String> {
-        let ev = DvmTextRequest::build_event(
+        self.kinds.validate()?;
+        let ev = DvmTextRequest::build_event_with_kind(
             &self.keys,
             prompt,
             model,
             max_tokens,
             target_provider_pubkey,
+            self.kinds.request,
         )?;
         let id = ev.id.clone();
         self.pool.publish(ev)?;
@@ -370,13 +577,15 @@ impl<T: RelayTransport> DvmClient<T> {
         max_tokens: Option<usize>,
         target_provider_pubkey: Option<&str>,
     ) -> NetResult<String> {
-        let ev = DvmTextRequest::build_encrypted_event(
+        self.kinds.validate()?;
+        let ev = DvmTextRequest::build_encrypted_event_with_kind(
             &self.keys,
             provider_x25519_pub_hex,
             prompt,
             model,
             max_tokens,
             target_provider_pubkey,
+            self.kinds.request,
         )?;
         let id = ev.id.clone();
         self.pool.publish(ev)?;
@@ -390,8 +599,9 @@ impl<T: RelayTransport> DvmClient<T> {
         &self,
         request_id: &str,
     ) -> NetResult<(Vec<DvmFeedback>, Vec<DvmResult>)> {
+        self.kinds.validate()?;
         let filter = NostrFilter {
-            kinds: Some(vec![KIND_DVM_JOB_FEEDBACK, KIND_DVM_TEXT_GEN_RESULT]),
+            kinds: Some(vec![self.kinds.feedback, self.kinds.result]),
             e_tags: Some(vec![request_id.to_owned()]),
             p_tags: Some(vec![self.keys.pubkey_hex()]),
             ..NostrFilter::default()
@@ -401,8 +611,8 @@ impl<T: RelayTransport> DvmClient<T> {
         let mut results = Vec::new();
 
         for ev in &events {
-            if ev.kind == KIND_DVM_JOB_FEEDBACK {
-                let mut fb = DvmFeedback::from_event(ev)?;
+            if ev.kind == self.kinds.feedback {
+                let mut fb = DvmFeedback::from_event_with_kind(ev, self.kinds.feedback)?;
                 if fb.encrypted && !fb.partial_content.is_empty() {
                     let sender_hex = fb.sender_x25519_pubkey.as_deref().ok_or_else(|| {
                         NetError::Nostr(format!(
@@ -413,8 +623,8 @@ impl<T: RelayTransport> DvmClient<T> {
                         decrypt_with_peer(&self.keys, sender_hex, &fb.partial_content)?;
                 }
                 feedbacks.push(fb);
-            } else if ev.kind == KIND_DVM_TEXT_GEN_RESULT {
-                let mut res = DvmResult::from_event(ev)?;
+            } else if ev.kind == self.kinds.result {
+                let mut res = DvmResult::from_event_with_kind(ev, self.kinds.result)?;
                 if res.encrypted && !res.output_text.is_empty() {
                     let sender_hex = res.sender_x25519_pubkey.as_deref().ok_or_else(|| {
                         NetError::Nostr(format!(
@@ -435,6 +645,7 @@ pub struct DvmProvider<T: RelayTransport> {
     keys: NostrKeypair,
     pool: RelayPool<T>,
     require_nip44: bool,
+    kinds: DvmKinds,
 }
 
 impl<T: RelayTransport> DvmProvider<T> {
@@ -445,7 +656,15 @@ impl<T: RelayTransport> DvmProvider<T> {
             keys,
             pool,
             require_nip44: false,
+            kinds: DvmKinds::DEFAULT,
         }
+    }
+
+    /// Configure custom NIP-90 DVM event kinds for this provider.
+    #[must_use]
+    pub const fn with_kinds(mut self, kinds: DvmKinds) -> Self {
+        self.kinds = kinds;
+        self
     }
 
     /// Configure whether incoming requests must be NIP-44 encrypted.
@@ -461,16 +680,26 @@ impl<T: RelayTransport> DvmProvider<T> {
         self.require_nip44
     }
 
+    /// Returns the NIP-90 DVM event kinds used by this provider.
+    #[must_use]
+    pub const fn kinds(&self) -> DvmKinds {
+        self.kinds
+    }
+
     /// Poll new deduplicated `kind: 5050` text generation requests addressed to this provider (or broadcast).
     pub fn poll_requests(&self) -> NetResult<Vec<DvmTextRequest>> {
+        self.kinds.validate()?;
         let filter = NostrFilter {
-            kinds: Some(vec![KIND_DVM_TEXT_GEN_REQUEST]),
+            kinds: Some(vec![self.kinds.request]),
             ..NostrFilter::default()
         };
         let events = self.pool.poll_unique(&filter)?;
         let mut requests = Vec::new();
         for ev in &events {
-            requests.push(DvmTextRequest::from_event(ev)?);
+            requests.push(DvmTextRequest::from_event_with_kind(
+                ev,
+                self.kinds.request,
+            )?);
         }
         Ok(requests)
     }
@@ -484,6 +713,7 @@ impl<T: RelayTransport> DvmProvider<T> {
     where
         F: FnOnce(&DvmTextRequest) -> NetResult<String>,
     {
+        self.kinds.validate()?;
         if self.require_nip44 && !req.encrypted {
             return Err(NetError::Nostr(
                 "provider requires NIP-44 encrypted requests".into(),
@@ -505,34 +735,37 @@ impl<T: RelayTransport> DvmProvider<T> {
                 ..req.clone()
             };
 
-            let processing_fb = DvmFeedback::build_event_encrypted(
+            let processing_fb = DvmFeedback::build_event_encrypted_with_kind(
                 &self.keys,
                 client_x25519_hex,
                 &req.event_id,
                 &req.client_pubkey,
                 "processing",
                 "",
+                self.kinds.feedback,
             )?;
             self.pool.publish(processing_fb)?;
 
             let output = handler(&decrypted_req)?;
 
-            let partial_fb = DvmFeedback::build_event_encrypted(
+            let partial_fb = DvmFeedback::build_event_encrypted_with_kind(
                 &self.keys,
                 client_x25519_hex,
                 &req.event_id,
                 &req.client_pubkey,
                 "partial",
                 &output,
+                self.kinds.feedback,
             )?;
             self.pool.publish(partial_fb)?;
 
-            let res = DvmResult::build_event_encrypted(
+            let res = DvmResult::build_event_encrypted_with_kind(
                 &self.keys,
                 client_x25519_hex,
                 &req.event_id,
                 &req.client_pubkey,
                 &output,
+                self.kinds.result,
             )?;
             self.pool.publish(res)?;
 
@@ -540,28 +773,36 @@ impl<T: RelayTransport> DvmProvider<T> {
         }
 
         // Emit initial "processing" feedback (kind 7000).
-        let fb = DvmFeedback::build_event(
+        let fb = DvmFeedback::build_event_with_kind(
             &self.keys,
             &req.event_id,
             &req.client_pubkey,
             "processing",
             "",
+            self.kinds.feedback,
         )?;
         self.pool.publish(fb)?;
 
         let output = handler(req)?;
 
         // Emit partial streaming feedback (kind 7000) + final result (kind 6050).
-        let partial_fb = DvmFeedback::build_event(
+        let partial_fb = DvmFeedback::build_event_with_kind(
             &self.keys,
             &req.event_id,
             &req.client_pubkey,
             "partial",
             &output,
+            self.kinds.feedback,
         )?;
         self.pool.publish(partial_fb)?;
 
-        let res = DvmResult::build_event(&self.keys, &req.event_id, &req.client_pubkey, &output)?;
+        let res = DvmResult::build_event_with_kind(
+            &self.keys,
+            &req.event_id,
+            &req.client_pubkey,
+            &output,
+            self.kinds.result,
+        )?;
         self.pool.publish(res)?;
 
         Ok(output)
@@ -716,5 +957,297 @@ mod tests {
             .unwrap_err();
         assert!(err.to_string().contains("NIP-44"));
         assert_eq!(all_events(&bus).len(), 1);
+    }
+
+    #[test]
+    fn default_dvm_kinds_match_constants_and_validate() {
+        let kinds = DvmKinds::default();
+        assert_eq!(kinds, DvmKinds::DEFAULT);
+        assert_eq!(kinds.request, KIND_DVM_TEXT_GEN_REQUEST);
+        assert_eq!(kinds.result, KIND_DVM_TEXT_GEN_RESULT);
+        assert_eq!(kinds.feedback, KIND_DVM_JOB_FEEDBACK);
+        assert!(kinds.validate().is_ok());
+        assert_eq!(DvmKinds::new(5050, 6050, 7000).unwrap(), kinds);
+    }
+
+    #[test]
+    fn dvm_kinds_reject_zero_and_duplicate_values() {
+        assert!(DvmKinds::new(0, 6050, 7000).is_err());
+        assert!(DvmKinds::new(5050, 0, 7000).is_err());
+        assert!(DvmKinds::new(5050, 6050, 0).is_err());
+        assert!(DvmKinds::new(5050, 5050, 7000).is_err());
+        assert!(DvmKinds::new(5050, 6050, 5050).is_err());
+        assert!(DvmKinds::new(5050, 6050, 6050).is_err());
+
+        let invalid = DvmKinds {
+            request: 5051,
+            result: 5051,
+            feedback: 7001,
+        };
+        assert!(invalid.validate().is_err());
+
+        let bus = InMemoryRelayBus::new();
+        let relays = vec!["wss://relay.bitos.local".to_owned()];
+        let provider = DvmProvider::new(
+            NostrKeypair::generate_seeded(721),
+            relay_pool(&relays, &bus),
+        )
+        .with_kinds(invalid);
+        assert_eq!(provider.kinds(), invalid);
+        let err = provider.poll_requests().unwrap_err();
+        assert!(err.to_string().contains("distinct"));
+    }
+
+    #[test]
+    fn custom_dvm_kinds_roundtrip_request() {
+        let custom = DvmKinds::new(5051, 6051, 7001).unwrap();
+        let client_keys = NostrKeypair::generate_seeded(731);
+        let provider_keys = NostrKeypair::generate_seeded(732);
+        let provider_pk = provider_keys.pubkey_hex();
+        let provider_x25519_hex = to_hex(&x25519_pubkey(&provider_keys));
+
+        // Plaintext + encrypted requests.
+        let plaintext_request = DvmTextRequest::build_event_with_kind(
+            &client_keys,
+            "custom kind prompt",
+            Some("bitos-nano"),
+            Some(12),
+            Some(&provider_pk),
+            custom.request,
+        )
+        .unwrap();
+        assert_eq!(plaintext_request.kind, custom.request);
+        let parsed =
+            DvmTextRequest::from_event_with_kind(&plaintext_request, custom.request).unwrap();
+        assert_eq!(parsed.prompt, "custom kind prompt");
+        assert_eq!(parsed.model.as_deref(), Some("bitos-nano"));
+        assert_eq!(parsed.max_tokens, Some(12));
+        assert!(!parsed.encrypted);
+        assert!(DvmTextRequest::from_event(&plaintext_request).is_err());
+        let err =
+            DvmTextRequest::from_event_with_kind(&plaintext_request, KIND_DVM_TEXT_GEN_REQUEST)
+                .unwrap_err();
+        assert!(err.to_string().contains("expected DVM request kind"));
+
+        let encrypted_request = DvmTextRequest::build_encrypted_event_with_kind(
+            &client_keys,
+            &provider_x25519_hex,
+            "encrypted custom prompt",
+            None,
+            None,
+            Some(&provider_pk),
+            custom.request,
+        )
+        .unwrap();
+        assert_eq!(encrypted_request.kind, custom.request);
+        let parsed_encrypted =
+            DvmTextRequest::from_event_with_kind(&encrypted_request, custom.request).unwrap();
+        assert!(parsed_encrypted.encrypted);
+        assert_ne!(parsed_encrypted.prompt, "encrypted custom prompt");
+
+        // Default builder remains on the standard request kind.
+        assert_eq!(
+            DvmTextRequest::build_event(&client_keys, "default", None, None, None)
+                .unwrap()
+                .kind,
+            KIND_DVM_TEXT_GEN_REQUEST
+        );
+    }
+
+    #[test]
+    fn custom_dvm_kinds_roundtrip_feedback_and_result() {
+        let custom = DvmKinds::new(5051, 6051, 7001).unwrap();
+        let client_keys = NostrKeypair::generate_seeded(733);
+        let provider_keys = NostrKeypair::generate_seeded(734);
+        let provider_pk = provider_keys.pubkey_hex();
+        let client_pk = client_keys.pubkey_hex();
+        let provider_x25519_hex = to_hex(&x25519_pubkey(&provider_keys));
+        let request_id = "custom-request-id";
+
+        // Plaintext + encrypted feedback.
+        let plaintext_feedback = DvmFeedback::build_event_with_kind(
+            &provider_keys,
+            request_id,
+            &client_pk,
+            "processing",
+            "",
+            custom.feedback,
+        )
+        .unwrap();
+        assert_eq!(plaintext_feedback.kind, custom.feedback);
+        let parsed_feedback =
+            DvmFeedback::from_event_with_kind(&plaintext_feedback, custom.feedback).unwrap();
+        assert_eq!(parsed_feedback.status, "processing");
+        assert_eq!(parsed_feedback.request_id, request_id);
+        assert!(!parsed_feedback.encrypted);
+        assert!(DvmFeedback::from_event(&plaintext_feedback).is_err());
+
+        let encrypted_feedback = DvmFeedback::build_event_encrypted_with_kind(
+            &provider_keys,
+            &provider_x25519_hex,
+            request_id,
+            &client_pk,
+            "partial",
+            "partial custom output",
+            custom.feedback,
+        )
+        .unwrap();
+        assert_eq!(encrypted_feedback.kind, custom.feedback);
+        let parsed_encrypted_feedback =
+            DvmFeedback::from_event_with_kind(&encrypted_feedback, custom.feedback).unwrap();
+        assert!(parsed_encrypted_feedback.encrypted);
+        assert_eq!(
+            parsed_encrypted_feedback.sender_x25519_pubkey.as_deref(),
+            Some(provider_x25519_hex.as_str())
+        );
+
+        // Plaintext + encrypted results.
+        let plaintext_result = DvmResult::build_event_with_kind(
+            &provider_keys,
+            request_id,
+            &client_pk,
+            "custom output",
+            custom.result,
+        )
+        .unwrap();
+        assert_eq!(plaintext_result.kind, custom.result);
+        let parsed_result =
+            DvmResult::from_event_with_kind(&plaintext_result, custom.result).unwrap();
+        assert_eq!(parsed_result.output_text, "custom output");
+        assert_eq!(parsed_result.provider_pubkey, provider_pk);
+        assert!(!parsed_result.encrypted);
+        assert!(DvmResult::from_event(&plaintext_result).is_err());
+
+        let encrypted_result = DvmResult::build_event_encrypted_with_kind(
+            &provider_keys,
+            &provider_x25519_hex,
+            request_id,
+            &client_pk,
+            "encrypted custom output",
+            custom.result,
+        )
+        .unwrap();
+        assert_eq!(encrypted_result.kind, custom.result);
+        let parsed_encrypted_result =
+            DvmResult::from_event_with_kind(&encrypted_result, custom.result).unwrap();
+        assert!(parsed_encrypted_result.encrypted);
+        assert_eq!(
+            parsed_encrypted_result.sender_x25519_pubkey.as_deref(),
+            Some(provider_x25519_hex.as_str())
+        );
+
+        // Default builders remain on the standard kinds.
+        assert_eq!(
+            DvmFeedback::build_event(&provider_keys, "e", &client_pk, "processing", "")
+                .unwrap()
+                .kind,
+            KIND_DVM_JOB_FEEDBACK
+        );
+        assert_eq!(
+            DvmResult::build_event(&provider_keys, "e", &client_pk, "out")
+                .unwrap()
+                .kind,
+            KIND_DVM_TEXT_GEN_RESULT
+        );
+    }
+
+    #[test]
+    fn provider_with_custom_kinds_polls_and_publishes_custom_kinds() {
+        let bus = InMemoryRelayBus::new();
+        let relays = vec!["wss://relay.bitos.local".to_owned()];
+        let client_keys = NostrKeypair::generate_seeded(741);
+        let provider_keys = NostrKeypair::generate_seeded(742);
+        let provider_pk = provider_keys.pubkey_hex();
+        let provider_x25519_hex = to_hex(&x25519_pubkey(&provider_keys));
+        let custom = DvmKinds::new(5051, 6051, 7001).unwrap();
+
+        let client =
+            DvmClient::new(client_keys.clone(), relay_pool(&relays, &bus)).with_kinds(custom);
+        let provider = DvmProvider::new(provider_keys.clone(), relay_pool(&relays, &bus))
+            .with_kinds(custom)
+            .with_require_nip44(true);
+        assert_eq!(client.kinds(), custom);
+        assert_eq!(provider.kinds(), custom);
+
+        let req_id = client
+            .submit_text_job_encrypted(
+                &provider_x25519_hex,
+                "CUSTOM SECRET PROMPT",
+                Some("bitos-nano"),
+                Some(8),
+                Some(&provider_pk),
+            )
+            .unwrap();
+
+        // Raw request is published under the custom request kind only.
+        let custom_requests = bus
+            .query(&NostrFilter {
+                kinds: Some(vec![custom.request]),
+                ..NostrFilter::default()
+            })
+            .unwrap();
+        assert_eq!(custom_requests.len(), 1);
+        assert_eq!(custom_requests[0].kind, custom.request);
+        assert_eq!(custom_requests[0].content, "");
+        assert!(!custom_requests[0].content.contains("CUSTOM SECRET"));
+        let default_requests = bus
+            .query(&NostrFilter {
+                kinds: Some(vec![KIND_DVM_TEXT_GEN_REQUEST]),
+                ..NostrFilter::default()
+            })
+            .unwrap();
+        assert_eq!(default_requests.len(), 0);
+
+        let pending = provider.poll_requests().unwrap();
+        assert_eq!(pending.len(), 1);
+        assert!(pending[0].encrypted);
+        assert_ne!(pending[0].prompt, "CUSTOM SECRET PROMPT");
+
+        let seen_prompt = Arc::new(Mutex::new(String::new()));
+        let captured = Arc::clone(&seen_prompt);
+        let output = provider
+            .process_request(&pending[0], |req| {
+                *captured.lock().unwrap() = req.prompt.clone();
+                Ok("CUSTOM SECRET ANSWER".to_owned())
+            })
+            .unwrap();
+        assert_eq!(output, "CUSTOM SECRET ANSWER");
+        assert_eq!(*seen_prompt.lock().unwrap(), "CUSTOM SECRET PROMPT");
+
+        let events = all_events(&bus);
+        assert_eq!(events.len(), 4);
+        assert_eq!(
+            events.iter().filter(|ev| ev.kind == custom.request).count(),
+            1
+        );
+        assert_eq!(
+            events
+                .iter()
+                .filter(|ev| ev.kind == custom.feedback)
+                .count(),
+            2
+        );
+        assert_eq!(
+            events.iter().filter(|ev| ev.kind == custom.result).count(),
+            1
+        );
+        assert!(events.iter().all(|ev| {
+            ev.kind != KIND_DVM_TEXT_GEN_REQUEST
+                && ev.kind != KIND_DVM_TEXT_GEN_RESULT
+                && ev.kind != KIND_DVM_JOB_FEEDBACK
+        }));
+        for ev in &events {
+            assert!(!ev.content.contains("CUSTOM SECRET ANSWER"));
+        }
+
+        let (feedbacks, results) = client.poll_responses(&req_id).unwrap();
+        assert_eq!(feedbacks.len(), 2);
+        assert_eq!(feedbacks[0].status, "processing");
+        assert_eq!(feedbacks[1].status, "partial");
+        assert_eq!(feedbacks[1].partial_content, "CUSTOM SECRET ANSWER");
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0].request_id, req_id);
+        assert_eq!(results[0].output_text, "CUSTOM SECRET ANSWER");
+        assert!(results[0].encrypted);
     }
 }

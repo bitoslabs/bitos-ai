@@ -409,6 +409,23 @@ mod tests {
     }
 
     #[test]
+    fn minhash_threshold_override_is_used_and_recorded_in_provenance() {
+        let dir = temp_dir("dedup-threshold");
+        let input = write_sample_txt(&dir);
+        let out_dir = dir.join("out");
+
+        run_data_prepare(&input, &out_dir, None, "en", "minhash:0.7").unwrap();
+
+        let shard_path = out_dir.join("train.bin");
+        assert!(shard_path.exists());
+        let shard = MmapShard::open(&shard_path, true).unwrap();
+        assert!(shard.meta().token_count > 0);
+        assert!(shard.meta().provenance.contains("dedup=minhash:0.7;"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn bin_output_extension_writes_exactly_there() {
         let dir = temp_dir("bin");
         let input = write_sample_txt(&dir);

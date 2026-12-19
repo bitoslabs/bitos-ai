@@ -11,9 +11,10 @@ use bitos_ai_data::{
 };
 use bitos_ai_infer::{GenerationEngine, SamplingConfig};
 use bitos_ai_net::nostr::{
-    DvmProvider, DvmTextRequest, GateDecision, GatePolicy, KIND_CASHU_NUTZAP,
-    KIND_DVM_TEXT_GEN_REQUEST, KIND_ZAP_RECEIPT, NostrEvent, NostrFilter, NostrKeypair,
-    ProviderGate, RelayPool, RelayTransport, WebSocketRelayTransport,
+    DvmKinds, DvmProvider, DvmTextRequest, GateDecision, GatePolicy, KIND_CASHU_NUTZAP,
+    KIND_DVM_JOB_FEEDBACK, KIND_DVM_TEXT_GEN_REQUEST, KIND_DVM_TEXT_GEN_RESULT, KIND_ZAP_RECEIPT,
+    NostrEvent, NostrFilter, NostrKeypair, ProviderGate, RelayPool, RelayTransport,
+    WebSocketRelayTransport,
 };
 use bitos_ai_tokenizer::{ByteLevelTokenizer, SpecialTokenLookup, SpecialTokens};
 
@@ -145,6 +146,18 @@ pub fn run_nostr_sync(relays: &str, wot_seed: Option<&str>, output: &Path) -> Re
     Ok(())
 }
 
+fn resolve_dvm_kinds(
+    kind_request: Option<u16>,
+    kind_result: Option<u16>,
+    kind_feedback: Option<u16>,
+) -> Result<DvmKinds> {
+    let request = kind_request.unwrap_or(KIND_DVM_TEXT_GEN_REQUEST);
+    let result = kind_result.unwrap_or(KIND_DVM_TEXT_GEN_RESULT);
+    let feedback = kind_feedback.unwrap_or(KIND_DVM_JOB_FEEDBACK);
+    DvmKinds::new(request, result, feedback)
+        .map_err(|err| anyhow::anyhow!("invalid DVM event kinds: {err}"))
+}
+
 fn parse_nsec_secret(raw: &str) -> Result<NostrKeypair> {
     NostrKeypair::from_nsec(raw).map_err(|_| {
         anyhow::anyhow!(
@@ -226,6 +239,9 @@ fn wait_before_next_poll(poll_interval_ms: u64, continuous: bool) {
 pub fn run_nostr_dvm(
     relays: &str,
     nsec: Option<&str>,
+    kind_request: Option<u16>,
+    kind_result: Option<u16>,
+    kind_feedback: Option<u16>,
     model: Option<&Path>,
     require_nip44: bool,
     pow_bits: u8,
@@ -233,6 +249,7 @@ pub fn run_nostr_dvm(
     max_jobs: Option<usize>,
     poll_interval_ms: u64,
 ) -> Result<()> {
+    let kinds = resolve_dvm_kinds(kind_request, kind_result, kind_feedback)?;
     let relay_urls = parse_relays(relays)?;
     let provider_keys = resolve_provider_keys(nsec)?;
     let npub = provider_keys
@@ -248,6 +265,10 @@ pub fn run_nostr_dvm(
     println!("  npub: {npub}");
     println!("  pubkey: {pubkey_hex}");
     println!("  relays: {}", relay_urls.join(","));
+    println!(
+        "  kinds: request={}, result={}, feedback={}",
+        kinds.request, kinds.result, kinds.feedback
+    );
     println!("  model: {model_label}");
     println!("  require_nip44: {require_nip44}");
     println!("  pow_bits: {pow_bits}");
@@ -262,7 +283,9 @@ pub fn run_nostr_dvm(
         .context("failed to initialize Nostr WebSocket relay transport")?;
     let pool = RelayPool::new(relay_urls, transport.clone())
         .context("failed to initialize Nostr relay pool")?;
-    let provider = DvmProvider::new(provider_keys.clone(), pool).with_require_nip44(require_nip44);
+    let provider = DvmProvider::new(provider_keys.clone(), pool)
+        .with_kinds(kinds)
+        .with_require_nip44(require_nip44);
 
     let loaded = crate::model_io::load_local_model(model, None, "bitos-nano-dvm")?;
     let engine = GenerationEngine::new(&loaded.model, &loaded.tokenizer);
@@ -276,7 +299,7 @@ pub fn run_nostr_dvm(
         }
 
         let request_filter = NostrFilter {
-            kinds: Some(vec![KIND_DVM_TEXT_GEN_REQUEST]),
+            kinds: Some(vec![kinds.request]),
             ..NostrFilter::default()
         };
         let request_events = match transport.query(&request_filter) {
@@ -296,7 +319,7 @@ pub fn run_nostr_dvm(
             if !seen.insert(event.id.clone()) {
                 continue;
             }
-            let request = match DvmTextRequest::from_event(&event) {
+            let request = match DvmTextRequest::from_event_with_kind(&event, kinds.request) {
                 Ok(request) => request,
                 Err(err) => {
                     println!("Skipping invalid DVM request {}: {err}", event.id);
@@ -686,6 +709,9 @@ mod tests {
             &relay.url(),
             Some(&provider_nsec),
             None,
+            None,
+            None,
+            None,
             false,
             0,
             0,
@@ -756,6 +782,9 @@ mod tests {
             &relay.url(),
             Some(&provider_nsec),
             None,
+            None,
+            None,
+            None,
             false,
             1,
             0,
@@ -795,6 +824,9 @@ mod tests {
         run_nostr_dvm(
             &relay.url(),
             Some(&provider_nsec),
+            None,
+            None,
+            None,
             None,
             true,
             0,
@@ -838,6 +870,9 @@ mod tests {
         run_nostr_dvm(
             &relay.url(),
             Some(&provider_nsec),
+            None,
+            None,
+            None,
             None,
             true,
             0,
@@ -900,6 +935,9 @@ mod tests {
             "ws://127.0.0.1:1",
             Some(raw_nsec),
             None,
+            None,
+            None,
+            None,
             false,
             0,
             0,
@@ -911,10 +949,135 @@ mod tests {
         assert!(!rendered.contains(raw_nsec));
 
         assert!(
-            run_nostr_dvm(" , ", None, None, false, 0, 0, Some(1), 0)
+            run_nostr_dvm(" , ", None, None, None, None, None, false, 0, 0, Some(1), 0)
                 .unwrap_err()
                 .to_string()
                 .contains("relay")
+        );
+    }
+
+    #[test]
+    fn nostr_dvm_rejects_invalid_kinds_without_touching_network_or_leaking_secret() {
+        let raw_nsec = "nsec1invalid";
+        let cases = [
+            (Some(0), Some(6100), Some(7100), "nonzero"),
+            (Some(5100), Some(0), Some(7100), "nonzero"),
+            (Some(5100), Some(6100), Some(0), "nonzero"),
+            (Some(5100), Some(5100), Some(7100), "distinct"),
+            (Some(5100), Some(6100), Some(5100), "distinct"),
+            (Some(5100), Some(6100), Some(6100), "distinct"),
+            // Mixing an override with default kinds must also reject duplicates.
+            (Some(6050), None, None, "distinct"),
+        ];
+        for (request, result, feedback, needle) in cases {
+            let err = run_nostr_dvm(
+                " , ",
+                Some(raw_nsec),
+                request,
+                result,
+                feedback,
+                None,
+                false,
+                0,
+                0,
+                Some(1),
+                0,
+            )
+            .unwrap_err();
+            let rendered = format!("{err:#}");
+            assert!(
+                rendered.contains("DVM event kinds"),
+                "kinds={request:?}/{result:?}/{feedback:?}: {rendered}"
+            );
+            assert!(
+                rendered.contains(needle),
+                "kinds={request:?}/{result:?}/{feedback:?}: {rendered}"
+            );
+            assert!(!rendered.contains(raw_nsec));
+            assert!(!rendered.to_lowercase().contains("relay"));
+        }
+    }
+
+    #[test]
+    fn nostr_dvm_uses_custom_kinds_end_to_end() {
+        const CUSTOM_REQUEST: u16 = 5100;
+        const CUSTOM_RESULT: u16 = 6100;
+        const CUSTOM_FEEDBACK: u16 = 7100;
+
+        let provider_keys = NostrKeypair::generate_seeded(831);
+        let client_keys = NostrKeypair::generate_seeded(832);
+        let provider_nsec = provider_keys.nsec().unwrap();
+        let provider_pubkey = provider_keys.pubkey_hex();
+        let client_pubkey = client_keys.pubkey_hex();
+
+        let request = DvmTextRequest::build_event_with_kind(
+            &client_keys,
+            "Hello custom DVM",
+            Some("bitos-nano"),
+            Some(4),
+            Some(&provider_pubkey),
+            CUSTOM_REQUEST,
+        )
+        .unwrap();
+        let request_id = request.id.clone();
+
+        let relay = MockWsRelay::start(vec![request]);
+        run_nostr_dvm(
+            &relay.url(),
+            Some(&provider_nsec),
+            Some(CUSTOM_REQUEST),
+            Some(CUSTOM_RESULT),
+            Some(CUSTOM_FEEDBACK),
+            None,
+            false,
+            0,
+            0,
+            Some(1),
+            0,
+        )
+        .unwrap();
+
+        let events = relay.events();
+        assert_eq!(
+            events
+                .iter()
+                .filter(|event| event.kind == CUSTOM_REQUEST)
+                .count(),
+            1
+        );
+
+        let feedbacks: Vec<&NostrEvent> = events
+            .iter()
+            .filter(|event| event.kind == CUSTOM_FEEDBACK)
+            .collect();
+        assert!(feedbacks.len() >= 2);
+        assert!(
+            feedbacks
+                .iter()
+                .all(|event| event.first_tag_value("e") == Some(request_id.as_str()))
+        );
+
+        let results: Vec<&NostrEvent> = events
+            .iter()
+            .filter(|event| event.kind == CUSTOM_RESULT)
+            .collect();
+        assert_eq!(results.len(), 1);
+        let result = results[0];
+        assert_eq!(result.first_tag_value("e"), Some(request_id.as_str()));
+        assert_eq!(result.first_tag_value("p"), Some(client_pubkey.as_str()));
+        assert_ne!(result.content, "");
+        assert!(result.verify_id().unwrap());
+        let partial = feedbacks
+            .iter()
+            .find(|event| event.first_tag_value("status") == Some("partial"))
+            .expect("custom feedback must include a partial status update");
+        assert_eq!(partial.content, result.content);
+
+        assert!(
+            events.iter().all(|event| {
+                event.kind != KIND_DVM_JOB_FEEDBACK && event.kind != KIND_DVM_TEXT_GEN_RESULT
+            }),
+            "custom kinds must not emit default DVM feedback/result kinds"
         );
     }
 }

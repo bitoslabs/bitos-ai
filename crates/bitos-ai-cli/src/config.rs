@@ -16,8 +16,9 @@ use clap::parser::ValueSource;
 use serde::Deserialize;
 
 use crate::cli::{
-    ActivationCodecArg, AgentArgs, ChatArgs, Cli, Commands, DataAction, NostrAction, PresetArg,
-    ServeArgs, TrainArgs, TrainStageArg, WorkerArgs,
+    ActivationCodecArg, AgentArgs, ChatArgs, Cli, Commands, DataAction, DtypeArg, HubAction,
+    LoraAction, ModelDimsArg, NostrAction, P2pAction, PresetArg, ServeArgs, TrainArgs,
+    TrainStageArg, WorkerArgs,
 };
 
 const MAX_RATE_LIMIT_RPM: u32 = 1_000_000;
@@ -345,30 +346,55 @@ impl AppConfig {
         match &mut cli.command {
             Commands::Train(args) => self.apply_train(args, matches),
             Commands::Data {
-                action: DataAction::Prepare { lang, .. },
-            } => self.apply_data_prepare(lang, matches),
+                action: DataAction::Prepare { lang, dedup, .. },
+            } => self.apply_data_prepare(lang, dedup, matches),
+            Commands::Data {
+                action:
+                    DataAction::NostrSync {
+                        relays, wot_seed, ..
+                    },
+            } => self.apply_nostr_sync(relays, wot_seed, matches),
             Commands::Chat(args) => self.apply_chat(args, matches),
             Commands::Serve(args) => self.apply_serve(args, matches),
             Commands::Nostr {
                 action:
                     NostrAction::Dvm {
+                        relays,
+                        nsec,
                         require_nip44,
                         pow_bits,
+                        kind_request,
+                        kind_result,
+                        kind_feedback,
                         ..
                     },
-            } => self.apply_nostr_dvm(require_nip44, pow_bits, matches),
+            } => self.apply_nostr_dvm(
+                relays,
+                nsec,
+                require_nip44,
+                pow_bits,
+                kind_request,
+                kind_result,
+                kind_feedback,
+                matches,
+            ),
+            Commands::Hub { action } => self.apply_hub(action, matches),
+            Commands::Lora { action } => self.apply_lora(action, matches),
             Commands::Worker(args) => self.apply_worker(args, matches),
             Commands::Agent(args) => self.apply_agent(args, matches),
+            Commands::P2p { action } => {
+                if let P2pAction::Signal(args) = action {
+                    let sub = subcommand(subcommand(matches, "p2p")?, "signal")?;
+                    self.apply_nsec_env(&mut args.nsec, sub);
+                }
+                Ok(())
+            }
             Commands::Info
             | Commands::Tokenizer { .. }
-            | Commands::Hub { .. }
             | Commands::Blossom(_)
             | Commands::Eval(_)
             | Commands::Quantize(_)
-            | Commands::Data { .. }
-            | Commands::Lora { .. }
-            | Commands::Marketplace(_)
-            | Commands::P2p { .. } => Ok(()),
+            | Commands::Marketplace(_) => Ok(()),
         }
     }
 
@@ -376,8 +402,13 @@ impl AppConfig {
     #[must_use]
     pub fn summary(&self) -> String {
         format!(
-            "backend={} preset={} http_bind={} worker_role={}",
-            self.device.backend, self.model.preset, self.network.server.http_bind, self.worker.role
+            "backend={} dtype={} threads={} preset={} http_bind={} worker_role={}",
+            self.device.backend,
+            self.device.dtype,
+            self.device.threads,
+            self.model.preset,
+            self.network.server.http_bind,
+            self.worker.role
         )
     }
 
@@ -385,9 +416,6 @@ impl AppConfig {
         let sub = subcommand(matches, "train")?;
         if !is_explicit(sub, "stage") {
             args.stage = parse_train_stage(&self.training.stage)?;
-        }
-        if !is_explicit(sub, "preset") {
-            args.preset = parse_preset(&self.model.preset)?;
         }
         if self.lora.enabled && !is_explicit(sub, "lora_rank") {
             args.lora_rank = Some(self.lora.rank);
@@ -416,6 +444,33 @@ impl AppConfig {
         if !is_explicit(sub, "warmup_steps") {
             args.warmup_steps = self.training.warmup_steps;
         }
+        if !is_explicit(sub, "min_lr") {
+            args.min_lr = Some(self.training.min_lr);
+        }
+        if !is_explicit(sub, "save_every_steps") {
+            args.save_every_steps = Some(self.training.save_every_steps);
+        }
+        if !is_explicit(sub, "eval_every_steps") {
+            args.eval_every_steps = Some(self.training.eval_every_steps);
+        }
+        if !is_explicit(sub, "checkpoint_dir") {
+            args.checkpoint_dir = Some(PathBuf::from(&self.training.checkpoint_dir));
+        }
+        if !is_explicit(sub, "dtype") {
+            args.dtype =
+                Some(DtypeArg::from_config_str(&self.device.dtype).map_err(anyhow::Error::msg)?);
+        }
+        let lora_enabled = self.lora.enabled || args.lora_rank.is_some();
+        if lora_enabled && !is_explicit(sub, "lora_dropout") {
+            args.lora_dropout = Some(self.lora.dropout);
+        }
+        if lora_enabled && !is_explicit(sub, "lora_target_modules") {
+            args.lora_target_modules = Some(self.lora.target_modules.join(","));
+        }
+        if !is_explicit(sub, "preset") {
+            args.preset = parse_preset(&self.model.preset)?;
+            args.model_dims = self.model.custom_dims_override();
+        }
         if args.diloco {
             if !is_explicit(sub, "diloco_inner_steps") {
                 args.diloco_inner_steps = Some(self.network.p2p.diloco_inner_steps);
@@ -429,11 +484,34 @@ impl AppConfig {
         Ok(())
     }
 
-    fn apply_data_prepare(&self, lang: &mut String, matches: &ArgMatches) -> Result<()> {
+    fn apply_data_prepare(
+        &self,
+        lang: &mut String,
+        dedup: &mut String,
+        matches: &ArgMatches,
+    ) -> Result<()> {
         let data = subcommand(matches, "data")?;
         let prepare = subcommand(data, "prepare")?;
         if !is_explicit(prepare, "lang") {
             *lang = self.data.languages.join(",");
+        }
+        if !is_explicit(prepare, "dedup") {
+            *dedup = format!("minhash:{}", self.data.dedup_threshold);
+        }
+        Ok(())
+    }
+
+    fn apply_nostr_sync(
+        &self,
+        relays: &mut String,
+        wot_seed: &mut Option<String>,
+        matches: &ArgMatches,
+    ) -> Result<()> {
+        let data = subcommand(matches, "data")?;
+        let sync = subcommand(data, "nostr-sync")?;
+        self.fill_relays(relays, sync);
+        if !self.network.nostr.wot_enabled && !is_explicit(sync, "wot_seed") {
+            *wot_seed = None;
         }
         Ok(())
     }
@@ -496,14 +574,22 @@ impl AppConfig {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_nostr_dvm(
         &self,
+        relays: &mut String,
+        nsec: &mut Option<String>,
         require_nip44: &mut bool,
         pow_bits: &mut u8,
+        kind_request: &mut Option<u16>,
+        kind_result: &mut Option<u16>,
+        kind_feedback: &mut Option<u16>,
         matches: &ArgMatches,
     ) -> Result<()> {
         let nostr = subcommand(matches, "nostr")?;
         let dvm = subcommand(nostr, "dvm")?;
+        self.fill_relays(relays, dvm);
+        self.apply_nsec_env(nsec, dvm);
         if !is_explicit(dvm, "require_nip44") {
             *require_nip44 = self.network.nostr.require_nip44_encryption;
         }
@@ -511,13 +597,155 @@ impl AppConfig {
             *pow_bits = u8::try_from(self.network.nostr.min_pow_bits)
                 .context("config: [network.nostr].min_pow_bits must fit in u8")?;
         }
+        if !is_explicit(dvm, "kind_request") {
+            *kind_request = Some(
+                u16::try_from(self.network.nostr.dvm_kind_request)
+                    .context("config: [network.nostr].dvm_kind_request must fit in u16")?,
+            );
+        }
+        if !is_explicit(dvm, "kind_result") {
+            *kind_result = Some(
+                u16::try_from(self.network.nostr.dvm_kind_result)
+                    .context("config: [network.nostr].dvm_kind_result must fit in u16")?,
+            );
+        }
+        if !is_explicit(dvm, "kind_feedback") {
+            *kind_feedback = Some(
+                u16::try_from(self.network.nostr.dvm_kind_feedback)
+                    .context("config: [network.nostr].dvm_kind_feedback must fit in u16")?,
+            );
+        }
         Ok(())
+    }
+
+    fn apply_hub(&self, action: &mut HubAction, matches: &ArgMatches) -> Result<()> {
+        let hub = subcommand(matches, "hub")?;
+        match action {
+            HubAction::Publish(args) => {
+                let sub = subcommand(hub, "publish")?;
+                self.fill_relays(&mut args.relays, sub);
+                self.fill_blossom(&mut args.blossom, sub);
+                self.apply_nsec_env(&mut args.nsec, sub);
+            }
+            HubAction::Search(args) => {
+                let sub = subcommand(hub, "search")?;
+                self.fill_relays(&mut args.relays, sub);
+            }
+            HubAction::Pull(args) => {
+                let sub = subcommand(hub, "pull")?;
+                self.fill_relays(&mut args.relays, sub);
+                self.fill_blossom(&mut args.blossom, sub);
+            }
+            HubAction::Verify(args) => {
+                let sub = subcommand(hub, "verify")?;
+                self.fill_relays(&mut args.relays, sub);
+                self.fill_blossom(&mut args.blossom, sub);
+            }
+        }
+        Ok(())
+    }
+
+    fn apply_lora(&self, action: &mut LoraAction, matches: &ArgMatches) -> Result<()> {
+        let lora = subcommand(matches, "lora")?;
+        match action {
+            LoraAction::Merge(args) => {
+                let sub = subcommand(lora, "merge")?;
+                if !is_explicit(sub, "relays") && args.relays.is_none() {
+                    args.relays = self.default_relays();
+                }
+                if !is_explicit(sub, "blossom") && args.blossom.is_none() {
+                    args.blossom = self.default_blossom();
+                }
+            }
+            LoraAction::Publish(args) => {
+                let sub = subcommand(lora, "publish")?;
+                self.fill_relays(&mut args.relays, sub);
+                self.fill_blossom(&mut args.blossom, sub);
+                self.apply_nsec_env(&mut args.nsec, sub);
+            }
+            LoraAction::List(args) => {
+                let sub = subcommand(lora, "list")?;
+                self.fill_relays(&mut args.relays, sub);
+                if !is_explicit(sub, "blossom") && args.blossom.is_none() {
+                    args.blossom = self.default_blossom();
+                }
+            }
+            LoraAction::Pull(args) => {
+                let sub = subcommand(lora, "pull")?;
+                self.fill_relays(&mut args.relays, sub);
+                self.fill_blossom(&mut args.blossom, sub);
+            }
+            LoraAction::Fetch(args) => {
+                let sub = subcommand(lora, "fetch")?;
+                self.fill_relays(&mut args.relays, sub);
+                self.fill_blossom(&mut args.blossom, sub);
+            }
+        }
+        Ok(())
+    }
+
+    fn default_relays(&self) -> Option<String> {
+        (!self.network.nostr.relays.is_empty()).then(|| self.network.nostr.relays.join(","))
+    }
+
+    fn default_blossom(&self) -> Option<String> {
+        self.network
+            .nostr
+            .blossom_servers
+            .iter()
+            .map(|server| server.trim())
+            .find(|server| !server.is_empty())
+            .map(ToOwned::to_owned)
+    }
+
+    fn fill_relays(&self, relays: &mut String, sub: &ArgMatches) {
+        if !is_explicit(sub, "relays")
+            && relays.trim().is_empty()
+            && let Some(default) = self.default_relays()
+        {
+            *relays = default;
+        }
+    }
+
+    fn fill_blossom(&self, blossom: &mut String, sub: &ArgMatches) {
+        if !is_explicit(sub, "blossom")
+            && blossom.trim().is_empty()
+            && let Some(default) = self.default_blossom()
+        {
+            *blossom = default;
+        }
+    }
+
+    fn apply_nsec_env(&self, nsec: &mut Option<String>, sub: &ArgMatches) {
+        if is_explicit(sub, "nsec") {
+            return;
+        }
+        if nsec
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty())
+        {
+            return;
+        }
+        let env_name = self.network.nostr.nsec_env.trim();
+        if env_name.is_empty() {
+            return;
+        }
+        if let Ok(value) = std::env::var(env_name) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                *nsec = Some(trimmed.to_owned());
+            }
+        }
     }
 
     fn apply_worker(&self, args: &mut WorkerArgs, matches: &ArgMatches) -> Result<()> {
         let sub = subcommand(matches, "worker")?;
         if !is_explicit(sub, "role") {
             args.role.clone_from(&self.worker.role);
+        }
+        if !is_explicit(sub, "layers") {
+            args.layers
+                .clone_from(&self.network.p2p.pipeline_layer_range);
         }
         if !is_explicit(sub, "lan_mdns") {
             args.lan_mdns = self.worker.lan_mdns_discovery;
@@ -625,6 +853,29 @@ impl DeviceConfig {
 }
 
 impl ModelConfig {
+    /// Return custom dimensions when any `[model]` architecture field differs from defaults.
+    fn custom_dims_override(&self) -> Option<ModelDimsArg> {
+        let defaults = Self::default();
+        let differs = self.vocab_size != defaults.vocab_size
+            || self.d_model != defaults.d_model
+            || self.n_layers != defaults.n_layers
+            || self.n_heads != defaults.n_heads
+            || self.n_kv_heads != defaults.n_kv_heads
+            || self.max_seq_len != defaults.max_seq_len
+            || (self.rope_theta - defaults.rope_theta).abs() > f32::EPSILON
+            || self.tie_embeddings != defaults.tie_embeddings;
+        differs.then_some(ModelDimsArg {
+            vocab_size: self.vocab_size,
+            d_model: self.d_model,
+            n_layers: self.n_layers,
+            n_heads: self.n_heads,
+            n_kv_heads: self.n_kv_heads,
+            max_seq_len: self.max_seq_len,
+            rope_theta: self.rope_theta,
+            tie_embeddings: self.tie_embeddings,
+        })
+    }
+
     fn validate(&self) -> Result<()> {
         ensure_allowed(
             "[model].preset",
@@ -651,8 +902,16 @@ impl ModelConfig {
             "config: [model].n_kv_heads must be <= n_heads"
         );
         ensure!(
+            self.n_heads.is_multiple_of(self.n_kv_heads),
+            "config: [model].n_heads must be a multiple of n_kv_heads"
+        );
+        ensure!(
             self.d_model.is_multiple_of(self.n_heads),
             "config: [model].d_model must be divisible by n_heads"
+        );
+        ensure!(
+            (self.d_model / self.n_heads).is_multiple_of(2),
+            "config: [model] head_dim (d_model / n_heads) must be even for RoPE"
         );
         ensure!(
             self.rope_theta.is_finite() && self.rope_theta > 0.0,
@@ -670,9 +929,19 @@ impl LoraConfig {
             "config: [lora].alpha must be finite and > 0"
         );
         ensure!(
-            (0.0..=1.0).contains(&self.dropout),
-            "config: [lora].dropout must be within 0.0..=1.0"
+            (0.0..1.0).contains(&self.dropout),
+            "config: [lora].dropout must be within 0.0..1.0"
         );
+        ensure!(
+            !self.target_modules.is_empty(),
+            "config: [lora].target_modules must not be empty"
+        );
+        for module in &self.target_modules {
+            ensure!(
+                matches!(module.as_str(), "q_proj" | "k_proj" | "v_proj" | "o_proj"),
+                "config: [lora].target_modules contains unsupported module `{module}` (expected q_proj, k_proj, v_proj, o_proj)"
+            );
+        }
         Ok(())
     }
 }
@@ -786,6 +1055,29 @@ impl NostrConfig {
             ensure!(
                 relay.starts_with("ws://") || relay.starts_with("wss://"),
                 "config: [network.nostr].relays entries must start with ws:// or wss:// (got `{relay}`)"
+            );
+        }
+        ensure_non_empty("[network.nostr].nsec_env", &self.nsec_env)?;
+        for (field, kind) in [
+            ("dvm_kind_request", self.dvm_kind_request),
+            ("dvm_kind_result", self.dvm_kind_result),
+            ("dvm_kind_feedback", self.dvm_kind_feedback),
+        ] {
+            ensure!(
+                kind > 0 && u16::try_from(kind).is_ok(),
+                "config: [network.nostr].{field} must be within 1..=65535"
+            );
+        }
+        ensure!(
+            self.dvm_kind_request != self.dvm_kind_result
+                && self.dvm_kind_request != self.dvm_kind_feedback
+                && self.dvm_kind_result != self.dvm_kind_feedback,
+            "config: [network.nostr] DVM kinds must be distinct"
+        );
+        for server in &self.blossom_servers {
+            ensure!(
+                !server.trim().is_empty(),
+                "config: [network.nostr].blossom_servers entries must not be empty"
             );
         }
         Ok(())
@@ -1870,6 +2162,213 @@ mod tests {
         assert!((args.repetition_penalty - 1.4).abs() < 1e-6);
         assert_eq!(args.max_tokens, 42);
         assert_eq!(args.relays.as_deref(), Some("wss://cli.example"));
+    }
+
+    #[test]
+    fn rejects_invalid_dvm_kinds_lora_targets_and_empty_network_values() {
+        let cases = [
+            (
+                "[network.nostr]\ndvm_kind_request = 5050\ndvm_kind_result = 5050\n",
+                "distinct",
+            ),
+            (
+                "[network.nostr]\ndvm_kind_request = 0\n",
+                "dvm_kind_request",
+            ),
+            ("[network.nostr]\nnsec_env = \"   \"\n", "nsec_env"),
+            (
+                "[network.nostr]\nblossom_servers = [\"\"]\n",
+                "blossom_servers",
+            ),
+            (
+                "[lora]\ntarget_modules = [\"gate_proj\"]\n",
+                "target_modules",
+            ),
+            ("[lora]\ntarget_modules = []\n", "target_modules"),
+            ("[lora]\ndropout = 1.0\n", "dropout"),
+            (
+                "[model]\nn_heads = 6\nn_kv_heads = 4\nd_model = 24\n",
+                "n_kv_heads",
+            ),
+        ];
+        for (toml, needle) in cases {
+            let err = from_toml_str(toml).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(needle),
+                "expected `{needle}` in `{msg}` for `{toml}`"
+            );
+        }
+    }
+
+    #[test]
+    fn apply_defaults_fills_train_checkpoint_eval_lora_and_dtype_from_config() {
+        let cfg = from_toml_str(
+            "[device]\ndtype = \"bf16\"\n[training]\nmin_lr = 0.0002\nsave_every_steps = 7\neval_every_steps = 3\ncheckpoint_dir = \"ckpts\"\n[lora]\nenabled = true\nrank = 4\nalpha = 8.0\ndropout = 0.1\ntarget_modules = [\"q_proj\", \"v_proj\"]\n",
+        )
+        .unwrap();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.lora_rank, Some(4));
+        assert!((args.lora_dropout.unwrap() - 0.1).abs() < 1e-6);
+        assert_eq!(args.lora_target_modules.as_deref(), Some("q_proj,v_proj"));
+        assert!((args.min_lr.unwrap() - 0.0002).abs() < 1e-8);
+        assert_eq!(args.save_every_steps, Some(7));
+        assert_eq!(args.eval_every_steps, Some(3));
+        assert_eq!(args.checkpoint_dir, Some(PathBuf::from("ckpts")));
+        assert_eq!(args.dtype, Some(DtypeArg::Bf16));
+
+        let (mut explicit, matches) = parse_cli(&[
+            "bitos-ai",
+            "train",
+            "--lora-rank",
+            "4",
+            "--min-lr",
+            "0.0005",
+            "--save-every-steps",
+            "0",
+            "--dtype",
+            "f16",
+            "--lora-dropout",
+            "0.0",
+            "--lora-target-modules",
+            "k_proj",
+        ]);
+        cfg.apply_defaults(&mut explicit, &matches).unwrap();
+        let Commands::Train(args) = &explicit.command else {
+            panic!("expected train subcommand");
+        };
+        assert!((args.min_lr.unwrap() - 0.0005).abs() < 1e-8);
+        assert_eq!(args.save_every_steps, Some(0));
+        assert_eq!(args.dtype, Some(DtypeArg::F16));
+        assert_eq!(args.lora_dropout, Some(0.0));
+        assert_eq!(args.lora_target_modules.as_deref(), Some("k_proj"));
+        assert_eq!(args.eval_every_steps, Some(3));
+    }
+
+    #[test]
+    fn apply_defaults_uses_custom_model_dims_unless_cli_preset_is_explicit() {
+        let cfg = from_toml_str(
+            "[model]\npreset = \"small\"\nvocab_size = 1000\nd_model = 128\nn_layers = 2\nn_heads = 4\nn_kv_heads = 2\nmax_seq_len = 128\nrope_theta = 20000.0\ntie_embeddings = false\n",
+        )
+        .unwrap();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.preset, PresetArg::Small);
+        let dims = args.model_dims.clone().expect("custom model dims");
+        assert_eq!(dims.vocab_size, 1000);
+        assert_eq!(dims.d_model, 128);
+        assert_eq!(dims.n_heads, 4);
+        assert_eq!(dims.n_kv_heads, 2);
+        assert!(!dims.tie_embeddings);
+        assert!((dims.rope_theta - 20000.0).abs() < 1e-3);
+
+        let (mut explicit, matches) = parse_cli(&["bitos-ai", "train", "--preset", "base"]);
+        cfg.apply_defaults(&mut explicit, &matches).unwrap();
+        let Commands::Train(args) = &explicit.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.preset, PresetArg::Base);
+        assert!(args.model_dims.is_none());
+
+        let defaults = from_toml_str(DEFAULT_TOML).unwrap();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train"]);
+        defaults.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert!(args.model_dims.is_none());
+        assert_eq!(args.dtype, Some(DtypeArg::F32));
+    }
+
+    #[test]
+    fn apply_defaults_fills_network_defaults_for_hub_lora_nostr_data_and_worker() {
+        let cfg = from_toml_str(
+            "[data]\ndedup_threshold = 0.7\n[network.nostr]\nrelays = [\"wss://a.example\", \"wss://b.example\"]\nblossom_servers = [\"https://blossom.example\"]\nrequire_nip44_encryption = false\nmin_pow_bits = 8\ndvm_kind_request = 5100\ndvm_kind_result = 6100\ndvm_kind_feedback = 7100\n[network.p2p]\npipeline_layer_range = \"2\"\n",
+        )
+        .unwrap();
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "hub", "search", "--id", "model"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Hub {
+            action: HubAction::Search(args),
+        } = &cli.command
+        else {
+            panic!("expected hub search");
+        };
+        assert_eq!(args.relays, "wss://a.example,wss://b.example");
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "lora", "list"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Lora {
+            action: LoraAction::List(args),
+        } = &cli.command
+        else {
+            panic!("expected lora list");
+        };
+        assert_eq!(args.relays, "wss://a.example,wss://b.example");
+        assert_eq!(args.blossom.as_deref(), Some("https://blossom.example"));
+
+        let (mut cli, matches) =
+            parse_cli(&["bitos-ai", "nostr", "dvm", "--model", "m.safetensors"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Nostr {
+            action:
+                NostrAction::Dvm {
+                    relays,
+                    require_nip44,
+                    pow_bits,
+                    kind_request,
+                    kind_result,
+                    kind_feedback,
+                    ..
+                },
+        } = &cli.command
+        else {
+            panic!("expected nostr dvm");
+        };
+        assert_eq!(relays, "wss://a.example,wss://b.example");
+        assert!(!*require_nip44);
+        assert_eq!(*pow_bits, 8);
+        assert_eq!(*kind_request, Some(5100));
+        assert_eq!(*kind_result, Some(6100));
+        assert_eq!(*kind_feedback, Some(7100));
+
+        let (mut cli, matches) =
+            parse_cli(&["bitos-ai", "data", "nostr-sync", "--output", "out.bin"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Data {
+            action: DataAction::NostrSync { relays, .. },
+        } = &cli.command
+        else {
+            panic!("expected data nostr-sync");
+        };
+        assert_eq!(relays, "wss://a.example,wss://b.example");
+
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai", "data", "prepare", "--input", "in", "--output", "out",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Data {
+            action: DataAction::Prepare { dedup, .. },
+        } = &cli.command
+        else {
+            panic!("expected data prepare");
+        };
+        assert_eq!(dedup, "minhash:0.7");
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "worker"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Worker(args) = &cli.command else {
+            panic!("expected worker");
+        };
+        assert_eq!(args.layers, "2");
     }
 
     #[test]

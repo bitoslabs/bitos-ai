@@ -1268,4 +1268,92 @@ mod tests {
 
         let _ = fs::remove_dir_all(&dir);
     }
+
+    #[test]
+    fn hub_rejects_empty_relays_and_blossom_without_network_or_writes() {
+        let dir = temp_dir("empty-network");
+
+        let search_err = run_hub_search(&HubSearchArgs {
+            relays: " , ".to_owned(),
+            kind: None,
+            id: None,
+            language: None,
+            license: None,
+            sha256: None,
+            tag: None,
+            json: false,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{search_err:#}").contains("at least one Nostr relay URL"),
+            "{search_err:#}"
+        );
+
+        let pull_out = dir.join("pull-out");
+        let pull_err = run_hub_pull(&HubPullArgs {
+            relays: "   ".to_owned(),
+            blossom: "http://127.0.0.1:1".to_owned(),
+            id_or_hash: "bitos/test".to_owned(),
+            output: pull_out.clone(),
+            manifest: None,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{pull_err:#}").contains("at least one Nostr relay URL"),
+            "{pull_err:#}"
+        );
+        assert!(!pull_out.exists());
+
+        let verify_err = run_hub_verify(&HubVerifyArgs {
+            relays: "ws://127.0.0.1:1".to_owned(),
+            blossom: "   ".to_owned(),
+            id_or_hash: "bitos/test".to_owned(),
+            manifest: None,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{verify_err:#}").contains("a Blossom server URL is required"),
+            "{verify_err:#}"
+        );
+
+        let blossom_out = dir.join("blossom-out");
+        let blossom_pull_err = run_hub_pull(&HubPullArgs {
+            relays: "ws://127.0.0.1:1".to_owned(),
+            blossom: "  ".to_owned(),
+            id_or_hash: "bitos/test".to_owned(),
+            output: blossom_out.clone(),
+            manifest: None,
+        })
+        .unwrap_err();
+        assert!(
+            format!("{blossom_pull_err:#}").contains("a Blossom server URL is required"),
+            "{blossom_pull_err:#}"
+        );
+        assert!(!blossom_out.exists());
+
+        let file = dir.join("weights.safetensors");
+        fs::write(&file, b"weights").unwrap();
+        let keys = NostrKeypair::generate_seeded(904);
+        let manifest_path = dir.join("manifest.json");
+        assert_publish_error(
+            &HubPublishArgs {
+                relays: "  ".to_owned(),
+                blossom: "http://127.0.0.1:1".to_owned(),
+                nsec: Some(keys.nsec().unwrap()),
+                kind: HubKindArg::Model,
+                id: "bitos/test".to_owned(),
+                version: "1.0.0".to_owned(),
+                license: "MIT".to_owned(),
+                provenance: "test".to_owned(),
+                languages: String::new(),
+                tags: String::new(),
+                files: vec![file],
+                manifest: Some(manifest_path.clone()),
+            },
+            "at least one Nostr relay URL",
+        );
+        assert!(!manifest_path.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

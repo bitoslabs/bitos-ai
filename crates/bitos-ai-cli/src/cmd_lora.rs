@@ -2233,4 +2233,50 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn lora_swarm_rejects_empty_relays_and_blossom_for_pull_and_merge() {
+        let dir = temp_dir("empty_network");
+        let out = dir.join("never.btla");
+        assert_err_contains(
+            run_lora_pull(&LoraPullArgs {
+                relays: "  ".to_owned(),
+                blossom: "http://127.0.0.1:1".to_owned(),
+                id_or_hash: "team/adapter".to_owned(),
+                output: out.clone(),
+                manifest: None,
+            }),
+            "at least one Nostr relay URL",
+        );
+        assert_err_contains(
+            run_lora_pull(&LoraPullArgs {
+                relays: "ws://127.0.0.1:1".to_owned(),
+                blossom: "   ".to_owned(),
+                id_or_hash: "team/adapter".to_owned(),
+                output: out.clone(),
+                manifest: None,
+            }),
+            "a Blossom server URL is required",
+        );
+        assert!(!out.exists());
+
+        let swarm_out = dir.join("merged.safetensors");
+        let mut merge = swarm_merge_args("  ", "http://127.0.0.1:1", &swarm_out);
+        assert_err_contains(
+            run_lora_merge_cli(&merge),
+            "provide --input .btla files or --relays with --blossom",
+        );
+        merge.relays = Some(" , ".to_owned());
+        merge.blossom = Some("http://127.0.0.1:1".to_owned());
+        assert_err_contains(run_lora_merge_cli(&merge), "at least one Nostr relay URL");
+        merge.relays = Some("ws://127.0.0.1:1".to_owned());
+        merge.blossom = Some("   ".to_owned());
+        assert_err_contains(
+            run_lora_merge_cli(&merge),
+            "provide --input .btla files or --relays with --blossom",
+        );
+        assert!(!swarm_out.exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

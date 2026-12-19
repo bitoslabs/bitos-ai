@@ -42,8 +42,8 @@ pub use discovery::{
 };
 #[cfg(feature = "nostr")]
 pub use dvm::{
-    DvmClient, DvmFeedback, DvmProvider, DvmResult, DvmTextRequest, KIND_DVM_JOB_FEEDBACK,
-    KIND_DVM_TEXT_GEN_REQUEST, KIND_DVM_TEXT_GEN_RESULT,
+    DvmClient, DvmFeedback, DvmKinds, DvmProvider, DvmResult, DvmTextRequest,
+    KIND_DVM_JOB_FEEDBACK, KIND_DVM_TEXT_GEN_REQUEST, KIND_DVM_TEXT_GEN_RESULT,
 };
 #[cfg(feature = "nostr")]
 pub use event::{NostrEvent, NostrFilter};

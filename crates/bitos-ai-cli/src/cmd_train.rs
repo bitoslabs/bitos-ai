@@ -8,14 +8,16 @@ use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
-use bitos_ai_core::nn::CrossEntropyLoss;
+use bitos_ai_core::nn::{CrossEntropyLoss, Linear};
 use bitos_ai_core::{DType, Device, Tensor, Var};
 use bitos_ai_data::{
     DEFAULT_CODE_AND_DOC_EXTENSIONS, DirStream, JsonlStream, MmapShard, TxtStream,
 };
 #[cfg(feature = "parquet")]
 use bitos_ai_data::{parquet_files_in_dir, read_parquet_documents};
-use bitos_ai_model::{LoraConfig, LoraLinear, ModelConfig, TransformerLM};
+use bitos_ai_model::{
+    LoraConfig, LoraLinear, ModelConfig, TransformerLM, default_swiglu_hidden_dim,
+};
 use bitos_ai_net::p2p::LoraAdapter;
 use bitos_ai_net::p2p::diloco::{
     DilocoConfig, DilocoCoordinator, PseudoGradient, RoundOutcome, run_local_diloco_steps,
@@ -24,11 +26,11 @@ use bitos_ai_net::p2p::tensor_wire::ActivationCodec;
 use bitos_ai_tokenizer::{ByteLevelTokenizer, ChatMessage, ChatTemplate, SpecialTokens, Tokenizer};
 use bitos_ai_train::{
     AdamW, AdamWConfig, DpoConfig, DpoExample, DpoMetrics, DpoTrainer, LrSchedule, LrScheduler,
-    PretrainConfig, PretrainTrainer, SFT_IGNORE_INDEX, SftConfig, SftMetrics, SftSample,
-    SftTrainer, StepMetrics,
+    PrecisionMode, PretrainConfig, PretrainTrainer, SFT_IGNORE_INDEX, SftConfig, SftMetrics,
+    SftSample, SftTrainer, StepMetrics,
 };
 
-use crate::cli::{PresetArg, TrainArgs, TrainStageArg};
+use crate::cli::{DtypeArg, PresetArg, TrainArgs, TrainStageArg};
 
 const DEFAULT_SEQ_LEN_CAP: usize = 32;
 const SYNTHETIC_TOKEN_MIN_LEN: usize = 128;
@@ -47,35 +49,50 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
         bail!("--diloco is only supported with --stage pretrain");
     }
 
-    let cfg = preset_config(args.preset);
+    let cfg = resolve_model_config(args)?;
     let mut model = load_or_init_model(&cfg, args.resume.as_deref())?;
     let tokenizer = ByteLevelTokenizer::new();
 
+    let min_lr = resolved_min_lr(args);
+    let eval_every_steps = resolved_eval_every_steps(args);
+    let save_every_steps = resolved_save_every_steps(args);
     println!(
-        "BitOS Intelligence train: stage={:?}, preset={:?}, max_steps={}, lr={}, batch_size={}, grad_accum_steps={}, warmup_steps={}, weight_decay={}, grad_clip={}",
+        "BitOS Intelligence train: stage={:?}, preset={:?}, max_steps={}, lr={}, min_lr={}, batch_size={}, grad_accum_steps={}, warmup_steps={}, weight_decay={}, grad_clip={}, eval_every_steps={}, save_every_steps={}",
         args.stage,
         args.preset,
         args.max_steps,
         args.lr,
+        min_lr,
         args.batch_size,
         args.grad_accum_steps,
         args.warmup_steps,
         args.weight_decay,
-        args.grad_clip
+        args.grad_clip,
+        eval_every_steps,
+        save_every_steps,
     );
+    if let Some(dir) = &args.checkpoint_dir {
+        println!("Checkpoint dir: {}", dir.display());
+    }
+    if let Some(dtype) = args.dtype {
+        println!("Training dtype: {}", dtype_label(dtype));
+    }
     println!("Model parameters: {}", model.num_parameters());
 
     if let Some(rank) = args.lora_rank {
         let alpha = args.lora_alpha.unwrap_or((rank as f32) * 2.0);
-        let mut lora =
-            LoraModel::new(&model, rank, alpha).context("failed to initialize LoRA adapters")?;
+        let target_modules = resolve_lora_target_modules(args)?;
+        let dropout = args.lora_dropout.unwrap_or(0.0);
+        let mut lora = LoraModel::new(&model, rank, alpha, &target_modules, dropout)
+            .context("failed to initialize LoRA adapters")?;
         let trainable_params: usize = lora
             .trainable_parameters()
             .iter()
             .map(|param| param.data().numel())
             .sum();
         println!(
-            "LoRA rank={rank}, alpha={alpha}, trainable params={trainable_params}, frozen base params={}",
+            "LoRA rank={rank}, alpha={alpha}, dropout={dropout}, targets={}, trainable params={trainable_params}, frozen base params={}",
+            target_modules.join(","),
             model.num_parameters()
         );
 
@@ -213,6 +230,40 @@ fn validate_train_args(args: &TrainArgs) -> Result<()> {
             bail!("--lora-alpha requires --lora-rank");
         }
     }
+    if let Some(min_lr) = args.min_lr
+        && (!min_lr.is_finite() || min_lr < 0.0 || min_lr > args.lr)
+    {
+        bail!(
+            "--min-lr must be finite, >= 0, and <= --lr ({}), got {min_lr}",
+            args.lr
+        );
+    }
+    if let Some(dir) = &args.checkpoint_dir
+        && dir.as_os_str().to_string_lossy().trim().is_empty()
+    {
+        bail!("--checkpoint-dir must not be empty");
+    }
+    if let Some(dropout) = args.lora_dropout {
+        if !dropout.is_finite() || !(0.0..1.0).contains(&dropout) {
+            bail!("--lora-dropout must be finite and in [0, 1), got {dropout}");
+        }
+        if args.lora_rank.is_none() {
+            bail!("--lora-dropout requires --lora-rank");
+        }
+    }
+    if let Some(raw) = &args.lora_target_modules {
+        parse_lora_target_modules(raw)?;
+        if args.lora_rank.is_none() {
+            bail!("--lora-target-modules requires --lora-rank");
+        }
+    }
+    if matches!(args.dtype, Some(DtypeArg::Bf16 | DtypeArg::F16))
+        && (!matches!(args.stage, TrainStageArg::Pretrain) || args.diloco)
+    {
+        bail!(
+            "--dtype bf16/f16 enables mixed precision, which is only wired for standard pre-training (--stage pretrain without --diloco)"
+        );
+    }
     if let Some(inner_steps) = args.diloco_inner_steps {
         if inner_steps == 0 {
             bail!("--diloco-inner-steps must be greater than 0");
@@ -244,6 +295,92 @@ fn preset_config(preset: PresetArg) -> ModelConfig {
         PresetArg::Small => ModelConfig::small(),
         PresetArg::Base => ModelConfig::base(),
         PresetArg::Large => ModelConfig::large(),
+    }
+}
+
+const LORA_TARGET_MODULES: [&str; 4] = ["q_proj", "k_proj", "v_proj", "o_proj"];
+const CUSTOM_FFN_MULTIPLE_OF: usize = 256;
+
+/// Resolve the model architecture from the preset plus optional custom `[model]` dimensions.
+fn resolve_model_config(args: &TrainArgs) -> Result<ModelConfig> {
+    let mut cfg = preset_config(args.preset);
+    if let Some(dims) = &args.model_dims {
+        cfg.vocab_size = dims.vocab_size;
+        cfg.d_model = dims.d_model;
+        cfg.n_layers = dims.n_layers;
+        cfg.n_heads = dims.n_heads;
+        cfg.n_kv_heads = dims.n_kv_heads;
+        cfg.ffn_dim = default_swiglu_hidden_dim(dims.d_model, CUSTOM_FFN_MULTIPLE_OF);
+        cfg.max_seq_len = dims.max_seq_len;
+        cfg.rope_theta = dims.rope_theta;
+        cfg.tie_embeddings = dims.tie_embeddings;
+    }
+    cfg.validate()
+        .with_context(|| format!("invalid model configuration: {cfg:?}"))?;
+    Ok(cfg)
+}
+
+fn resolved_min_lr(args: &TrainArgs) -> f32 {
+    args.min_lr.unwrap_or(args.lr * 0.1)
+}
+
+fn resolved_eval_every_steps(args: &TrainArgs) -> usize {
+    args.eval_every_steps.unwrap_or(args.max_steps)
+}
+
+fn resolved_save_every_steps(args: &TrainArgs) -> usize {
+    args.save_every_steps.unwrap_or(0)
+}
+
+fn dtype_label(dtype: DtypeArg) -> &'static str {
+    match dtype {
+        DtypeArg::F32 => "f32",
+        DtypeArg::Bf16 => "bf16",
+        DtypeArg::F16 => "f16",
+    }
+}
+
+fn default_lora_target_modules() -> Vec<String> {
+    LORA_TARGET_MODULES
+        .iter()
+        .map(|module| (*module).to_owned())
+        .collect()
+}
+
+fn parse_lora_target_modules(raw: &str) -> Result<Vec<String>> {
+    let modules: Vec<String> = raw
+        .split(',')
+        .map(str::trim)
+        .filter(|module| !module.is_empty())
+        .map(str::to_owned)
+        .collect();
+    validate_lora_target_modules(&modules)?;
+    Ok(modules)
+}
+
+fn validate_lora_target_modules(target_modules: &[String]) -> Result<()> {
+    if target_modules.is_empty() {
+        bail!("--lora-target-modules must list at least one of q_proj, k_proj, v_proj, o_proj");
+    }
+    let mut seen: Vec<&str> = Vec::with_capacity(target_modules.len());
+    for module in target_modules {
+        if !LORA_TARGET_MODULES.contains(&module.as_str()) {
+            bail!(
+                "--lora-target-modules: unsupported projection `{module}` (allowed: q_proj, k_proj, v_proj, o_proj)"
+            );
+        }
+        if seen.contains(&module.as_str()) {
+            bail!("--lora-target-modules: duplicate projection `{module}`");
+        }
+        seen.push(module.as_str());
+    }
+    Ok(())
+}
+
+fn resolve_lora_target_modules(args: &TrainArgs) -> Result<Vec<String>> {
+    match &args.lora_target_modules {
+        Some(raw) => parse_lora_target_modules(raw),
+        None => Ok(default_lora_target_modules()),
     }
 }
 
@@ -336,8 +473,30 @@ fn write_metadata(args: &TrainArgs) -> BTreeMap<String, String> {
     metadata.insert("warmup_steps".to_owned(), args.warmup_steps.to_string());
     metadata.insert("weight_decay".to_owned(), args.weight_decay.to_string());
     metadata.insert("grad_clip".to_owned(), args.grad_clip.to_string());
+    metadata.insert("min_lr".to_owned(), resolved_min_lr(args).to_string());
+    metadata.insert(
+        "eval_every_steps".to_owned(),
+        resolved_eval_every_steps(args).to_string(),
+    );
+    metadata.insert(
+        "save_every_steps".to_owned(),
+        resolved_save_every_steps(args).to_string(),
+    );
+    if let Some(dir) = &args.checkpoint_dir {
+        metadata.insert("checkpoint_dir".to_owned(), dir.display().to_string());
+    }
+    if let Some(dtype) = args.dtype {
+        metadata.insert("dtype".to_owned(), dtype_label(dtype).to_owned());
+    }
     if let Some(rank) = args.lora_rank {
         metadata.insert("lora_rank".to_owned(), rank.to_string());
+        metadata.insert(
+            "lora_dropout".to_owned(),
+            args.lora_dropout.unwrap_or(0.0).to_string(),
+        );
+        let target_modules =
+            resolve_lora_target_modules(args).unwrap_or_else(|_| default_lora_target_modules());
+        metadata.insert("lora_target_modules".to_owned(), target_modules.join(","));
     }
     metadata
 }
@@ -725,6 +884,15 @@ fn train_pretrain(
     let config = pretrain_config(args, seq_len);
     let mut trainer =
         PretrainTrainer::new(model, config).context("failed to initialize pre-training trainer")?;
+    match args.dtype {
+        Some(DtypeArg::Bf16) => {
+            trainer = trainer.with_mixed_precision(PrecisionMode::Bf16, false);
+        }
+        Some(DtypeArg::F16) => {
+            trainer = trainer.with_mixed_precision(PrecisionMode::Fp16, false);
+        }
+        _ => {}
+    }
     trainer
         .train(model, train_tokens, val_tokens)
         .context("pre-training failed")
@@ -737,10 +905,10 @@ fn pretrain_config(args: &TrainArgs, seq_len: usize) -> PretrainConfig {
         grad_accum_steps: args.grad_accum_steps,
         max_steps: args.max_steps,
         warmup_steps: args.warmup_steps,
-        min_lr: args.lr * 0.1,
-        eval_every_steps: args.max_steps,
-        save_every_steps: 0,
-        checkpoint_dir: None,
+        min_lr: resolved_min_lr(args),
+        eval_every_steps: resolved_eval_every_steps(args),
+        save_every_steps: resolved_save_every_steps(args),
+        checkpoint_dir: args.checkpoint_dir.clone(),
         adamw: adamw_config(args),
     }
 }
@@ -759,7 +927,7 @@ fn sft_config(args: &TrainArgs) -> SftConfig {
     SftConfig {
         max_steps: args.max_steps,
         warmup_steps: args.warmup_steps,
-        min_lr: args.lr * 0.1,
+        min_lr: resolved_min_lr(args),
         adamw: adamw_config(args),
     }
 }
@@ -861,11 +1029,13 @@ fn diloco_config(args: &TrainArgs, seq_len: usize) -> DilocoConfig {
 // ---------------------------------------------------------------------------
 
 /// LoRA-wrapped attention projections for a single transformer layer.
+///
+/// Unselected projections stay `None` and run through the frozen base weights.
 struct LoraAttention {
-    q: LoraLinear,
-    k: LoraLinear,
-    v: LoraLinear,
-    o: LoraLinear,
+    q: Option<LoraLinear>,
+    k: Option<LoraLinear>,
+    v: Option<LoraLinear>,
+    o: Option<LoraLinear>,
 }
 
 /// LoRA adapters attached to one transformer block (FFN stays frozen in the base model).
@@ -880,37 +1050,76 @@ struct LoraModel<'a> {
     rank: usize,
     alpha: f32,
     scaling: f32,
+    target_modules: Vec<String>,
+    dropout: f32,
 }
 
 impl<'a> LoraModel<'a> {
-    fn new(base: &'a TransformerLM, rank: usize, alpha: f32) -> Result<Self> {
-        let defaults = LoraConfig::default();
+    fn new(
+        base: &'a TransformerLM,
+        rank: usize,
+        alpha: f32,
+        target_modules: &[String],
+        dropout: f32,
+    ) -> Result<Self> {
+        validate_lora_target_modules(target_modules)?;
+        let selected: Vec<String> = LORA_TARGET_MODULES
+            .iter()
+            .filter(|module| target_modules.iter().any(|target| target == *module))
+            .map(|module| (*module).to_owned())
+            .collect();
         let config = LoraConfig {
             rank,
             alpha,
-            target_modules: defaults.target_modules,
+            target_modules: selected.clone(),
+            dropout,
         };
         config.validate().context("invalid LoRA configuration")?;
         let scaling = config.scaling();
+        let has = |name: &str| selected.iter().any(|module| module == name);
 
         let mut adapters = Vec::with_capacity(base.layers.len());
         for (layer_idx, layer) in base.layers.iter().enumerate() {
             let base_seed = 1_000u64 + (layer_idx as u64) * 4;
-            let q = LoraLinear::from_linear(&layer.attn.q_proj, &config, base_seed).with_context(
-                || format!("failed to build LoRA q_proj adapter for layer {layer_idx}"),
-            )?;
-            let k = LoraLinear::from_linear(&layer.attn.k_proj, &config, base_seed.wrapping_add(1))
-                .with_context(|| {
-                    format!("failed to build LoRA k_proj adapter for layer {layer_idx}")
-                })?;
-            let v = LoraLinear::from_linear(&layer.attn.v_proj, &config, base_seed.wrapping_add(2))
-                .with_context(|| {
-                    format!("failed to build LoRA v_proj adapter for layer {layer_idx}")
-                })?;
-            let o = LoraLinear::from_linear(&layer.attn.o_proj, &config, base_seed.wrapping_add(3))
-                .with_context(|| {
-                    format!("failed to build LoRA o_proj adapter for layer {layer_idx}")
-                })?;
+            let q = if has("q_proj") {
+                Some(
+                    LoraLinear::from_linear(&layer.attn.q_proj, &config, base_seed).with_context(
+                        || format!("failed to build LoRA q_proj adapter for layer {layer_idx}"),
+                    )?,
+                )
+            } else {
+                None
+            };
+            let k = if has("k_proj") {
+                Some(
+                    LoraLinear::from_linear(&layer.attn.k_proj, &config, base_seed.wrapping_add(1))
+                        .with_context(|| {
+                            format!("failed to build LoRA k_proj adapter for layer {layer_idx}")
+                        })?,
+                )
+            } else {
+                None
+            };
+            let v = if has("v_proj") {
+                Some(
+                    LoraLinear::from_linear(&layer.attn.v_proj, &config, base_seed.wrapping_add(2))
+                        .with_context(|| {
+                            format!("failed to build LoRA v_proj adapter for layer {layer_idx}")
+                        })?,
+                )
+            } else {
+                None
+            };
+            let o = if has("o_proj") {
+                Some(
+                    LoraLinear::from_linear(&layer.attn.o_proj, &config, base_seed.wrapping_add(3))
+                        .with_context(|| {
+                            format!("failed to build LoRA o_proj adapter for layer {layer_idx}")
+                        })?,
+                )
+            } else {
+                None
+            };
             adapters.push(LoraLayerAdapters {
                 attn: LoraAttention { q, k, v, o },
             });
@@ -922,10 +1131,37 @@ impl<'a> LoraModel<'a> {
             rank,
             alpha,
             scaling,
+            target_modules: selected,
+            dropout,
         })
     }
 
-    fn forward(&self, token_ids: &[usize], batch_size: usize, seq_len: usize) -> Result<Var> {
+    /// Run a selected LoRA projection with deterministic dropout, or the frozen base projection.
+    fn project(
+        &self,
+        adapter: Option<&LoraLinear>,
+        base_projection: &Linear,
+        x: &Var,
+        step: usize,
+        layer_idx: usize,
+        module_idx: usize,
+    ) -> Result<Var> {
+        match adapter {
+            Some(adapter) => {
+                let seed = lora_dropout_seed(step, layer_idx, module_idx);
+                Ok(adapter.forward_with_dropout(x, self.dropout, seed)?)
+            }
+            None => Ok(base_projection.forward(x)?),
+        }
+    }
+
+    fn forward(
+        &self,
+        token_ids: &[usize],
+        batch_size: usize,
+        seq_len: usize,
+        step: usize,
+    ) -> Result<Var> {
         let cfg = self.base.config();
         if seq_len > cfg.max_seq_len {
             bail!(
@@ -957,22 +1193,37 @@ impl<'a> LoraModel<'a> {
             let head_dim = attn.head_dim();
 
             let normed_attn = layer.attn_norm.forward(&h)?;
-            let q = adapters
-                .attn
-                .q
-                .forward(&normed_attn)?
+            let q = self
+                .project(
+                    adapters.attn.q.as_ref(),
+                    &attn.q_proj,
+                    &normed_attn,
+                    step,
+                    layer_idx,
+                    0,
+                )?
                 .reshape([batch_size, seq_len, n_heads, head_dim])?
                 .transpose(1, 2)?;
-            let k = adapters
-                .attn
-                .k
-                .forward(&normed_attn)?
+            let k = self
+                .project(
+                    adapters.attn.k.as_ref(),
+                    &attn.k_proj,
+                    &normed_attn,
+                    step,
+                    layer_idx,
+                    1,
+                )?
                 .reshape([batch_size, seq_len, n_kv_heads, head_dim])?
                 .transpose(1, 2)?;
-            let v = adapters
-                .attn
-                .v
-                .forward(&normed_attn)?
+            let v = self
+                .project(
+                    adapters.attn.v.as_ref(),
+                    &attn.v_proj,
+                    &normed_attn,
+                    step,
+                    layer_idx,
+                    2,
+                )?
                 .reshape([batch_size, seq_len, n_kv_heads, head_dim])?
                 .transpose(1, 2)?;
 
@@ -995,7 +1246,14 @@ impl<'a> LoraModel<'a> {
                 .matmul(&v)?
                 .transpose(1, 2)?
                 .reshape([batch_size, seq_len, d_model])?;
-            let attn_out = adapters.attn.o.forward(&context)?;
+            let attn_out = self.project(
+                adapters.attn.o.as_ref(),
+                &attn.o_proj,
+                &context,
+                step,
+                layer_idx,
+                3,
+            )?;
             h = h.add(&attn_out)?;
 
             // FFN remains frozen from the base model.
@@ -1015,10 +1273,17 @@ impl<'a> LoraModel<'a> {
     }
 
     fn trainable_parameters(&self) -> Vec<&Var> {
-        let mut params = Vec::with_capacity(self.adapters.len() * 8);
+        let mut params = Vec::with_capacity(self.adapters.len() * self.target_modules.len() * 2);
         for adapters in &self.adapters {
-            let attn = &adapters.attn;
-            for projection in [&attn.q, &attn.k, &attn.v, &attn.o] {
+            for projection in [
+                &adapters.attn.q,
+                &adapters.attn.k,
+                &adapters.attn.v,
+                &adapters.attn.o,
+            ]
+            .into_iter()
+            .flatten()
+            {
                 params.push(&projection.lora_a);
                 params.push(&projection.lora_b);
             }
@@ -1027,17 +1292,16 @@ impl<'a> LoraModel<'a> {
     }
 
     fn trainable_parameters_mut(&mut self) -> Vec<&mut Var> {
-        let mut params = Vec::with_capacity(self.adapters.len() * 8);
+        let mut params = Vec::with_capacity(self.adapters.len() * self.target_modules.len() * 2);
         for adapters in &mut self.adapters {
             let attn = &mut adapters.attn;
-            params.push(&mut attn.q.lora_a);
-            params.push(&mut attn.q.lora_b);
-            params.push(&mut attn.k.lora_a);
-            params.push(&mut attn.k.lora_b);
-            params.push(&mut attn.v.lora_a);
-            params.push(&mut attn.v.lora_b);
-            params.push(&mut attn.o.lora_a);
-            params.push(&mut attn.o.lora_b);
+            for projection in [&mut attn.q, &mut attn.k, &mut attn.v, &mut attn.o]
+                .into_iter()
+                .flatten()
+            {
+                params.push(&mut projection.lora_a);
+                params.push(&mut projection.lora_b);
+            }
         }
         params
     }
@@ -1052,18 +1316,22 @@ impl<'a> LoraModel<'a> {
         }
         for (layer_idx, adapters) in self.adapters.iter().enumerate() {
             let attn = &adapters.attn;
-            let q_weight = merge_lora_weight(&attn.q, self.scaling)?;
-            let k_weight = merge_lora_weight(&attn.k, self.scaling)?;
-            let v_weight = merge_lora_weight(&attn.v, self.scaling)?;
-            let o_weight = merge_lora_weight(&attn.o, self.scaling)?;
             let layer = model
                 .layers
                 .get_mut(layer_idx)
                 .ok_or_else(|| anyhow!("missing model layer {layer_idx} while merging LoRA"))?;
-            layer.attn.q_proj.weight = Var::param(q_weight);
-            layer.attn.k_proj.weight = Var::param(k_weight);
-            layer.attn.v_proj.weight = Var::param(v_weight);
-            layer.attn.o_proj.weight = Var::param(o_weight);
+            if let Some(adapter) = &attn.q {
+                layer.attn.q_proj.weight = Var::param(merge_lora_weight(adapter, self.scaling)?);
+            }
+            if let Some(adapter) = &attn.k {
+                layer.attn.k_proj.weight = Var::param(merge_lora_weight(adapter, self.scaling)?);
+            }
+            if let Some(adapter) = &attn.v {
+                layer.attn.v_proj.weight = Var::param(merge_lora_weight(adapter, self.scaling)?);
+            }
+            if let Some(adapter) = &attn.o {
+                layer.attn.o_proj.weight = Var::param(merge_lora_weight(adapter, self.scaling)?);
+            }
         }
         Ok(())
     }
@@ -1086,6 +1354,9 @@ impl<'a> LoraModel<'a> {
                 ("o_proj", &attn.o),
             ];
             for (proj_name, projection) in projections {
+                let Some(projection) = projection else {
+                    continue;
+                };
                 let module = format!("model.layers.{layer_idx}.self_attn.{proj_name}.weight");
                 let lora_a = copy_adapter_tensor(projection.lora_a.data(), &module, "lora_a")?;
                 let lora_b = copy_adapter_tensor(projection.lora_b.data(), &module, "lora_b")?;
@@ -1119,6 +1390,14 @@ fn merge_lora_weight(adapter: &LoraLinear, scaling: f32) -> Result<Tensor> {
         .matmul(adapter.lora_a.data())?
         .mul_scalar(scaling)?;
     Ok(adapter.base_weight.data().add(&delta)?)
+}
+
+fn lora_dropout_seed(step: usize, layer_idx: usize, module_idx: usize) -> u64 {
+    (step as u64)
+        .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+        .wrapping_add((layer_idx as u64).wrapping_mul(0x100))
+        .wrapping_add(module_idx as u64)
+        .wrapping_add(1)
 }
 
 fn lora_causal_mask(seq_len: usize) -> Result<Tensor> {
@@ -1179,7 +1458,9 @@ fn lora_scheduler(args: &TrainArgs) -> Result<LrScheduler> {
         args.lr,
         args.warmup_steps,
         args.max_steps,
-        LrSchedule::Constant,
+        LrSchedule::CosineDecay {
+            min_lr: resolved_min_lr(args),
+        },
     )
     .context("failed to initialize LoRA learning-rate scheduler")
 }
@@ -1207,7 +1488,7 @@ fn train_lora_pretrain(
         let start = (step * seq_len) % window;
         let inputs = &tokens[start..start + seq_len];
         let targets = &tokens[(start + 1)..=(start + seq_len)];
-        let logits = lora.forward(inputs, 1, seq_len)?;
+        let logits = lora.forward(inputs, 1, seq_len, step)?;
         let flat = logits.reshape([seq_len, vocab])?;
         let loss = CrossEntropyLoss::new().forward(&flat, targets)?;
         let loss_val =
@@ -1242,7 +1523,7 @@ fn train_lora_sft(
             );
         }
         let seq_len = sample.input_ids.len();
-        let logits = lora.forward(&sample.input_ids, 1, seq_len)?;
+        let logits = lora.forward(&sample.input_ids, 1, seq_len, step)?;
         let flat = logits.reshape([seq_len, vocab])?;
         let loss = loss_fn.forward(&flat, &sample.targets)?;
         let loss_val =
@@ -1567,6 +1848,14 @@ mod tests {
             output: None,
             adapter_out: None,
             adapter_id: "bitos-cli-lora".to_owned(),
+            min_lr: None,
+            save_every_steps: None,
+            eval_every_steps: None,
+            checkpoint_dir: None,
+            lora_dropout: None,
+            lora_target_modules: None,
+            dtype: None,
+            model_dims: None,
         }
     }
 
@@ -1617,12 +1906,17 @@ mod tests {
         assert!((pretrain.adamw.weight_decay - 0.05).abs() < 1e-6);
         assert_eq!(pretrain.adamw.grad_clip, Some(0.5));
         assert!((pretrain.adamw.lr - 2e-3).abs() < 1e-9);
+        assert!((pretrain.min_lr - 2e-4).abs() < 1e-9);
+        assert_eq!(pretrain.eval_every_steps, 9);
+        assert_eq!(pretrain.save_every_steps, 0);
+        assert_eq!(pretrain.checkpoint_dir, None);
 
         let sft = sft_config(&args);
         assert_eq!(sft.max_steps, 9);
         assert_eq!(sft.warmup_steps, 7);
         assert!((sft.adamw.weight_decay - 0.05).abs() < 1e-6);
         assert_eq!(sft.adamw.grad_clip, Some(0.5));
+        assert!((sft.min_lr - 2e-4).abs() < 1e-9);
 
         let dpo = dpo_config(&args);
         assert_eq!(dpo.max_steps, 9);
@@ -1696,6 +1990,253 @@ mod tests {
             validate_train_args(&args).is_ok(),
             "zero weight decay and large warmup should be accepted"
         );
+    }
+
+    #[test]
+    fn metadata_includes_resolved_scheduler_dtype_and_lora_fields() {
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.min_lr = Some(1e-4);
+        args.eval_every_steps = Some(3);
+        args.save_every_steps = Some(2);
+        args.checkpoint_dir = Some(PathBuf::from("ckpts"));
+        args.dtype = Some(DtypeArg::Bf16);
+        args.lora_rank = Some(4);
+        args.lora_dropout = Some(0.25);
+        args.lora_target_modules = Some("q_proj, v_proj".to_owned());
+
+        let metadata = write_metadata(&args);
+        assert_eq!(metadata["min_lr"], "0.0001");
+        assert_eq!(metadata["eval_every_steps"], "3");
+        assert_eq!(metadata["save_every_steps"], "2");
+        assert_eq!(metadata["checkpoint_dir"], "ckpts");
+        assert_eq!(metadata["dtype"], "bf16");
+        assert_eq!(metadata["lora_dropout"], "0.25");
+        assert_eq!(metadata["lora_target_modules"], "q_proj,v_proj");
+
+        let defaults = base_args(TrainStageArg::Pretrain);
+        let default_metadata = write_metadata(&defaults);
+        assert_eq!(default_metadata["min_lr"], (defaults.lr * 0.1).to_string());
+        assert_eq!(
+            default_metadata["eval_every_steps"],
+            defaults.max_steps.to_string()
+        );
+        assert_eq!(default_metadata["save_every_steps"], "0");
+        assert!(!default_metadata.contains_key("checkpoint_dir"));
+        assert!(!default_metadata.contains_key("dtype"));
+        assert!(!default_metadata.contains_key("lora_dropout"));
+    }
+
+    #[test]
+    fn pretrain_checkpoint_and_eval_schedule_writes_checkpoints_and_val_metrics() {
+        let cfg = tiny_config();
+        let mut model = TransformerLM::new(cfg.clone(), 42).unwrap();
+        let tokenizer = ByteLevelTokenizer::new();
+        let seq_len = training_seq_len(cfg.max_seq_len);
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.max_steps = 2;
+        args.lr = 1e-2;
+        let tokens = synthetic_tokens(
+            &tokenizer,
+            cfg.vocab_size,
+            synthetic_token_length(&args, seq_len),
+        )
+        .unwrap();
+
+        let dir = temp_test_dir("checkpoint_eval");
+        args.checkpoint_dir = Some(dir.clone());
+        args.save_every_steps = Some(1);
+        args.eval_every_steps = Some(1);
+        assert!(validate_train_args(&args).is_ok());
+
+        let config = pretrain_config(&args, seq_len);
+        assert_eq!(config.eval_every_steps, 1);
+        assert_eq!(config.save_every_steps, 1);
+        assert_eq!(config.checkpoint_dir.as_deref(), Some(dir.as_path()));
+        assert!((config.min_lr - (args.lr * 0.1)).abs() < 1e-9);
+
+        let history = train_pretrain(&mut model, &args, &tokens).unwrap();
+        assert_eq!(history.len(), 2);
+        for metrics in &history {
+            assert!(metrics.val_loss.is_some_and(f32::is_finite));
+            assert!(metrics.val_ppl.is_some_and(f32::is_finite));
+        }
+        assert!(dir.join("adamw_step_1.bin").exists());
+        assert!(dir.join("adamw_step_2.bin").exists());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bf16_mixed_precision_pretrain_smoke() {
+        let cfg = tiny_config();
+        let mut model = TransformerLM::new(cfg.clone(), 42).unwrap();
+        let tokenizer = ByteLevelTokenizer::new();
+        let seq_len = training_seq_len(cfg.max_seq_len);
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.max_steps = 1;
+        args.lr = 1e-2;
+        args.dtype = Some(DtypeArg::Bf16);
+        assert!(validate_train_args(&args).is_ok());
+        let tokens = synthetic_tokens(
+            &tokenizer,
+            cfg.vocab_size,
+            synthetic_token_length(&args, seq_len),
+        )
+        .unwrap();
+
+        let history = train_pretrain(&mut model, &args, &tokens).unwrap();
+        assert_eq!(history.len(), 1);
+        assert!(history[0].train_loss.is_finite());
+        assert!(history[0].grad_norm.is_finite());
+    }
+
+    #[test]
+    fn resolve_model_config_applies_custom_dims_and_validates() {
+        let default_args = base_args(TrainStageArg::Pretrain);
+        assert_eq!(
+            resolve_model_config(&default_args).unwrap(),
+            ModelConfig::nano()
+        );
+
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.preset = PresetArg::Small;
+        args.model_dims = Some(crate::cli::ModelDimsArg {
+            vocab_size: 128,
+            d_model: 64,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            max_seq_len: 64,
+            rope_theta: 50_000.0,
+            tie_embeddings: false,
+        });
+        let cfg = resolve_model_config(&args).unwrap();
+        assert_eq!(cfg.vocab_size, 128);
+        assert_eq!(cfg.d_model, 64);
+        assert_eq!(cfg.n_layers, 2);
+        assert_eq!(cfg.n_heads, 4);
+        assert_eq!(cfg.n_kv_heads, 2);
+        assert_eq!(
+            cfg.ffn_dim,
+            default_swiglu_hidden_dim(64, CUSTOM_FFN_MULTIPLE_OF)
+        );
+        assert_eq!(cfg.max_seq_len, 64);
+        assert!((cfg.rope_theta - 50_000.0).abs() < 1e-6);
+        assert!(!cfg.tie_embeddings);
+        assert_eq!(cfg.rms_norm_eps, ModelConfig::small().rms_norm_eps);
+
+        let mut invalid = base_args(TrainStageArg::Pretrain);
+        invalid.model_dims = Some(crate::cli::ModelDimsArg {
+            vocab_size: 128,
+            d_model: 30,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            max_seq_len: 64,
+            rope_theta: 10_000.0,
+            tie_embeddings: true,
+        });
+        let err = resolve_model_config(&invalid).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("invalid model configuration"),
+            "unexpected error: {err:#}"
+        );
+    }
+
+    #[test]
+    fn train_validates_scheduler_lora_target_and_dtype_options() {
+        for bad_min_lr in [-1e-3_f32, f32::NAN, f32::INFINITY] {
+            let mut invalid = base_args(TrainStageArg::Pretrain);
+            invalid.min_lr = Some(bad_min_lr);
+            let err = validate_train_args(&invalid).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--min-lr"),
+                "expected --min-lr error for {bad_min_lr}: {err:#}"
+            );
+        }
+        let mut excessive_min_lr = base_args(TrainStageArg::Pretrain);
+        excessive_min_lr.min_lr = Some(excessive_min_lr.lr * 2.0);
+        let err = validate_train_args(&excessive_min_lr).unwrap_err();
+        assert!(format!("{err:#}").contains("--min-lr"), "{err:#}");
+
+        let mut valid_min_lr = base_args(TrainStageArg::Pretrain);
+        valid_min_lr.min_lr = Some(0.0);
+        assert!(validate_train_args(&valid_min_lr).is_ok());
+        valid_min_lr.min_lr = Some(valid_min_lr.lr);
+        assert!(validate_train_args(&valid_min_lr).is_ok());
+
+        let mut empty_ckpt = base_args(TrainStageArg::Pretrain);
+        empty_ckpt.checkpoint_dir = Some(PathBuf::from("   "));
+        let err = validate_train_args(&empty_ckpt).unwrap_err();
+        assert!(format!("{err:#}").contains("--checkpoint-dir"), "{err:#}");
+
+        for bad_dropout in [-0.1_f32, 1.0, f32::NAN, f32::INFINITY] {
+            let mut invalid = base_args(TrainStageArg::Pretrain);
+            invalid.lora_rank = Some(2);
+            invalid.lora_dropout = Some(bad_dropout);
+            let err = validate_train_args(&invalid).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--lora-dropout"),
+                "expected --lora-dropout error for {bad_dropout}: {err:#}"
+            );
+        }
+        let mut dropout_without_rank = base_args(TrainStageArg::Pretrain);
+        dropout_without_rank.lora_dropout = Some(0.1);
+        let err = validate_train_args(&dropout_without_rank).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--lora-dropout requires --lora-rank"),
+            "{err:#}"
+        );
+
+        for bad_targets in ["q_proj,q_proj", "gate_proj", "q_proj,gate_proj", ",,"] {
+            let mut invalid = base_args(TrainStageArg::Pretrain);
+            invalid.lora_rank = Some(2);
+            invalid.lora_target_modules = Some(bad_targets.to_owned());
+            let err = validate_train_args(&invalid).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--lora-target-modules"),
+                "expected --lora-target-modules error for `{bad_targets}`: {err:#}"
+            );
+        }
+        let mut targets_without_rank = base_args(TrainStageArg::Pretrain);
+        targets_without_rank.lora_target_modules = Some("q_proj".to_owned());
+        let err = validate_train_args(&targets_without_rank).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--lora-target-modules requires --lora-rank"),
+            "{err:#}"
+        );
+        let mut valid_targets = base_args(TrainStageArg::Pretrain);
+        valid_targets.lora_rank = Some(2);
+        valid_targets.lora_dropout = Some(0.1);
+        valid_targets.lora_target_modules = Some(" q_proj , v_proj ".to_owned());
+        assert!(validate_train_args(&valid_targets).is_ok());
+        assert_eq!(
+            resolve_lora_target_modules(&valid_targets).unwrap(),
+            vec!["q_proj".to_owned(), "v_proj".to_owned()]
+        );
+
+        for dtype in [DtypeArg::Bf16, DtypeArg::F16] {
+            let mut pretrain = base_args(TrainStageArg::Pretrain);
+            pretrain.dtype = Some(dtype);
+            assert!(validate_train_args(&pretrain).is_ok());
+
+            let mut diloco = base_args(TrainStageArg::Pretrain);
+            diloco.dtype = Some(dtype);
+            diloco.diloco = true;
+            let err = validate_train_args(&diloco).unwrap_err();
+            assert!(format!("{err:#}").contains("--dtype"), "{err:#}");
+            assert!(format!("{err:#}").contains("mixed precision"), "{err:#}");
+
+            for stage in [TrainStageArg::Sft, TrainStageArg::Dpo] {
+                let mut args = base_args(stage);
+                args.dtype = Some(dtype);
+                let err = validate_train_args(&args).unwrap_err();
+                assert!(format!("{err:#}").contains("--dtype"), "{err:#}");
+            }
+        }
+        let mut f32_sft = base_args(TrainStageArg::Sft);
+        f32_sft.dtype = Some(DtypeArg::F32);
+        assert!(validate_train_args(&f32_sft).is_ok());
     }
 
     #[test]
@@ -1969,7 +2510,7 @@ mod tests {
         let original_emb = base.tok_embeddings.weight.data().to_vec_f32().unwrap();
         let base_params = base.num_parameters();
 
-        let mut lora = LoraModel::new(&base, 2, 4.0).unwrap();
+        let mut lora = LoraModel::new(&base, 2, 4.0, &default_lora_target_modules(), 0.0).unwrap();
         let trainable_params: usize = lora
             .trainable_parameters()
             .iter()
@@ -1989,7 +2530,7 @@ mod tests {
             .to_vec_f32()
             .unwrap();
         let initial_lora_logits = lora
-            .forward(probe, 1, 8)
+            .forward(probe, 1, 8, 0)
             .unwrap()
             .data()
             .to_vec_f32()
@@ -2002,7 +2543,15 @@ mod tests {
             );
         }
 
-        let initial_b = lora.adapters[0].attn.q.lora_b.data().to_vec_f32().unwrap();
+        let initial_b = lora.adapters[0]
+            .attn
+            .q
+            .as_ref()
+            .unwrap()
+            .lora_b
+            .data()
+            .to_vec_f32()
+            .unwrap();
         assert!(initial_b.iter().all(|&value| value == 0.0));
 
         let mut args = base_args(TrainStageArg::Pretrain);
@@ -2016,7 +2565,15 @@ mod tests {
         assert_eq!(losses.len(), 5);
         assert!(losses.iter().all(|loss| loss.is_finite()));
 
-        let trained_b = lora.adapters[0].attn.q.lora_b.data().to_vec_f32().unwrap();
+        let trained_b = lora.adapters[0]
+            .attn
+            .q
+            .as_ref()
+            .unwrap()
+            .lora_b
+            .data()
+            .to_vec_f32()
+            .unwrap();
         assert!(
             trained_b.iter().any(|value| value.abs() > 0.0),
             "expected lora_b to be updated during training"
@@ -2083,6 +2640,101 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lora_target_subset_limits_params_exports_and_merges_only_selected() {
+        let cfg = lora_test_config();
+        let base = TransformerLM::new(cfg.clone(), 42).unwrap();
+        let all_targets = default_lora_target_modules();
+        let only_q = vec!["q_proj".to_owned()];
+
+        let all_lora = LoraModel::new(&base, 2, 4.0, &all_targets, 0.0).unwrap();
+        let mut lora = LoraModel::new(&base, 2, 4.0, &only_q, 0.0).unwrap();
+        let all_params: usize = all_lora
+            .trainable_parameters()
+            .iter()
+            .map(|param| param.data().numel())
+            .sum();
+        let subset_params: usize = lora
+            .trainable_parameters()
+            .iter()
+            .map(|param| param.data().numel())
+            .sum();
+        assert!(
+            subset_params < all_params,
+            "q-only adapters ({subset_params}) must be smaller than all targets ({all_params})"
+        );
+        assert_eq!(lora.trainable_parameters().len(), 2);
+        assert_eq!(all_lora.trainable_parameters().len(), 8);
+
+        let forward_numels: Vec<usize> = lora
+            .trainable_parameters()
+            .iter()
+            .map(|param| param.data().numel())
+            .collect();
+        let backward_numels: Vec<usize> = lora
+            .trainable_parameters_mut()
+            .iter()
+            .map(|param| param.data().numel())
+            .collect();
+        assert_eq!(forward_numels, backward_numels);
+
+        let tokens: Vec<usize> = (0..48).map(|i| (i % 31) + 1).collect();
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.lora_rank = Some(2);
+        args.lora_target_modules = Some("q_proj".to_owned());
+        args.lora_dropout = Some(0.1);
+        args.max_steps = 3;
+        args.lr = 1e-2;
+        assert!(validate_train_args(&args).is_ok());
+        let losses = train_lora_pretrain(&mut lora, &args, &tokens, cfg.max_seq_len).unwrap();
+        assert_eq!(losses.len(), 3);
+        assert!(losses.iter().all(|loss| loss.is_finite()));
+
+        let adapter = lora.to_lora_adapter("q-only".to_owned()).unwrap();
+        assert_eq!(adapter.modules().len(), cfg.n_layers);
+        for layer_idx in 0..cfg.n_layers {
+            let module = format!("model.layers.{layer_idx}.self_attn.q_proj.weight");
+            assert!(adapter.tensors.contains_key(&format!("{module}.lora_a")));
+            assert!(adapter.tensors.contains_key(&format!("{module}.lora_b")));
+            for other in ["k_proj", "v_proj", "o_proj"] {
+                let module = format!("model.layers.{layer_idx}.self_attn.{other}.weight");
+                assert!(!adapter.tensors.contains_key(&format!("{module}.lora_a")));
+                assert!(!adapter.tensors.contains_key(&format!("{module}.lora_b")));
+            }
+        }
+
+        let mut merged = base.clone();
+        lora.merge_into_model(&mut merged).unwrap();
+        assert_ne!(
+            manual_weight_after(&merged, 0, "q_proj"),
+            manual_weight_before(&base, 0, "q_proj")
+                .to_vec_f32()
+                .unwrap()
+        );
+        for proj in ["k_proj", "v_proj", "o_proj"] {
+            assert_eq!(
+                manual_weight_after(&merged, 0, proj),
+                manual_weight_before(&base, 0, proj).to_vec_f32().unwrap(),
+                "unselected `{proj}` weight must stay untouched by merge"
+            );
+        }
+
+        assert!(LoraModel::new(&base, 2, 4.0, &[], 0.0).is_err());
+        assert!(
+            LoraModel::new(
+                &base,
+                2,
+                4.0,
+                &["q_proj".to_owned(), "q_proj".to_owned()],
+                0.0
+            )
+            .is_err()
+        );
+        assert!(LoraModel::new(&base, 2, 4.0, &["gate_proj".to_owned()], 0.0).is_err());
+        assert!(LoraModel::new(&base, 2, 4.0, &only_q, 1.0).is_err());
+    }
+
+    #[test]
     fn lora_sft_trains_finite_and_rejects_invalid_configs() {
         let cfg = lora_test_config();
         let model = TransformerLM::new(cfg, 42).unwrap();
@@ -2097,7 +2749,7 @@ mod tests {
             },
         ];
 
-        let mut lora = LoraModel::new(&model, 2, 4.0).unwrap();
+        let mut lora = LoraModel::new(&model, 2, 4.0, &default_lora_target_modules(), 0.0).unwrap();
         let mut args = base_args(TrainStageArg::Sft);
         args.lora_rank = Some(2);
         args.max_steps = 3;
@@ -2109,13 +2761,14 @@ mod tests {
         assert_eq!(losses.len(), 3);
         assert!(losses.iter().all(|loss| loss.is_finite()));
 
-        assert!(LoraModel::new(&model, 0, 4.0).is_err());
+        assert!(LoraModel::new(&model, 0, 4.0, &default_lora_target_modules(), 0.0).is_err());
 
         let bad_sample = vec![SftSample {
             input_ids: vec![1, 2],
             targets: vec![2],
         }];
-        let mut bad_lora = LoraModel::new(&model, 2, 4.0).unwrap();
+        let mut bad_lora =
+            LoraModel::new(&model, 2, 4.0, &default_lora_target_modules(), 0.0).unwrap();
         assert!(train_lora_sft(&mut bad_lora, &args, &bad_sample).is_err());
 
         let mut invalid = base_args(TrainStageArg::Pretrain);
@@ -2138,7 +2791,7 @@ mod tests {
     fn lora_adapter_export_names_modules_matches_scaling_and_writes_btla() {
         let cfg = lora_test_config();
         let base = TransformerLM::new(cfg.clone(), 42).unwrap();
-        let mut lora = LoraModel::new(&base, 2, 4.0).unwrap();
+        let mut lora = LoraModel::new(&base, 2, 4.0, &default_lora_target_modules(), 0.0).unwrap();
         let tokens: Vec<usize> = (0..48).map(|i| (i % 31) + 1).collect();
         let mut args = base_args(TrainStageArg::Pretrain);
         args.lora_rank = Some(2);
@@ -2232,7 +2885,7 @@ mod tests {
     fn lora_custom_alpha_controls_scaling_and_exported_adapter() {
         let cfg = lora_test_config();
         let base = TransformerLM::new(cfg.clone(), 42).unwrap();
-        let mut lora = LoraModel::new(&base, 2, 8.0).unwrap();
+        let mut lora = LoraModel::new(&base, 2, 8.0, &default_lora_target_modules(), 0.0).unwrap();
         assert!((lora.alpha - 8.0).abs() < 1e-6);
         assert!((lora.scaling - 4.0).abs() < 1e-6);
 
@@ -2259,20 +2912,20 @@ mod tests {
             .data()
             .to_vec_f32()
             .unwrap();
-        let expected_scaled = merge_lora_weight(&lora.adapters[0].attn.q, 4.0)
+        let expected_scaled = merge_lora_weight(lora.adapters[0].attn.q.as_ref().unwrap(), 4.0)
             .unwrap()
             .to_vec_f32()
             .unwrap();
-        let default_scaled = merge_lora_weight(&lora.adapters[0].attn.q, 2.0)
+        let default_scaled = merge_lora_weight(lora.adapters[0].attn.q.as_ref().unwrap(), 2.0)
             .unwrap()
             .to_vec_f32()
             .unwrap();
         assert_eq!(merged_q, expected_scaled);
         assert_ne!(merged_q, default_scaled);
 
-        assert!(LoraModel::new(&base, 2, 0.0).is_err());
-        assert!(LoraModel::new(&base, 2, -4.0).is_err());
-        assert!(LoraModel::new(&base, 2, f32::NAN).is_err());
+        assert!(LoraModel::new(&base, 2, 0.0, &default_lora_target_modules(), 0.0).is_err());
+        assert!(LoraModel::new(&base, 2, -4.0, &default_lora_target_modules(), 0.0).is_err());
+        assert!(LoraModel::new(&base, 2, f32::NAN, &default_lora_target_modules(), 0.0).is_err());
     }
 
     fn manual_weight_before(base: &TransformerLM, layer_idx: usize, proj: &str) -> Tensor {
@@ -2392,7 +3045,7 @@ mod tests {
     fn trained_lora_adapter_roundtrips_through_lora_merge_cli() {
         let cfg = lora_test_config();
         let base = TransformerLM::new(cfg.clone(), 42).unwrap();
-        let mut lora = LoraModel::new(&base, 2, 4.0).unwrap();
+        let mut lora = LoraModel::new(&base, 2, 4.0, &default_lora_target_modules(), 0.0).unwrap();
         let tokens: Vec<usize> = (0..48).map(|i| (i % 31) + 1).collect();
         let mut args = base_args(TrainStageArg::Pretrain);
         args.lora_rank = Some(2);
