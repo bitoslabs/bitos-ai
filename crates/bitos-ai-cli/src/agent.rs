@@ -16,7 +16,9 @@ use bitos_ai_infer::sampler::SamplingConfig;
 use bitos_ai_model::{ModelConfig, TransformerLM};
 use bitos_ai_net::nostr::agent_model::NostrAgentModel;
 use bitos_ai_net::nostr::agent_tool::NostrTool;
-use bitos_ai_net::nostr::{DvmClient, InMemoryRelayBus, NostrKeypair, RelayPool};
+use bitos_ai_net::nostr::{
+    DvmClient, InMemoryRelayBus, NostrKeypair, RelayPool, WebSocketRelayTransport,
+};
 use bitos_ai_tokenizer::{ByteLevelTokenizer, ChatMessage, Tokenizer};
 
 use crate::chat::{ChatBackend, RemoteChatBackend};
@@ -45,6 +47,10 @@ fn parse_csv(raw: &str) -> Vec<String> {
         .map(|item| item.trim().to_owned())
         .filter(|item| !item.is_empty())
         .collect()
+}
+
+fn parse_relay_csv(raw: Option<&str>) -> Vec<String> {
+    parse_csv(raw.unwrap_or(""))
 }
 
 fn resolve_workspace(args: &AgentArgs) -> Result<PathBuf> {
@@ -142,14 +148,25 @@ fn build_tool_runtime(args: &AgentArgs) -> Result<AgentRuntime> {
             "nostr" => {
                 sandbox.allow_nostr = true;
                 let keys = nostr_keys()?;
-                let pool = RelayPool::new(
-                    vec!["wss://relay.bitos.local".to_owned()],
-                    InMemoryRelayBus::new(),
-                )
-                .context("failed to initialize Nostr tool relay pool")?;
-                registry
-                    .register(Box::new(NostrTool::new(keys, pool)))
-                    .context("failed to register `nostr` tool")?;
+                let relay_urls = parse_relay_csv(args.relays.as_deref());
+                if relay_urls.is_empty() {
+                    let pool = RelayPool::new(
+                        vec!["wss://relay.bitos.local".to_owned()],
+                        InMemoryRelayBus::new(),
+                    )
+                    .context("failed to initialize Nostr tool relay pool")?;
+                    registry
+                        .register(Box::new(NostrTool::new(keys, pool)))
+                        .context("failed to register `nostr` tool")?;
+                } else {
+                    let transport = WebSocketRelayTransport::new(relay_urls.clone())
+                        .context("failed to configure Nostr WebSocket transport")?;
+                    let pool = RelayPool::new(relay_urls, transport)
+                        .context("failed to initialize Nostr tool relay pool")?;
+                    registry
+                        .register(Box::new(NostrTool::new(keys, pool)))
+                        .context("failed to register `nostr` tool")?;
+                }
             }
             _ => {
                 let path_hint = raw_token
@@ -355,15 +372,29 @@ pub fn run_agent(args: &AgentArgs) -> Result<()> {
         }
         RuntimeModeArg::Nostr => {
             let keys = nostr_keys()?;
-            let pool = RelayPool::new(
-                vec!["wss://relay.bitos.local".to_owned()],
-                InMemoryRelayBus::new(),
-            )
-            .context("failed to initialize Nostr DVM agent pool")?;
-            let client = DvmClient::new(keys, pool);
-            let mut model = NostrAgentModel::new(client, model_name.clone(), args.npub.clone())
-                .with_polling(200, 5);
-            let _ = execute_agent_tasks(&mut runtime, &mut model, &tasks, start_ms, &mut stdout)?;
+            let relay_urls = parse_relay_csv(args.relays.as_deref());
+            if relay_urls.is_empty() {
+                let pool = RelayPool::new(
+                    vec!["wss://relay.bitos.local".to_owned()],
+                    InMemoryRelayBus::new(),
+                )
+                .context("failed to initialize Nostr DVM agent pool")?;
+                let client = DvmClient::new(keys, pool);
+                let mut model = NostrAgentModel::new(client, model_name.clone(), args.npub.clone())
+                    .with_polling(200, 5);
+                let _ =
+                    execute_agent_tasks(&mut runtime, &mut model, &tasks, start_ms, &mut stdout)?;
+            } else {
+                let transport = WebSocketRelayTransport::new(relay_urls.clone())
+                    .context("failed to configure Nostr WebSocket transport")?;
+                let pool = RelayPool::new(relay_urls, transport)
+                    .context("failed to initialize Nostr DVM agent pool")?;
+                let client = DvmClient::new(keys, pool);
+                let mut model = NostrAgentModel::new(client, model_name.clone(), args.npub.clone())
+                    .with_polling(200, 5);
+                let _ =
+                    execute_agent_tasks(&mut runtime, &mut model, &tasks, start_ms, &mut stdout)?;
+            }
         }
     }
     Ok(())
@@ -422,6 +453,7 @@ mod tests {
             memory: Some(workspace.join("memory.json")),
             endpoint: None,
             npub: None,
+            relays: None,
             allowed_commands: "echo,ls,cat,pwd".to_owned(),
             allowed_hosts: "localhost,127.0.0.1".to_owned(),
         }
@@ -535,6 +567,40 @@ mod tests {
         zero_steps.max_steps = 0;
         assert!(build_tool_runtime(&zero_steps).is_err());
 
+        let mut live_nostr = base_args(&workspace);
+        live_nostr.tools = "nostr".to_owned();
+        live_nostr.relays = Some(" ws://127.0.0.1:9 , ".to_owned());
+        let runtime = build_tool_runtime(&live_nostr).unwrap();
+        assert_eq!(runtime.tools().names(), vec!["nostr".to_owned()]);
+        assert!(runtime.sandbox().allow_nostr);
+
+        let mut bad_relay = base_args(&workspace);
+        bad_relay.tools = "nostr".to_owned();
+        bad_relay.relays = Some("not-a-relay".to_owned());
+        assert!(build_tool_runtime(&bad_relay).is_err());
+
         let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn run_agent_rejects_invalid_nostr_relay_url() {
+        let workspace = unique_temp_dir("bad-relay");
+        let mut args = base_args(&workspace);
+        args.tools = "file".to_owned();
+        args.mode = RuntimeModeArg::Nostr;
+        args.task = Some("hi".to_owned());
+        args.relays = Some("not-a-relay".to_owned());
+        assert!(run_agent(&args).is_err());
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn parse_relay_csv_trims_and_drops_empty_entries() {
+        assert_eq!(
+            parse_relay_csv(Some(" ws://a:1 , , wss://b ")),
+            vec!["ws://a:1".to_owned(), "wss://b".to_owned()]
+        );
+        assert_eq!(parse_relay_csv(None), Vec::<String>::new());
+        assert_eq!(parse_relay_csv(Some(" , , ")), Vec::<String>::new());
     }
 }

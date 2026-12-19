@@ -179,6 +179,9 @@ pub struct ChatArgs {
     pub endpoint: Option<String>,
     #[arg(long, env = "BITOS_AI_NPUB")]
     pub npub: Option<String>,
+    /// Comma-separated Nostr relay URLs for `--mode nostr` (omit to use the local in-memory bus).
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: Option<String>,
     #[arg(long, env = "BITOS_AI_TEMP", default_value_t = 0.7)]
     pub temp: f32,
     #[arg(long, env = "BITOS_AI_TOP_P", default_value_t = 0.9)]
@@ -278,6 +281,9 @@ pub struct AgentArgs {
     /// Target NIP-90 DVM provider pubkey when `--mode nostr`.
     #[arg(long, env = "BITOS_AI_NPUB")]
     pub npub: Option<String>,
+    /// Comma-separated Nostr relay URLs for `--mode nostr` (omit to use the local in-memory bus).
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: Option<String>,
     /// Comma-separated program allowlist for the sandboxed `shell` tool.
     #[arg(
         long,

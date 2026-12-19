@@ -13,7 +13,9 @@ use std::time::Duration;
 use anyhow::{Context, Result, bail};
 use bitos_ai_infer::{Sampler, SamplingConfig, StandardSampler, Utf8StreamDecoder};
 use bitos_ai_model::{ModelConfig, TransformerLM};
-use bitos_ai_net::nostr::{DvmClient, InMemoryRelayBus, NostrKeypair, RelayPool, RelayTransport};
+use bitos_ai_net::nostr::{
+    DvmClient, InMemoryRelayBus, NostrKeypair, RelayPool, RelayTransport, WebSocketRelayTransport,
+};
 use bitos_ai_tokenizer::{
     ByteLevelTokenizer, ChatMessage, ChatRole, ChatTemplate, SpecialTokenLookup, SpecialTokens,
     Tokenizer,
@@ -633,6 +635,25 @@ const fn role_label(role: ChatRole) -> &'static str {
     }
 }
 
+fn parse_relay_csv(raw: Option<&str>) -> Vec<String> {
+    raw.unwrap_or("")
+        .split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn nostr_keys_from_env() -> Result<NostrKeypair> {
+    // Rule #13: never log the `nsec` private key read from the environment.
+    if let Ok(nsec) = std::env::var("BITOS_AI_NOSTR_NSEC")
+        && !nsec.trim().is_empty()
+    {
+        return NostrKeypair::from_nsec(nsec.trim()).context("invalid BITOS_AI_NOSTR_NSEC");
+    }
+    Ok(NostrKeypair::generate_seeded(77))
+}
+
 /// Entry point for `bitos-ai chat` wired from `main.rs`.
 pub fn run_chat(args: &ChatArgs) -> Result<()> {
     let stdin = io::stdin();
@@ -666,19 +687,34 @@ pub fn run_chat(args: &ChatArgs) -> Result<()> {
             repl.run_io(stdin.lock(), &mut stdout)
         }
         RuntimeModeArg::Nostr => {
-            let keys = NostrKeypair::generate_seeded(77);
-            let bus = InMemoryRelayBus::new();
-            let pool = RelayPool::new(vec!["wss://relay.bitos.local".to_owned()], bus)
-                .context("failed to initialize Nostr relay pool")?;
-            let client = DvmClient::new(keys, pool);
             let model_name = args
                 .model
                 .as_ref()
                 .map_or_else(|| "bitos-nano-dvm".to_owned(), |p| p.display().to_string());
-            let backend =
-                NostrChatBackend::new(client, model_name, args.npub.clone(), args.max_tokens);
-            let mut repl = ChatRepl::new(backend);
-            repl.run_io(stdin.lock(), &mut stdout)
+            let keys = nostr_keys_from_env()?;
+            let relay_urls = parse_relay_csv(args.relays.as_deref());
+            if relay_urls.is_empty() {
+                let pool = RelayPool::new(
+                    vec!["wss://relay.bitos.local".to_owned()],
+                    InMemoryRelayBus::new(),
+                )
+                .context("failed to initialize Nostr relay pool")?;
+                let client = DvmClient::new(keys, pool);
+                let backend =
+                    NostrChatBackend::new(client, model_name, args.npub.clone(), args.max_tokens);
+                let mut repl = ChatRepl::new(backend);
+                repl.run_io(stdin.lock(), &mut stdout)
+            } else {
+                let transport = WebSocketRelayTransport::new(relay_urls.clone())
+                    .context("failed to configure Nostr WebSocket transport")?;
+                let pool = RelayPool::new(relay_urls, transport)
+                    .context("failed to initialize Nostr relay pool")?;
+                let client = DvmClient::new(keys, pool);
+                let backend =
+                    NostrChatBackend::new(client, model_name, args.npub.clone(), args.max_tokens);
+                let mut repl = ChatRepl::new(backend);
+                repl.run_io(stdin.lock(), &mut stdout)
+            }
         }
     }
 }
@@ -700,6 +736,7 @@ mod tests {
             model: None,
             endpoint: None,
             npub: None,
+            relays: None,
             temp: 0.0,
             top_p: 0.9,
             max_tokens: 6,
@@ -833,5 +870,30 @@ mod tests {
         handle.join().unwrap();
         assert_eq!(reply, "สวัสดี BitOS Nostr!");
         assert_eq!(streamed, vec!["สวัสดี BitOS Nostr!"]);
+    }
+
+    #[test]
+    fn parse_relay_csv_trims_and_drops_empty_entries() {
+        assert_eq!(
+            parse_relay_csv(Some(" ws://a:1 , , wss://b ")),
+            vec!["ws://a:1".to_owned(), "wss://b".to_owned()]
+        );
+        assert_eq!(parse_relay_csv(None), Vec::<String>::new());
+        assert_eq!(parse_relay_csv(Some(" , , ")), Vec::<String>::new());
+    }
+
+    #[test]
+    fn run_chat_rejects_invalid_nostr_relay_url() {
+        let args = ChatArgs {
+            mode: RuntimeModeArg::Nostr,
+            model: None,
+            endpoint: None,
+            npub: None,
+            relays: Some("not-a-relay".to_owned()),
+            temp: 0.7,
+            top_p: 0.9,
+            max_tokens: 16,
+        };
+        assert!(run_chat(&args).is_err());
     }
 }
