@@ -8,13 +8,15 @@
 //!
 //! # Scope and limitations
 //!
-//! - Supports flat, required (non-null) columns only. Definition/repetition level prefixes
-//!   for optional or repeated columns are not decoded.
+//! - Supports flat, required and optional (`max_definition_level = 1`, no repetition)
+//!   columns. Optional columns decode V1 definition levels (`RLE` encoding) and skip null
+//!   rows. Nested groups, repeated columns, and multi-level definition/repetition schemas
+//!   return structured errors.
 //! - Supports `UNCOMPRESSED`, `SNAPPY`, and `GZIP` page codecs.
 //! - Supports `PLAIN`, `PLAIN_DICTIONARY`, and `RLE_DICTIONARY` data page encodings, with
 //!   `PLAIN`-encoded dictionary pages. Other encodings return structured errors.
-//! - `DataPageHeaderV2` metadata is not decoded (its level/data layout is treated as a
-//!   legacy data page); only legacy data pages are fully supported.
+//! - `DataPageHeaderV2` pages are rejected with a structured error; only legacy V1 data
+//!   pages are supported.
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -48,10 +50,15 @@ const CODEC_SNAPPY: i32 = 1;
 const CODEC_GZIP: i32 = 2;
 const ENCODING_PLAIN: i32 = 0;
 const ENCODING_PLAIN_DICTIONARY: i32 = 2;
+const ENCODING_RLE: i32 = 3;
+const ENCODING_BIT_PACKED: i32 = 4;
 const ENCODING_RLE_DICTIONARY: i32 = 8;
 const PAGE_TYPE_DATA_PAGE: i32 = 0;
 const PAGE_TYPE_DICTIONARY_PAGE: i32 = 2;
 const PAGE_TYPE_DATA_PAGE_V2: i32 = 3;
+const REPETITION_REQUIRED: i32 = 0;
+const REPETITION_OPTIONAL: i32 = 1;
+const REPETITION_REPEATED: i32 = 2;
 
 /// Upper bound on a single decompressed Parquet page (guards against decompression bombs).
 const MAX_PAGE_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
@@ -216,7 +223,9 @@ impl<'a> CompactReader<'a> {
 #[derive(Debug, Default)]
 struct SchemaElement {
     physical_type: Option<i32>,
+    repetition_type: Option<i32>,
     name: String,
+    num_children: Option<i32>,
 }
 
 #[derive(Debug, Default)]
@@ -243,6 +252,7 @@ struct DataPageMeta {
     compressed_size: i32,
     num_values: i32,
     encoding: i32,
+    definition_level_encoding: Option<i32>,
 }
 
 fn parse_schema_element(r: &mut CompactReader<'_>) -> DataResult<SchemaElement> {
@@ -251,7 +261,9 @@ fn parse_schema_element(r: &mut CompactReader<'_>) -> DataResult<SchemaElement> 
     while let Some((fid, ft)) = r.read_field_header(&mut last_id)? {
         match (fid, ft) {
             (1, CT_I32) => elem.physical_type = Some(r.read_i32()?),
+            (3, CT_I32) => elem.repetition_type = Some(r.read_i32()?),
             (4, CT_BINARY) => elem.name = r.read_string()?,
+            (5, CT_I32) => elem.num_children = Some(r.read_i32()?),
             _ => r.skip_value(ft)?,
         }
     }
@@ -335,18 +347,20 @@ fn parse_file_metadata(r: &mut CompactReader<'_>) -> DataResult<FileMetadata> {
     Ok(metadata)
 }
 
-fn parse_data_page_header(r: &mut CompactReader<'_>) -> DataResult<(i32, i32)> {
+fn parse_data_page_header(r: &mut CompactReader<'_>) -> DataResult<(i32, i32, Option<i32>)> {
     let mut num_values = 0i32;
     let mut encoding = ENCODING_PLAIN;
+    let mut definition_level_encoding = None;
     let mut last_id = 0i16;
     while let Some((fid, ft)) = r.read_field_header(&mut last_id)? {
         match (fid, ft) {
             (1, CT_I32) => num_values = r.read_i32()?,
             (2, CT_I32) => encoding = r.read_i32()?,
+            (3, CT_I32) => definition_level_encoding = Some(r.read_i32()?),
             _ => r.skip_value(ft)?,
         }
     }
-    Ok((num_values, encoding))
+    Ok((num_values, encoding, definition_level_encoding))
 }
 
 fn parse_dictionary_page_header(r: &mut CompactReader<'_>) -> DataResult<(i32, i32)> {
@@ -372,9 +386,10 @@ fn parse_page_header(r: &mut CompactReader<'_>) -> DataResult<DataPageMeta> {
             (2, CT_I32) => page.uncompressed_size = r.read_i32()?,
             (3, CT_I32) => page.compressed_size = r.read_i32()?,
             (5, CT_STRUCT) => {
-                let (nv, enc) = parse_data_page_header(r)?;
+                let (nv, enc, def_enc) = parse_data_page_header(r)?;
                 page.num_values = nv;
                 page.encoding = enc;
+                page.definition_level_encoding = def_enc;
             }
             (7, CT_STRUCT) => {
                 let (nv, enc) = parse_dictionary_page_header(r)?;
@@ -545,23 +560,28 @@ fn decode_rle_bitpacked_indices(payload: &[u8], num_values: usize) -> DataResult
             "truncated dictionary-encoded Parquet data page: missing bit width byte",
         ));
     };
-    decode_rle_bitpacked_hybrid(rest, bit_width, num_values)
+    Ok(decode_rle_bitpacked_hybrid_with_len(rest, bit_width, num_values)?.0)
 }
 
-/// Decode an RLE/bit-packed hybrid stream with an explicit `bit_width`.
+/// Decode an RLE/bit-packed hybrid stream with an explicit `bit_width`, also returning
+/// the number of payload bytes consumed.
 ///
 /// RLE run lengths are capped to the number of values still needed, and bit-packed
 /// runs validate their full byte extent before unpacking, so malformed run headers
-/// cannot cause unbounded allocation or out-of-bounds reads.
-fn decode_rle_bitpacked_hybrid(
+/// cannot cause unbounded allocation or out-of-bounds reads. Empty runs are rejected
+/// so a zero-length run cannot stall decoding.
+fn decode_rle_bitpacked_hybrid_with_len(
     payload: &[u8],
     bit_width: u8,
     num_values: usize,
-) -> DataResult<Vec<u32>> {
+) -> DataResult<(Vec<u32>, usize)> {
     if bit_width > 32 {
         return Err(page_error(format!(
             "invalid RLE/bit-packed bit width {bit_width} (expected 0..=32)"
         )));
+    }
+    if num_values == 0 {
+        return Ok((Vec::new(), 0));
     }
     let bw = usize::from(bit_width);
     let value_bytes = bw.div_ceil(8);
@@ -574,6 +594,11 @@ fn decode_rle_bitpacked_hybrid(
 
         if header & 1 == 0 {
             let run_len = header >> 1;
+            if run_len == 0 {
+                return Err(page_error(
+                    "zero-length RLE run in Parquet RLE/bit-packed stream",
+                ));
+            }
             let value = if value_bytes == 0 {
                 0u32
             } else {
@@ -595,6 +620,11 @@ fn decode_rle_bitpacked_hybrid(
             indices.resize(indices.len() + needed, value);
         } else {
             let groups = header >> 1;
+            if groups == 0 {
+                return Err(page_error(
+                    "zero-group bit-packed run in Parquet RLE/bit-packed stream",
+                ));
+            }
             let run_bytes_u64 = groups.checked_mul(u64::from(bit_width)).ok_or_else(|| {
                 page_error("bit-packed run size overflows in Parquet dictionary index stream")
             })?;
@@ -642,7 +672,73 @@ fn decode_rle_bitpacked_hybrid(
             pos = end;
         }
     }
-    Ok(indices)
+    Ok((indices, pos))
+}
+
+/// Bit width required to represent definition/repetition levels `0..=max_level`.
+const fn level_bit_width(max_level: usize) -> u8 {
+    if max_level == 0 {
+        return 0;
+    }
+    let bits = max_level.ilog2() + 1;
+    if bits > 32 { 32 } else { bits as u8 }
+}
+
+/// Decode V1 definition levels from the start of a Parquet data page payload.
+///
+/// Returns the decoded levels (one per value slot, including nulls) and the number of
+/// payload bytes consumed by the level prefix + hybrid stream. Only RLE-encoded levels
+/// (`ENCODING_RLE`) are supported; `BIT_PACKED` and other encodings return structured
+/// errors. Every level is validated against `max_definition_level`.
+fn decode_definition_levels(
+    payload: &[u8],
+    num_values: usize,
+    max_definition_level: usize,
+    encoding: i32,
+) -> DataResult<(Vec<u32>, usize)> {
+    if max_definition_level == 0 {
+        return Ok((Vec::new(), 0));
+    }
+    if num_values == 0 && payload.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    if encoding != ENCODING_RLE {
+        return Err(page_error(format!(
+            "unsupported Parquet definition level encoding {encoding} (expected RLE = {ENCODING_RLE}; BIT_PACKED = {ENCODING_BIT_PACKED} is not supported)"
+        )));
+    }
+    if payload.len() < 4 {
+        return Err(page_error(
+            "truncated Parquet definition level length prefix",
+        ));
+    }
+    let level_len = u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]]) as usize;
+    let remaining = payload.len() - 4;
+    if level_len > remaining {
+        return Err(page_error(format!(
+            "Parquet definition level payload length {level_len} exceeds remaining {remaining} bytes"
+        )));
+    }
+    let level_bytes = &payload[4..4 + level_len];
+    let bit_width = level_bit_width(max_definition_level);
+    let (levels, consumed) =
+        decode_rle_bitpacked_hybrid_with_len(level_bytes, bit_width, num_values)?;
+    if consumed != level_bytes.len() {
+        return Err(page_error(format!(
+            "trailing {} bytes in Parquet definition level payload",
+            level_bytes.len() - consumed
+        )));
+    }
+    let max_level_u32 = u32::try_from(max_definition_level)
+        .map_err(|_| page_error("Parquet max definition level exceeds u32::MAX"))?;
+    for (index, &level) in levels.iter().enumerate() {
+        if level > max_level_u32 {
+            return Err(page_error(format!(
+                "Parquet definition level {level} at index {index} exceeds max definition level {max_definition_level}"
+            )));
+        }
+    }
+    Ok((levels, 4 + level_len))
 }
 
 /// Map decoded dictionary indices to owned strings, rejecting out-of-range indices.
@@ -800,11 +896,106 @@ fn select_text_column(path: &Path) -> DataResult<String> {
     })
 }
 
+fn schema_error(source: &str, reason: impl Into<String>) -> DataError {
+    DataError::Source {
+        source_name: source.to_owned(),
+        reason: reason.into(),
+    }
+}
+
+/// Resolve flat leaf column names to their `max_definition_level`.
+///
+/// Only flat schemas are supported: every non-root element must be a leaf column with
+/// `REQUIRED` (level 0) or `OPTIONAL` (level 1) repetition. Nested groups and
+/// `REPEATED` columns return structured errors rather than being silently mis-decoded.
+fn schema_definition_levels<'a>(
+    schema: &'a [SchemaElement],
+    source: &str,
+) -> DataResult<HashMap<&'a str, usize>> {
+    let Some(root) = schema.first() else {
+        return Err(schema_error(
+            source,
+            "unsupported nested/repeated Parquet schema: missing root schema element",
+        ));
+    };
+    if root.physical_type.is_some() {
+        return Err(schema_error(
+            source,
+            "unsupported nested/repeated Parquet schema: root element is a leaf column",
+        ));
+    }
+    if let Some(children) = root.num_children {
+        let children = usize::try_from(children).map_err(|_| {
+            schema_error(
+                source,
+                format!("invalid Parquet schema root num_children {children}"),
+            )
+        })?;
+        let leaf_count = schema.len() - 1;
+        if children != leaf_count {
+            return Err(schema_error(
+                source,
+                format!(
+                    "unsupported nested/repeated Parquet schema: root declares {children} children but schema has {leaf_count} elements"
+                ),
+            ));
+        }
+    }
+
+    let mut levels = HashMap::with_capacity(schema.len().saturating_sub(1));
+    for elem in &schema[1..] {
+        if elem.physical_type.is_none() {
+            return Err(schema_error(
+                source,
+                format!(
+                    "unsupported nested/repeated Parquet schema: group `{}` is not a flat leaf column",
+                    elem.name
+                ),
+            ));
+        }
+        if elem.num_children.is_some() {
+            return Err(schema_error(
+                source,
+                format!(
+                    "unsupported nested/repeated Parquet schema: column `{}` declares child groups",
+                    elem.name
+                ),
+            ));
+        }
+        let repetition = elem.repetition_type.unwrap_or(REPETITION_REQUIRED);
+        let level = match repetition {
+            REPETITION_REQUIRED => 0,
+            REPETITION_OPTIONAL => 1,
+            REPETITION_REPEATED => {
+                return Err(schema_error(
+                    source,
+                    format!(
+                        "unsupported nested/repeated Parquet schema: column `{}` is REPEATED",
+                        elem.name
+                    ),
+                ));
+            }
+            other => {
+                return Err(schema_error(
+                    source,
+                    format!(
+                        "unsupported nested/repeated Parquet schema: column `{}` has invalid repetition type {other}",
+                        elem.name
+                    ),
+                ));
+            }
+        };
+        levels.insert(elem.name.as_str(), level);
+    }
+    Ok(levels)
+}
+
 /// Streaming reader for Apache Parquet (`PAR1`) files extracting a UTF-8 `BYTE_ARRAY` text column.
 pub struct ParquetStream {
     file: File,
     source: String,
     chunks: Vec<ColumnChunkMeta>,
+    max_definition_level: usize,
     chunk_idx: usize,
     buffered_rows: Vec<String>,
     row_idx: usize,
@@ -831,10 +1022,22 @@ impl ParquetStream {
             metadata,
         } = read_parquet_footer(path)?;
 
+        let schema_levels = schema_definition_levels(&metadata.schema, &source)?;
+        let schema_definition_level = schema_levels.get(text_column).copied();
+
         let mut chunks = Vec::new();
         for rg in metadata.row_groups {
             for col in rg {
                 if col.path_in_schema.last().is_some_and(|n| n == text_column) {
+                    if col.path_in_schema.len() != 1 {
+                        return Err(DataError::Source {
+                            source_name: source,
+                            reason: format!(
+                                "unsupported nested/repeated Parquet schema: column chunk path `{}` is not a flat leaf",
+                                col.path_in_schema.join(".")
+                            ),
+                        });
+                    }
                     if col.physical_type != PARQUET_TYPE_BYTE_ARRAY {
                         return Err(DataError::Source {
                             source_name: source,
@@ -864,11 +1067,18 @@ impl ParquetStream {
                 reason: format!("Parquet column `{text_column}` not found"),
             });
         }
+        let Some(max_definition_level) = schema_definition_level else {
+            return Err(DataError::Source {
+                source_name: source,
+                reason: format!("Parquet column `{text_column}` not found in schema"),
+            });
+        };
 
         Ok(Self {
             file,
             source,
             chunks,
+            max_definition_level,
             chunk_idx: 0,
             buffered_rows: Vec::new(),
             row_idx: 0,
@@ -921,6 +1131,7 @@ impl ParquetStream {
         &self,
         encoding: i32,
         page_value_count: usize,
+        definition_level_encoding: Option<i32>,
         payload: &[u8],
         dictionary: Option<&[String]>,
     ) -> DataResult<Vec<String>> {
@@ -930,22 +1141,53 @@ impl ParquetStream {
         ) {
             return Err(self.map_page_error(unsupported_page_encoding_error(encoding)));
         }
+
+        let (non_null_count, values_payload) = if self.max_definition_level == 0 {
+            (page_value_count, payload)
+        } else {
+            let level_encoding = definition_level_encoding.ok_or_else(|| {
+                self.source_error(
+                    "Parquet data page missing definition_level_encoding for optional column",
+                )
+            })?;
+            let (levels, consumed) = decode_definition_levels(
+                payload,
+                page_value_count,
+                self.max_definition_level,
+                level_encoding,
+            )
+            .map_err(|err| self.map_page_error(err))?;
+            let max_level = u32::try_from(self.max_definition_level)
+                .map_err(|_| self.source_error("Parquet max definition level exceeds u32::MAX"))?;
+            let non_null_count = levels.iter().filter(|&&level| level == max_level).count();
+            (non_null_count, &payload[consumed..])
+        };
+
         if encoding == ENCODING_PLAIN {
-            let (values, _) = decode_plain_byte_arrays(payload, page_value_count)
+            let (values, consumed) = decode_plain_byte_arrays(values_payload, non_null_count)
                 .map_err(|err| self.map_page_error(err))?;
+            if consumed != values_payload.len() {
+                return Err(self.source_error(format!(
+                    "trailing {} bytes in Parquet data page payload",
+                    values_payload.len() - consumed
+                )));
+            }
             return Ok(values);
+        }
+        if non_null_count == 0 {
+            return Ok(Vec::new());
         }
         let Some(dict) = dictionary else {
             return Err(self.source_error(format!(
                 "dictionary-encoded Parquet data page (encoding {encoding}) requires a dictionary page"
             )));
         };
-        if page_value_count > 0 && dict.is_empty() {
+        if non_null_count > 0 && dict.is_empty() {
             return Err(self.source_error(format!(
-                "dictionary-encoded Parquet data page has {page_value_count} rows but dictionary is empty"
+                "dictionary-encoded Parquet data page has {non_null_count} values but dictionary is empty"
             )));
         }
-        let indices = decode_rle_bitpacked_indices(payload, page_value_count)
+        let indices = decode_rle_bitpacked_indices(values_payload, non_null_count)
             .map_err(|err| self.map_page_error(err))?;
         map_dictionary_indices(&indices, dict, encoding).map_err(|err| self.map_page_error(err))
     }
@@ -977,93 +1219,109 @@ impl ParquetStream {
     }
 
     fn load_next_chunk(&mut self) -> DataResult<bool> {
-        self.buffered_rows.clear();
-        self.row_idx = 0;
+        loop {
+            self.buffered_rows.clear();
+            self.row_idx = 0;
 
-        let Some(chunk) = self.chunks.get(self.chunk_idx) else {
-            return Ok(false);
-        };
-        self.chunk_idx += 1;
+            let Some(chunk) = self.chunks.get(self.chunk_idx) else {
+                return Ok(false);
+            };
+            self.chunk_idx += 1;
 
-        let data_page_offset = chunk.data_page_offset;
-        let start = chunk
-            .dictionary_page_offset
-            .map_or(data_page_offset, |dict_offset| {
-                dict_offset.min(data_page_offset)
-            });
-        let len = chunk.total_compressed_size;
-        let codec = chunk.codec;
-        let num_values = chunk.num_values;
-        let raw = self.read_chunk_bytes(start, len)?;
+            let data_page_offset = chunk.data_page_offset;
+            let start = chunk
+                .dictionary_page_offset
+                .map_or(data_page_offset, |dict_offset| {
+                    dict_offset.min(data_page_offset)
+                });
+            let len = chunk.total_compressed_size;
+            let codec = chunk.codec;
+            let num_values = chunk.num_values;
+            let raw = self.read_chunk_bytes(start, len)?;
 
-        let mut reader = CompactReader::new(&raw, &self.source);
-        let mut values_read = 0i64;
-        let mut dictionary: Option<Vec<String>> = None;
-        while values_read < num_values && reader.pos < raw.len() {
-            let page = parse_page_header(&mut reader)?;
-            let compressed_len =
-                usize::try_from(page.compressed_size).map_err(|_| DataError::Source {
-                    source_name: self.source.clone(),
-                    reason: format!(
-                        "invalid negative Parquet page compressed size {}",
-                        page.compressed_size
-                    ),
-                })?;
-            let uncompressed_len =
-                usize::try_from(page.uncompressed_size).map_err(|_| DataError::Source {
-                    source_name: self.source.clone(),
-                    reason: format!(
-                        "invalid negative Parquet page uncompressed size {}",
-                        page.uncompressed_size
-                    ),
-                })?;
+            let mut reader = CompactReader::new(&raw, &self.source);
+            let mut values_read = 0i64;
+            let mut dictionary: Option<Vec<String>> = None;
+            while values_read < num_values && reader.pos < raw.len() {
+                let page = parse_page_header(&mut reader)?;
+                let compressed_len =
+                    usize::try_from(page.compressed_size).map_err(|_| DataError::Source {
+                        source_name: self.source.clone(),
+                        reason: format!(
+                            "invalid negative Parquet page compressed size {}",
+                            page.compressed_size
+                        ),
+                    })?;
+                let uncompressed_len =
+                    usize::try_from(page.uncompressed_size).map_err(|_| DataError::Source {
+                        source_name: self.source.clone(),
+                        reason: format!(
+                            "invalid negative Parquet page uncompressed size {}",
+                            page.uncompressed_size
+                        ),
+                    })?;
 
-            if page.page_type == PAGE_TYPE_DICTIONARY_PAGE {
+                if page.page_type == PAGE_TYPE_DICTIONARY_PAGE {
+                    let compressed_payload = reader.read_bytes(compressed_len)?;
+                    let payload = decompress_page(codec, compressed_payload, uncompressed_len)
+                        .map_err(|err| self.map_page_error(err))?;
+                    let values = self.decode_dictionary_page_values(&page, &payload)?;
+                    if dictionary.is_some() {
+                        return Err(
+                            self.source_error("multiple dictionary pages in Parquet column chunk")
+                        );
+                    }
+                    dictionary = Some(values);
+                    continue;
+                }
+
+                if page.page_type == PAGE_TYPE_DATA_PAGE_V2 {
+                    return Err(self.source_error(
+                        "unsupported Parquet DataPageV2 page (only legacy V1 data pages are supported)",
+                    ));
+                }
+                if page.page_type != PAGE_TYPE_DATA_PAGE {
+                    let _ = reader.read_bytes(compressed_len)?;
+                    continue;
+                }
+                if page.num_values < 0 {
+                    return Err(self.source_error(format!(
+                        "invalid negative Parquet data page num_values {}",
+                        page.num_values
+                    )));
+                }
                 let compressed_payload = reader.read_bytes(compressed_len)?;
                 let payload = decompress_page(codec, compressed_payload, uncompressed_len)
                     .map_err(|err| self.map_page_error(err))?;
-                let values = self.decode_dictionary_page_values(&page, &payload)?;
-                if dictionary.is_some() {
-                    return Err(
-                        self.source_error("multiple dictionary pages in Parquet column chunk")
-                    );
-                }
-                dictionary = Some(values);
-                continue;
+                let page_value_count = usize::try_from(page.num_values).map_err(|_| {
+                    self.source_error(format!(
+                        "invalid Parquet data page num_values {}",
+                        page.num_values
+                    ))
+                })?;
+                let rows = self.decode_data_page_rows(
+                    page.encoding,
+                    page_value_count,
+                    page.definition_level_encoding,
+                    &payload,
+                    dictionary.as_deref(),
+                )?;
+                self.buffered_rows.extend(rows);
+                let page_values = i64::try_from(page_value_count).map_err(|_| {
+                    self.source_error(format!(
+                        "Parquet data page num_values {} overflows i64",
+                        page.num_values
+                    ))
+                })?;
+                values_read = values_read.checked_add(page_values).ok_or_else(|| {
+                    self.source_error("Parquet column chunk value count overflow")
+                })?;
             }
 
-            if page.page_type != PAGE_TYPE_DATA_PAGE && page.page_type != PAGE_TYPE_DATA_PAGE_V2 {
-                let _ = reader.read_bytes(compressed_len)?;
-                continue;
-            }
-            if page.num_values < 0 {
-                return Err(self.source_error(format!(
-                    "invalid negative Parquet data page num_values {}",
-                    page.num_values
-                )));
-            }
-            let compressed_payload = reader.read_bytes(compressed_len)?;
-            let payload = decompress_page(codec, compressed_payload, uncompressed_len)
-                .map_err(|err| self.map_page_error(err))?;
-            let page_value_count = usize::try_from(page.num_values).map_err(|_| {
-                self.source_error(format!(
-                    "invalid Parquet data page num_values {}",
-                    page.num_values
-                ))
-            })?;
-            let rows = self.decode_data_page_rows(
-                page.encoding,
-                page_value_count,
-                &payload,
-                dictionary.as_deref(),
-            )?;
-            for text in rows {
-                self.buffered_rows.push(text);
-                values_read += 1;
+            if !self.buffered_rows.is_empty() {
+                return Ok(true);
             }
         }
-
-        Ok(!self.buffered_rows.is_empty())
     }
 }
 
@@ -1268,11 +1526,13 @@ impl CompactWriter {
     }
 }
 
-fn encode_data_page_header_with_encoding(
+fn encode_data_page_header_with_level_encodings(
     uncompressed_len: i32,
     compressed_len: i32,
     num_rows: i32,
     encoding: i32,
+    definition_level_encoding: i32,
+    repetition_level_encoding: i32,
 ) -> Vec<u8> {
     let mut page_hdr = CompactWriter::new();
     let mut last = 0i16;
@@ -1290,13 +1550,29 @@ fn encode_data_page_header_with_encoding(
         page_hdr.write_field_header(2, &mut d_last, CT_I32);
         page_hdr.write_i32(encoding);
         page_hdr.write_field_header(3, &mut d_last, CT_I32);
-        page_hdr.write_i32(ENCODING_PLAIN);
+        page_hdr.write_i32(definition_level_encoding);
         page_hdr.write_field_header(4, &mut d_last, CT_I32);
-        page_hdr.write_i32(ENCODING_PLAIN);
+        page_hdr.write_i32(repetition_level_encoding);
         page_hdr.write_stop();
     }
     page_hdr.write_stop();
     page_hdr.buf
+}
+
+fn encode_data_page_header_with_encoding(
+    uncompressed_len: i32,
+    compressed_len: i32,
+    num_rows: i32,
+    encoding: i32,
+) -> Vec<u8> {
+    encode_data_page_header_with_level_encodings(
+        uncompressed_len,
+        compressed_len,
+        num_rows,
+        encoding,
+        ENCODING_PLAIN,
+        ENCODING_PLAIN,
+    )
 }
 
 fn encode_data_page_header(uncompressed_len: i32, compressed_len: i32, num_rows: i32) -> Vec<u8> {
@@ -1343,6 +1619,8 @@ struct EncodedColumn<'a> {
     num_values: i64,
     codec: i32,
     encoding: i32,
+    /// When true, the schema leaf is declared `OPTIONAL` (max definition level 1).
+    optional: bool,
 }
 
 fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8> {
@@ -1364,6 +1642,10 @@ fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8>
         let mut s_last = 0i16;
         meta.write_field_header(1, &mut s_last, CT_I32);
         meta.write_i32(PARQUET_TYPE_BYTE_ARRAY);
+        if column.optional {
+            meta.write_field_header(3, &mut s_last, CT_I32);
+            meta.write_i32(REPETITION_OPTIONAL);
+        }
         meta.write_field_header(4, &mut s_last, CT_BINARY);
         meta.write_string(column.name);
         meta.write_stop();
@@ -1388,15 +1670,22 @@ fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8>
                 meta.write_field_header(1, &mut col_meta_last, CT_I32);
                 meta.write_i32(PARQUET_TYPE_BYTE_ARRAY);
                 meta.write_field_header(2, &mut col_meta_last, CT_LIST);
-                let encodings: Vec<i32> = if column.dictionary_page_offset.is_some() {
-                    let mut encodings = vec![ENCODING_PLAIN];
-                    if column.encoding != ENCODING_PLAIN {
-                        encodings.push(column.encoding);
-                    }
-                    encodings
-                } else {
-                    vec![column.encoding]
-                };
+                let mut encodings: Vec<i32> = Vec::new();
+                if column.dictionary_page_offset.is_some()
+                    || column.optional
+                    || column.encoding == ENCODING_PLAIN
+                {
+                    encodings.push(ENCODING_PLAIN);
+                }
+                if column.optional {
+                    encodings.push(ENCODING_RLE);
+                }
+                if column.encoding != ENCODING_PLAIN {
+                    encodings.push(column.encoding);
+                }
+                if encodings.is_empty() {
+                    encodings.push(column.encoding);
+                }
                 meta.write_list_header(CT_I32, encodings.len());
                 for encoding in &encodings {
                     meta.write_i32(*encoding);
@@ -1526,6 +1815,7 @@ fn write_text_parquet_encoded(
         num_values: num_rows_i64,
         codec,
         encoding: ENCODING_PLAIN,
+        optional: false,
     }];
     let meta = encode_file_metadata(&columns, num_rows_i64);
 
@@ -1547,34 +1837,34 @@ fn writer_source_error(source: &str, reason: impl Into<String>) -> DataError {
     }
 }
 
-/// Encode dictionary indices as a `RLE_DICTIONARY`-style bit-packed hybrid payload
-/// (leading bit-width byte followed by a single bit-packed run padded to 8 values).
-fn encode_dictionary_indices(indices: &[u32], bit_width: u8) -> DataResult<Vec<u8>> {
-    let mut payload = vec![bit_width];
-    if indices.is_empty() {
-        return Ok(payload);
+/// Encode unsigned values as a single bit-packed hybrid run (no leading bit-width
+/// byte), padded to a full group of 8 values.
+fn encode_bit_packed_values(values: &[u32], bit_width: u8) -> DataResult<Vec<u8>> {
+    let mut out = Vec::new();
+    if values.is_empty() {
+        return Ok(out);
     }
-    let groups = indices.len().div_ceil(8);
+    let groups = values.len().div_ceil(8);
     let groups_u64 = u64::try_from(groups)
-        .map_err(|_| page_error("dictionary row count exceeds addressable memory"))?;
+        .map_err(|_| page_error("bit-packed row count exceeds addressable memory"))?;
     let header = groups_u64
         .checked_mul(2)
         .and_then(|value| value.checked_add(1))
-        .ok_or_else(|| page_error("dictionary bit-packed run header overflow"))?;
-    push_unsigned_varint(&mut payload, header);
+        .ok_or_else(|| page_error("bit-packed run header overflow"))?;
+    push_unsigned_varint(&mut out, header);
 
     let bw = usize::from(bit_width);
     let byte_len = groups
         .checked_mul(bw)
-        .ok_or_else(|| page_error("dictionary index payload size overflow"))?;
+        .ok_or_else(|| page_error("bit-packed payload size overflow"))?;
     let mut packed = vec![0u8; byte_len];
     if bw > 0 {
-        for (value_index, &index) in indices.iter().enumerate() {
+        for (value_index, &value) in values.iter().enumerate() {
             let base_bit = value_index
                 .checked_mul(bw)
-                .ok_or_else(|| page_error("dictionary index bit offset overflow"))?;
+                .ok_or_else(|| page_error("bit-packed bit offset overflow"))?;
             for bit in 0..bw {
-                if (index >> bit) & 1 == 1 {
+                if (value >> bit) & 1 == 1 {
                     let position = base_bit + bit;
                     if let Some(byte) = packed.get_mut(position / 8) {
                         *byte |= 1 << (position % 8);
@@ -1583,8 +1873,36 @@ fn encode_dictionary_indices(indices: &[u32], bit_width: u8) -> DataResult<Vec<u
             }
         }
     }
-    payload.extend_from_slice(&packed);
+    out.extend_from_slice(&packed);
+    Ok(out)
+}
+
+/// Encode dictionary indices as a `RLE_DICTIONARY`-style bit-packed hybrid payload
+/// (leading bit-width byte followed by a single bit-packed run padded to 8 values).
+fn encode_dictionary_indices(indices: &[u32], bit_width: u8) -> DataResult<Vec<u8>> {
+    let mut payload = vec![bit_width];
+    payload.extend_from_slice(&encode_bit_packed_values(indices, bit_width)?);
     Ok(payload)
+}
+
+/// Encode flat optional-column definition levels (`0`/`1`) as a V1 RLE level block:
+/// a 4-byte little-endian byte-length prefix followed by a bit-packed hybrid stream.
+fn encode_optional_definition_levels(source: &str, rows: &[Option<&str>]) -> DataResult<Vec<u8>> {
+    let levels: Vec<u32> = rows.iter().map(|row| u32::from(row.is_some())).collect();
+    let hybrid = encode_bit_packed_values(&levels, 1).map_err(|err| match err {
+        DataError::Source { reason, .. } => writer_source_error(source, reason),
+        other => other,
+    })?;
+    let level_len = u32::try_from(hybrid.len()).map_err(|_| {
+        writer_source_error(
+            source,
+            "Parquet definition level payload exceeds u32::MAX bytes",
+        )
+    })?;
+    let mut out = Vec::with_capacity(4 + hybrid.len());
+    out.extend_from_slice(&level_len.to_le_bytes());
+    out.extend_from_slice(&hybrid);
+    Ok(out)
 }
 
 /// Write a spec-compliant uncompressed Parquet (`PAR1`) file whose single `BYTE_ARRAY`
@@ -1749,6 +2067,180 @@ pub fn write_dictionary_text_parquet_with_encoding(
         num_values: num_rows_i64,
         codec: compression.codec(),
         encoding: encoding.id(),
+        optional: false,
+    }];
+    let meta = encode_file_metadata(&columns, num_rows_i64);
+
+    let mut file = File::create(path)?;
+    file.write_all(PARQUET_MAGIC)?;
+    file.write_all(&dict_hdr)?;
+    file.write_all(&dict_compressed)?;
+    file.write_all(&data_hdr)?;
+    file.write_all(&data_compressed)?;
+    file.write_all(&meta)?;
+    file.write_all(&(meta.len() as u32).to_le_bytes())?;
+    file.write_all(PARQUET_MAGIC)?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Write an uncompressed Parquet (`PAR1`) file containing a single flat `OPTIONAL`
+/// `BYTE_ARRAY` UTF-8 text column (`PLAIN` values + RLE definition levels).
+pub fn write_optional_text_parquet(
+    path: &Path,
+    column_name: &str,
+    rows: &[Option<&str>],
+) -> DataResult<()> {
+    write_optional_text_parquet_with_compression(
+        path,
+        column_name,
+        rows,
+        ParquetCompression::Uncompressed,
+    )
+}
+
+/// Write a flat `OPTIONAL` `BYTE_ARRAY` UTF-8 text column (`PLAIN` values + RLE
+/// definition levels), compressed with `compression`.
+pub fn write_optional_text_parquet_with_compression(
+    path: &Path,
+    column_name: &str,
+    rows: &[Option<&str>],
+    compression: ParquetCompression,
+) -> DataResult<()> {
+    let source = path.display().to_string();
+    let mut data_payload = encode_optional_definition_levels(&source, rows)?;
+    let present: Vec<&str> = rows.iter().filter_map(|row| *row).collect();
+    data_payload.extend_from_slice(&encode_plain_text_payload(&source, &present)?);
+
+    let (data_uncompressed_len, data_compressed_len, data_compressed) =
+        encode_compressed_page(&source, compression, &data_payload, "data page")?;
+    let num_rows_i32 = i32::try_from(rows.len())
+        .map_err(|_| writer_source_error(&source, "Parquet row count exceeds i32::MAX"))?;
+    let num_rows_i64 = i64::from(num_rows_i32);
+    let data_hdr = encode_data_page_header_with_level_encodings(
+        data_uncompressed_len,
+        data_compressed_len,
+        num_rows_i32,
+        ENCODING_PLAIN,
+        ENCODING_RLE,
+        ENCODING_RLE,
+    );
+    let data_page_offset = 4i64;
+    let total_chunk_size = i64::try_from(data_hdr.len() + data_compressed.len())
+        .map_err(|_| writer_source_error(&source, "Parquet data page size exceeds i64::MAX"))?;
+
+    let columns = [EncodedColumn {
+        name: column_name,
+        data_page_offset,
+        dictionary_page_offset: None,
+        total_chunk_size,
+        num_values: num_rows_i64,
+        codec: compression.codec(),
+        encoding: ENCODING_PLAIN,
+        optional: true,
+    }];
+    let meta = encode_file_metadata(&columns, num_rows_i64);
+
+    let mut file = File::create(path)?;
+    file.write_all(PARQUET_MAGIC)?;
+    file.write_all(&data_hdr)?;
+    file.write_all(&data_compressed)?;
+    file.write_all(&meta)?;
+    file.write_all(&(meta.len() as u32).to_le_bytes())?;
+    file.write_all(PARQUET_MAGIC)?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Write an uncompressed dictionary-encoded (`RLE_DICTIONARY`) Parquet file whose single
+/// `BYTE_ARRAY` UTF-8 text column is flat `OPTIONAL` (RLE definition levels + dictionary
+/// indices for non-null rows).
+pub fn write_optional_dictionary_text_parquet(
+    path: &Path,
+    column_name: &str,
+    rows: &[Option<&str>],
+) -> DataResult<()> {
+    write_optional_dictionary_text_parquet_with_encoding(
+        path,
+        column_name,
+        rows,
+        ParquetDictionaryEncoding::RleDictionary,
+        ParquetCompression::Uncompressed,
+    )
+}
+
+/// Write a flat `OPTIONAL` dictionary-encoded Parquet file using `encoding` and
+/// `compression`.
+pub fn write_optional_dictionary_text_parquet_with_encoding(
+    path: &Path,
+    column_name: &str,
+    rows: &[Option<&str>],
+    encoding: ParquetDictionaryEncoding,
+    compression: ParquetCompression,
+) -> DataResult<()> {
+    let source = path.display().to_string();
+
+    // Deterministic first-seen dictionary order over present (non-null) rows only.
+    let present: Vec<&str> = rows.iter().filter_map(|row| *row).collect();
+    let (dictionary, indices) = build_text_dictionary(&source, &present)?;
+    let dict_payload = encode_plain_text_payload(&source, &dictionary)?;
+    let bit_width = dictionary_bit_width(&source, dictionary.len())?;
+    let mut data_payload = encode_optional_definition_levels(&source, rows)?;
+    let encoded_indices =
+        encode_dictionary_indices(&indices, bit_width).map_err(|err| match err {
+            DataError::Source { reason, .. } => writer_source_error(&source, reason),
+            other => other,
+        })?;
+    data_payload.extend_from_slice(&encoded_indices);
+
+    let (dict_uncompressed_len, dict_compressed_len, dict_compressed) =
+        encode_compressed_page(&source, compression, &dict_payload, "dictionary page")?;
+    let dict_num_values = i32::try_from(dictionary.len()).map_err(|_| {
+        writer_source_error(&source, "Parquet dictionary value count exceeds i32::MAX")
+    })?;
+    let dict_hdr = encode_dictionary_page_header(
+        dict_uncompressed_len,
+        dict_compressed_len,
+        dict_num_values,
+        ENCODING_PLAIN,
+    );
+
+    let (data_uncompressed_len, data_compressed_len, data_compressed) =
+        encode_compressed_page(&source, compression, &data_payload, "data page")?;
+    let num_rows_i32 = i32::try_from(rows.len())
+        .map_err(|_| writer_source_error(&source, "Parquet row count exceeds i32::MAX"))?;
+    let num_rows_i64 = i64::from(num_rows_i32);
+    let data_hdr = encode_data_page_header_with_level_encodings(
+        data_uncompressed_len,
+        data_compressed_len,
+        num_rows_i32,
+        encoding.id(),
+        ENCODING_RLE,
+        ENCODING_RLE,
+    );
+
+    let dict_page_total = i64::try_from(dict_hdr.len() + dict_compressed.len()).map_err(|_| {
+        writer_source_error(&source, "Parquet dictionary page size exceeds i64::MAX")
+    })?;
+    let data_page_total = i64::try_from(data_hdr.len() + data_compressed.len())
+        .map_err(|_| writer_source_error(&source, "Parquet data page size exceeds i64::MAX"))?;
+    let dictionary_page_offset = 4i64;
+    let data_page_offset = dictionary_page_offset
+        .checked_add(dict_page_total)
+        .ok_or_else(|| writer_source_error(&source, "Parquet page offset overflow"))?;
+    let total_chunk_size = dict_page_total
+        .checked_add(data_page_total)
+        .ok_or_else(|| writer_source_error(&source, "Parquet chunk size overflow"))?;
+
+    let columns = [EncodedColumn {
+        name: column_name,
+        data_page_offset,
+        dictionary_page_offset: Some(dictionary_page_offset),
+        total_chunk_size,
+        num_values: num_rows_i64,
+        codec: compression.codec(),
+        encoding: encoding.id(),
+        optional: true,
     }];
     let meta = encode_file_metadata(&columns, num_rows_i64);
 
@@ -1823,6 +2315,7 @@ mod tests {
                 num_values: *num_values,
                 codec: CODEC_UNCOMPRESSED,
                 encoding: ENCODING_PLAIN,
+                optional: false,
             })
             .collect();
         let meta = encode_file_metadata(&encoded, i64::try_from(num_rows).unwrap());
@@ -1997,6 +2490,7 @@ mod tests {
             num_values: i64::from(num_rows),
             codec,
             encoding: ENCODING_PLAIN,
+            optional: false,
         }];
         let meta = encode_file_metadata(&columns, i64::from(num_rows));
 
@@ -2204,6 +2698,34 @@ mod tests {
         out
     }
 
+    fn write_raw_parquet_chunk_optional(
+        path: &Path,
+        column: &str,
+        num_rows: i64,
+        data_page_offset: i64,
+        body: &[u8],
+    ) {
+        let total = i64::try_from(body.len()).unwrap();
+        let columns = [EncodedColumn {
+            name: column,
+            data_page_offset,
+            dictionary_page_offset: None,
+            total_chunk_size: total,
+            num_values: num_rows,
+            codec: CODEC_UNCOMPRESSED,
+            encoding: ENCODING_PLAIN,
+            optional: true,
+        }];
+        let meta = encode_file_metadata(&columns, num_rows);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(PARQUET_MAGIC);
+        raw.extend_from_slice(body);
+        raw.extend_from_slice(&meta);
+        raw.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        raw.extend_from_slice(PARQUET_MAGIC);
+        fs::write(path, raw).unwrap();
+    }
+
     fn write_raw_parquet_chunk(
         path: &Path,
         column: &str,
@@ -2222,6 +2744,7 @@ mod tests {
             num_values: num_rows,
             codec,
             encoding: ENCODING_PLAIN,
+            optional: false,
         }];
         let meta = encode_file_metadata(&columns, num_rows);
         let mut raw = Vec::new();
@@ -2595,6 +3118,473 @@ mod tests {
         let err = read_parquet_documents(&path, Some("text")).unwrap_err();
         let message = err.to_string();
         assert!(message.contains("trailing"), "{message}");
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn optional_parquet_roundtrips_nulls_unicode_order_and_empty_filtering() {
+        let rows = [
+            Some("first row"),
+            None,
+            Some("ສະບາຍດີ ພາສາລາວ"),
+            Some(""),
+            Some("   "),
+            None,
+            Some("สวัสดีครับ ปัญญาประดิษฐ์ 🚀"),
+            Some("last row"),
+        ];
+        let expected = vec![
+            "first row".to_owned(),
+            "ສະບາຍດີ ພາສາລາວ".to_owned(),
+            "สวัสดีครับ ปัญญาประดิษฐ์ 🚀".to_owned(),
+            "last row".to_owned(),
+        ];
+        let path = temp_parquet_path("optional_plain");
+        write_optional_text_parquet(&path, "text", &rows).unwrap();
+
+        let footer = read_parquet_footer(&path).unwrap();
+        assert_eq!(footer.metadata.schema.len(), 2);
+        assert_eq!(footer.metadata.schema[0].num_children, Some(1));
+        assert_eq!(
+            footer.metadata.schema[1].repetition_type,
+            Some(REPETITION_OPTIONAL)
+        );
+
+        assert_eq!(
+            ParquetStream::column_names(&path).unwrap(),
+            vec!["text".to_owned()]
+        );
+        assert_eq!(
+            read_parquet_documents(&path, Some("text")).unwrap(),
+            expected
+        );
+        assert_eq!(read_parquet_documents(&path, None).unwrap(), expected);
+        let records: Vec<TextRecord> = ParquetStream::open(&path, "text")
+            .unwrap()
+            .collect::<DataResult<Vec<_>>>()
+            .unwrap();
+        assert_eq!(
+            records.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+            vec![
+                "first row",
+                "ສະບາຍດີ ພາສາລາວ",
+                "สวัสดีครับ ปัญญาประดิษฐ์ 🚀",
+                "last row",
+            ]
+        );
+        let _ = fs::remove_file(&path);
+
+        let all_none_path = temp_parquet_path("optional_all_none");
+        write_optional_text_parquet(&all_none_path, "content", &[None, None, None]).unwrap();
+        assert_eq!(
+            read_parquet_documents(&all_none_path, Some("content")).unwrap(),
+            Vec::<String>::new()
+        );
+        assert_eq!(
+            read_parquet_documents(&all_none_path, None).unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_file(&all_none_path);
+
+        let all_some_path = temp_parquet_path("optional_all_some");
+        let all_some = [Some("alpha"), Some("beta"), Some("gamma")];
+        write_optional_text_parquet(&all_some_path, "body", &all_some).unwrap();
+        assert_eq!(
+            read_parquet_documents(&all_some_path, Some("body")).unwrap(),
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]
+        );
+        assert_eq!(
+            read_parquet_documents(&all_some_path, None).unwrap(),
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]
+        );
+        let _ = fs::remove_file(&all_some_path);
+
+        let empty_path = temp_parquet_path("optional_empty");
+        write_optional_text_parquet(&empty_path, "text", &[]).unwrap();
+        assert_eq!(
+            read_parquet_documents(&empty_path, Some("text")).unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_file(&empty_path);
+    }
+
+    #[test]
+    fn compressed_optional_parquet_roundtrips_snappy_and_gzip() {
+        let rows = [
+            Some("BitOS Intelligence native Rust AI infrastructure."),
+            None,
+            Some("ສະບາຍດີ ພາສາລາວ ປັນຍາປະດິດ"),
+            None,
+            Some("สวัสดีครับ ปัญญาประดิษฐ์แบบกระจายศูนย์ 🚀"),
+        ];
+        let expected = vec![
+            "BitOS Intelligence native Rust AI infrastructure.".to_owned(),
+            "ສະບາຍດີ ພາສາລາວ ປັນຍາປະດິດ".to_owned(),
+            "สวัสดีครับ ปัญญาประดิษฐ์แบบกระจายศูนย์ 🚀".to_owned(),
+        ];
+        for (label, compression) in [
+            ("optional_snappy", ParquetCompression::Snappy),
+            ("optional_gzip", ParquetCompression::Gzip),
+        ] {
+            let path = temp_parquet_path(label);
+            write_optional_text_parquet_with_compression(&path, "text", &rows, compression)
+                .unwrap();
+            assert_eq!(
+                read_parquet_documents(&path, Some("text")).unwrap(),
+                expected
+            );
+            assert_eq!(read_parquet_documents(&path, None).unwrap(), expected);
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn optional_dictionary_parquet_roundtrips_encodings_and_compression() {
+        let rows = [
+            Some("alpha"),
+            None,
+            Some("beta"),
+            Some("alpha"),
+            None,
+            Some("สวัสดีครับ"),
+            Some("alpha"),
+            None,
+        ];
+        let expected = vec![
+            "alpha".to_owned(),
+            "beta".to_owned(),
+            "alpha".to_owned(),
+            "สวัสดีครับ".to_owned(),
+            "alpha".to_owned(),
+        ];
+        for encoding in [
+            ParquetDictionaryEncoding::PlainDictionary,
+            ParquetDictionaryEncoding::RleDictionary,
+        ] {
+            for compression in [
+                ParquetCompression::Uncompressed,
+                ParquetCompression::Snappy,
+                ParquetCompression::Gzip,
+            ] {
+                let path = temp_parquet_path("optional_dict");
+                write_optional_dictionary_text_parquet_with_encoding(
+                    &path,
+                    "text",
+                    &rows,
+                    encoding,
+                    compression,
+                )
+                .unwrap();
+                assert_eq!(
+                    read_parquet_documents(&path, Some("text")).unwrap(),
+                    expected
+                );
+                assert_eq!(read_parquet_documents(&path, None).unwrap(), expected);
+                let _ = fs::remove_file(&path);
+            }
+        }
+
+        let all_none_path = temp_parquet_path("optional_dict_all_none");
+        write_optional_dictionary_text_parquet(&all_none_path, "text", &[None, None, None])
+            .unwrap();
+        assert_eq!(
+            read_parquet_documents(&all_none_path, Some("text")).unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_file(&all_none_path);
+
+        let all_some_path = temp_parquet_path("optional_dict_all_some");
+        write_optional_dictionary_text_parquet(
+            &all_some_path,
+            "text",
+            &[Some("same"), Some("same"), Some("other")],
+        )
+        .unwrap();
+        assert_eq!(
+            read_parquet_documents(&all_some_path, Some("text")).unwrap(),
+            vec!["same".to_owned(), "same".to_owned(), "other".to_owned()]
+        );
+        let _ = fs::remove_file(&all_some_path);
+    }
+
+    #[test]
+    fn definition_levels_decode_present_nulls_bitpacked_and_rle_runs() {
+        // All present, bit-packed hybrid run.
+        let hybrid = encode_bit_packed_values(&[1, 1, 1, 1, 1], 1).unwrap();
+        let mut payload = u32::try_from(hybrid.len()).unwrap().to_le_bytes().to_vec();
+        payload.extend_from_slice(&hybrid);
+        let (levels, consumed) = decode_definition_levels(&payload, 5, 1, ENCODING_RLE).unwrap();
+        assert_eq!(levels, vec![1, 1, 1, 1, 1]);
+        assert_eq!(consumed, payload.len());
+
+        // Mixed null/non-null bit-packed levels.
+        let mixed = [0u32, 1, 0, 0, 1, 1, 0, 1, 1];
+        let hybrid = encode_bit_packed_values(&mixed, 1).unwrap();
+        let mut payload = u32::try_from(hybrid.len()).unwrap().to_le_bytes().to_vec();
+        payload.extend_from_slice(&hybrid);
+        let (levels, consumed) =
+            decode_definition_levels(&payload, mixed.len(), 1, ENCODING_RLE).unwrap();
+        assert_eq!(levels, mixed);
+        assert_eq!(consumed, payload.len());
+
+        // RLE runs: 3 ones, 2 zeros, then one bit-packed value.
+        let mut level_stream = Vec::new();
+        push_unsigned_varint(&mut level_stream, 3 << 1);
+        level_stream.push(1);
+        push_unsigned_varint(&mut level_stream, 2 << 1);
+        level_stream.push(0);
+        level_stream.extend_from_slice(&encode_bit_packed_values(&[1], 1).unwrap());
+        let mut payload = u32::try_from(level_stream.len())
+            .unwrap()
+            .to_le_bytes()
+            .to_vec();
+        payload.extend_from_slice(&level_stream);
+        let (levels, consumed) = decode_definition_levels(&payload, 6, 1, ENCODING_RLE).unwrap();
+        assert_eq!(levels, vec![1, 1, 1, 0, 0, 1]);
+        assert_eq!(consumed, payload.len());
+
+        // No levels for required columns; zero-value pages need no level payload.
+        assert_eq!(
+            decode_definition_levels(&[], 3, 0, ENCODING_RLE).unwrap(),
+            (Vec::new(), 0)
+        );
+        assert_eq!(
+            decode_definition_levels(&[], 0, 1, ENCODING_RLE).unwrap(),
+            (Vec::new(), 0)
+        );
+        let (levels, consumed) =
+            decode_definition_levels(&[0, 0, 0, 0], 0, 1, ENCODING_RLE).unwrap();
+        assert_eq!(levels, Vec::<u32>::new());
+        assert_eq!(consumed, 4);
+    }
+
+    #[test]
+    fn definition_levels_reject_malformed_and_unsupported_payloads() {
+        let err = decode_definition_levels(&[1, 0], 2, 1, ENCODING_RLE).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("truncated Parquet definition level length prefix"),
+            "{err}"
+        );
+
+        let mut payload = 10u32.to_le_bytes().to_vec();
+        payload.extend_from_slice(&[0, 0]);
+        let err = decode_definition_levels(&payload, 2, 1, ENCODING_RLE).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("exceeds remaining 2 bytes"), "{message}");
+
+        // RLE header present but value byte missing.
+        let err = decode_definition_levels(&[1, 0, 0, 0, 6], 3, 1, ENCODING_RLE).unwrap_err();
+        assert!(err.to_string().contains("truncated RLE run"), "{err}");
+
+        // Declared level block has trailing bytes after the hybrid stream.
+        let err = decode_definition_levels(&[3, 0, 0, 0, 3, 0, 0], 1, 1, ENCODING_RLE).unwrap_err();
+        assert!(err.to_string().contains("trailing 1 bytes"), "{err}");
+
+        // Level value exceeds max definition level.
+        let err = decode_definition_levels(&[2, 0, 0, 0, 4, 3], 2, 2, ENCODING_RLE).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("definition level 3 at index 0 exceeds max definition level 2"),
+            "{message}"
+        );
+
+        // Unsupported level encodings (including legacy BIT_PACKED) are rejected.
+        for encoding in [ENCODING_PLAIN, ENCODING_BIT_PACKED] {
+            let err = decode_definition_levels(&[0, 0, 0, 0], 1, 1, encoding).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains(&format!(
+                    "unsupported Parquet definition level encoding {encoding}"
+                )),
+                "{message}"
+            );
+            assert!(message.contains("expected RLE = 3"), "{message}");
+        }
+
+        // Empty hybrid runs cannot stall decoding.
+        let err = decode_rle_bitpacked_indices(&[1, 0], 1).unwrap_err();
+        assert!(err.to_string().contains("zero-length RLE run"), "{err}");
+        let err = decode_rle_bitpacked_indices(&[1, 1], 1).unwrap_err();
+        assert!(
+            err.to_string().contains("zero-group bit-packed run"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn schema_definition_levels_resolves_flat_columns() {
+        let schema = vec![
+            SchemaElement {
+                physical_type: None,
+                repetition_type: None,
+                name: "schema".to_owned(),
+                num_children: Some(3),
+            },
+            SchemaElement {
+                physical_type: Some(PARQUET_TYPE_BYTE_ARRAY),
+                repetition_type: None,
+                name: "implicit_required".to_owned(),
+                num_children: None,
+            },
+            SchemaElement {
+                physical_type: Some(PARQUET_TYPE_BYTE_ARRAY),
+                repetition_type: Some(REPETITION_REQUIRED),
+                name: "required".to_owned(),
+                num_children: None,
+            },
+            SchemaElement {
+                physical_type: Some(PARQUET_TYPE_BYTE_ARRAY),
+                repetition_type: Some(REPETITION_OPTIONAL),
+                name: "optional".to_owned(),
+                num_children: None,
+            },
+        ];
+        let levels = schema_definition_levels(&schema, "test").unwrap();
+        assert_eq!(levels.get("implicit_required"), Some(&0));
+        assert_eq!(levels.get("required"), Some(&0));
+        assert_eq!(levels.get("optional"), Some(&1));
+    }
+
+    #[test]
+    fn schema_definition_levels_rejects_nested_repeated_and_invalid_schemas() {
+        let repeated = vec![
+            SchemaElement {
+                physical_type: None,
+                repetition_type: None,
+                name: "schema".to_owned(),
+                num_children: Some(1),
+            },
+            SchemaElement {
+                physical_type: Some(PARQUET_TYPE_BYTE_ARRAY),
+                repetition_type: Some(REPETITION_REPEATED),
+                name: "tags".to_owned(),
+                num_children: None,
+            },
+        ];
+        let err = schema_definition_levels(&repeated, "test").unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("unsupported nested/repeated"), "{message}");
+        assert!(message.contains("REPEATED"), "{message}");
+        assert!(message.contains("tags"), "{message}");
+
+        let nested_group = vec![
+            SchemaElement {
+                physical_type: None,
+                repetition_type: None,
+                name: "schema".to_owned(),
+                num_children: Some(2),
+            },
+            SchemaElement {
+                physical_type: None,
+                repetition_type: Some(REPETITION_OPTIONAL),
+                name: "records".to_owned(),
+                num_children: Some(1),
+            },
+            SchemaElement {
+                physical_type: Some(PARQUET_TYPE_BYTE_ARRAY),
+                repetition_type: Some(REPETITION_OPTIONAL),
+                name: "text".to_owned(),
+                num_children: None,
+            },
+        ];
+        let err = schema_definition_levels(&nested_group, "test").unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("unsupported nested/repeated"), "{message}");
+        assert!(message.contains("group `records`"), "{message}");
+
+        let mismatched_children = vec![
+            SchemaElement {
+                physical_type: None,
+                repetition_type: None,
+                name: "schema".to_owned(),
+                num_children: Some(1),
+            },
+            SchemaElement {
+                physical_type: Some(PARQUET_TYPE_BYTE_ARRAY),
+                repetition_type: Some(REPETITION_OPTIONAL),
+                name: "text".to_owned(),
+                num_children: None,
+            },
+            SchemaElement {
+                physical_type: Some(PARQUET_TYPE_BYTE_ARRAY),
+                repetition_type: Some(REPETITION_OPTIONAL),
+                name: "extra".to_owned(),
+                num_children: None,
+            },
+        ];
+        let err = schema_definition_levels(&mismatched_children, "test").unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("unsupported nested/repeated"), "{message}");
+        assert!(message.contains("root declares 1 children"), "{message}");
+
+        let invalid_repetition = vec![
+            SchemaElement {
+                physical_type: None,
+                repetition_type: None,
+                name: "schema".to_owned(),
+                num_children: Some(1),
+            },
+            SchemaElement {
+                physical_type: Some(PARQUET_TYPE_BYTE_ARRAY),
+                repetition_type: Some(7),
+                name: "text".to_owned(),
+                num_children: None,
+            },
+        ];
+        let err = schema_definition_levels(&invalid_repetition, "test").unwrap_err();
+        assert!(
+            err.to_string().contains("invalid repetition type 7"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    fn optional_file_rejects_unsupported_level_encoding_and_malformed_levels() {
+        let path = temp_parquet_path("optional_bad_level_encoding");
+        let data_payload = [0u8; 4];
+        let payload_len = i32::try_from(data_payload.len()).unwrap();
+        let data_hdr = encode_data_page_header_with_level_encodings(
+            payload_len,
+            payload_len,
+            1,
+            ENCODING_PLAIN,
+            ENCODING_BIT_PACKED,
+            ENCODING_RLE,
+        );
+        let mut body = Vec::new();
+        body.extend_from_slice(&data_hdr);
+        body.extend_from_slice(&data_payload);
+        write_raw_parquet_chunk_optional(&path, "text", 1, 4, &body);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("unsupported Parquet definition level encoding 4"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        let path = temp_parquet_path("optional_bad_level_prefix");
+        let data_payload = [0xFF, 0, 0, 0];
+        let payload_len = i32::try_from(data_payload.len()).unwrap();
+        let data_hdr = encode_data_page_header_with_level_encodings(
+            payload_len,
+            payload_len,
+            1,
+            ENCODING_PLAIN,
+            ENCODING_RLE,
+            ENCODING_RLE,
+        );
+        let mut body = Vec::new();
+        body.extend_from_slice(&data_hdr);
+        body.extend_from_slice(&data_payload);
+        write_raw_parquet_chunk_optional(&path, "text", 1, 4, &body);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("definition level payload length 255 exceeds remaining 0 bytes"),
+            "{message}"
+        );
         let _ = fs::remove_file(&path);
     }
 }

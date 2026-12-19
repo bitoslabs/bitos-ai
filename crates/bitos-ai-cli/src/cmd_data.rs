@@ -326,8 +326,8 @@ mod tests {
     use bitos_ai_data::MmapShard;
     #[cfg(feature = "parquet")]
     use bitos_ai_data::{
-        ParquetCompression, write_dictionary_text_parquet, write_text_parquet_with_compression,
-        write_uncompressed_text_parquet,
+        ParquetCompression, write_dictionary_text_parquet, write_optional_text_parquet,
+        write_text_parquet_with_compression, write_uncompressed_text_parquet,
     };
 
     use super::*;
@@ -579,6 +579,44 @@ mod tests {
         run_data_prepare(&input, &out_dir, None, "en", "off").unwrap();
         let shard = MmapShard::open(&out_dir.join("train.bin"), true).unwrap();
         assert!(shard.meta().token_count > 0);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn parquet_optional_text_with_nulls_prepares_shard() {
+        let dir = temp_dir("parquet-optional");
+        let input = dir.join("optional.parquet");
+        let rows = [
+            Some(PARQUET_ROW_ONE),
+            None,
+            Some(PARQUET_ROW_TWO),
+            None,
+            Some(PARQUET_ROW_THREE),
+        ];
+        write_optional_text_parquet(&input, "text", &rows).unwrap();
+
+        let expected = vec![
+            PARQUET_ROW_ONE.to_owned(),
+            PARQUET_ROW_TWO.to_owned(),
+            PARQUET_ROW_THREE.to_owned(),
+        ];
+        let auto = read_documents_with_parquet_column(&input, None).unwrap();
+        assert_eq!(auto, expected);
+        let explicit = read_documents_with_parquet_column(&input, Some("text")).unwrap();
+        assert_eq!(explicit, auto);
+
+        let out_dir = dir.join("out");
+        run_data_prepare(&input, &out_dir, None, "en", "off").unwrap();
+        let shard = MmapShard::open(&out_dir.join("train.bin"), true).unwrap();
+        assert!(shard.meta().token_count > 0);
+        assert!(
+            shard
+                .meta()
+                .provenance
+                .contains(&format!("source={};", input.display()))
+        );
 
         let _ = fs::remove_dir_all(&dir);
     }

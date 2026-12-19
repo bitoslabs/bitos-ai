@@ -15,6 +15,8 @@ mod cmd_worker;
 mod config;
 mod model_io;
 mod pem_io;
+#[cfg(feature = "http")]
+mod spec_service;
 
 use anyhow::{Context, Result, bail};
 use bitos_ai_backend::{Backend, CpuBackend};
@@ -213,22 +215,49 @@ fn build_serve_tls(args: &cli::ServeArgs) -> Result<Option<bitos_ai_api::TlsConf
 }
 
 #[cfg(feature = "http")]
-fn run_serve(args: &cli::ServeArgs) -> Result<()> {
+#[derive(Debug)]
+struct ServeSpeculativeInfo {
+    draft_k: usize,
+    draft_model_name: String,
+}
+
+#[cfg(feature = "http")]
+#[derive(Debug)]
+struct ServeServiceInfo {
+    target_model_name: String,
+    tokenizer_kind: &'static str,
+    speculative: Option<ServeSpeculativeInfo>,
+}
+
+#[cfg(feature = "http")]
+fn build_serve_service(
+    args: &cli::ServeArgs,
+) -> Result<(
+    std::sync::Arc<dyn bitos_ai_api::InferenceService>,
+    ServeServiceInfo,
+)> {
     use std::sync::Arc;
 
-    use bitos_ai_api::{AppState, InferenceService, LocalInferenceService};
+    use bitos_ai_api::{InferenceService, LocalInferenceService};
 
-    let loaded = crate::model_io::load_local_model(
+    use crate::model_io::{LoadedLocalModel, load_local_model};
+    use crate::spec_service::SpeculativeInferenceService;
+
+    if !(1..=16).contains(&args.draft_k) {
+        bail!(
+            "`--draft-k` must be between 1 and 16 (got {})",
+            args.draft_k
+        );
+    }
+
+    let loaded = load_local_model(
         args.model.as_deref(),
         args.tokenizer.as_deref(),
         "bitos-nano-demo",
     )?;
-    println!(
-        "Loaded model: {} (tokenizer={})",
-        loaded.model_name,
-        loaded.tokenizer.kind()
-    );
-    let crate::model_io::LoadedLocalModel {
+    let target_model_name = loaded.model_name.clone();
+    let tokenizer_kind = loaded.tokenizer.kind();
+    let LoadedLocalModel {
         model,
         tokenizer,
         model_name,
@@ -236,8 +265,69 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     } = loaded;
     let tok = Arc::new(tokenizer);
     let model = Arc::new(model);
-    let svc: Arc<dyn InferenceService> =
-        Arc::new(LocalInferenceService::new(model_name, model, tok));
+
+    let (service, speculative): (Arc<dyn InferenceService>, Option<ServeSpeculativeInfo>) =
+        if let Some(draft_path) = args.draft_model.as_deref() {
+            let draft_loaded = load_local_model(
+                Some(draft_path),
+                args.tokenizer.as_deref(),
+                "bitos-nano-serve-draft",
+            )
+            .with_context(|| format!("failed to load draft model {}", draft_path.display()))?;
+            let draft_vocab = draft_loaded.tokenizer.vocab_size();
+            let target_vocab = tok.vocab_size();
+            if draft_vocab != target_vocab {
+                bail!(
+                    "draft model tokenizer vocab_size {draft_vocab} does not match target tokenizer vocab_size {target_vocab}"
+                );
+            }
+            let draft_model_name = draft_loaded.model_name;
+            let draft = Arc::new(draft_loaded.model);
+            let speculative_service = SpeculativeInferenceService::new(
+                model_name,
+                Arc::clone(&model),
+                draft,
+                Arc::clone(&tok),
+                args.draft_k,
+            )
+            .context("failed to initialize speculative inference service")?;
+            let info = ServeSpeculativeInfo {
+                draft_k: args.draft_k,
+                draft_model_name,
+            };
+            (Arc::new(speculative_service), Some(info))
+        } else {
+            (
+                Arc::new(LocalInferenceService::new(model_name, model, tok)),
+                None,
+            )
+        };
+
+    Ok((
+        service,
+        ServeServiceInfo {
+            target_model_name,
+            tokenizer_kind,
+            speculative,
+        },
+    ))
+}
+
+#[cfg(feature = "http")]
+fn run_serve(args: &cli::ServeArgs) -> Result<()> {
+    use bitos_ai_api::AppState;
+
+    let (svc, info) = build_serve_service(args)?;
+    println!(
+        "Loaded model: {} (tokenizer={})",
+        info.target_model_name, info.tokenizer_kind
+    );
+    if let Some(speculative) = &info.speculative {
+        println!(
+            "Speculative decoding: draft_k={}, draft={}",
+            speculative.draft_k, speculative.draft_model_name
+        );
+    }
 
     let security = build_serve_security(args)?;
     let rate_limit_summary = security
@@ -583,6 +673,13 @@ mod tests {
 
 #[cfg(all(test, feature = "http"))]
 mod serve_security_tests {
+    use std::collections::BTreeMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use bitos_ai_infer::SamplingConfig;
+    use bitos_ai_model::TransformerLM;
+    use bitos_ai_tokenizer::{BpeTokenizer, ByteLevelTokenizer, Tokenizer};
+
     use super::*;
     use crate::cli::ServeArgs;
 
@@ -598,6 +695,8 @@ mod serve_security_tests {
             tls_cert: Vec::new(),
             tls_key: None,
             max_concurrent_requests: None,
+            draft_model: None,
+            draft_k: 4,
         }
     }
 
@@ -803,6 +902,138 @@ mod serve_security_tests {
             }
             _ => panic!("expected serve command"),
         }
+    }
+
+    fn serve_temp_dir(tag: &str) -> std::path::PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir =
+            std::env::temp_dir().join(format!("bitos-serve-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn serve_tiny_config(vocab_size: usize) -> ModelConfig {
+        ModelConfig {
+            vocab_size,
+            d_model: 32,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        }
+    }
+
+    fn save_serve_test_model(path: &std::path::Path, config: &ModelConfig, seed: u64) {
+        let model = TransformerLM::new(config.clone(), seed).unwrap();
+        let mut metadata = BTreeMap::new();
+        config.insert_safetensors_metadata(&mut metadata).unwrap();
+        model.save_safetensors(path, &metadata).unwrap();
+    }
+
+    fn serve_build_err(args: &ServeArgs) -> anyhow::Error {
+        match build_serve_service(args) {
+            Ok(_) => panic!("expected build_serve_service to fail"),
+            Err(err) => err,
+        }
+    }
+
+    #[test]
+    fn build_serve_service_without_draft_uses_local_service() {
+        let (svc, info) = build_serve_service(&serve_args(None)).unwrap();
+        assert_eq!(svc.model_id(), "bitos-nano-demo");
+        assert_eq!(info.target_model_name, "bitos-nano-demo");
+        assert_eq!(info.tokenizer_kind, "byte");
+        assert!(info.speculative.is_none());
+    }
+
+    #[test]
+    fn build_serve_service_validates_draft_k() {
+        for bad in [0_usize, 17] {
+            let mut args = serve_args(None);
+            args.draft_k = bad;
+            args.draft_model = Some(std::path::PathBuf::from("never-loaded.btq"));
+            let message = format!("{:#}", serve_build_err(&args));
+            assert!(message.contains("--draft-k"), "{message}");
+            assert!(message.contains("1 and 16"), "{message}");
+        }
+
+        for good in [1_usize, 16] {
+            let mut args = serve_args(None);
+            args.draft_k = good;
+            assert!(build_serve_service(&args).is_ok());
+        }
+    }
+
+    #[test]
+    fn build_serve_service_rejects_missing_and_vocab_mismatched_draft() {
+        let dir = serve_temp_dir("draft-errors");
+
+        let missing = dir.join("missing.btq");
+        let mut args = serve_args(None);
+        args.draft_model = Some(missing.clone());
+        let message = format!("{:#}", serve_build_err(&args));
+        assert!(message.contains("failed to load draft model"), "{message}");
+        assert!(message.contains("missing.btq"), "{message}");
+
+        let draft_dir = dir.join("draft");
+        std::fs::create_dir_all(&draft_dir).unwrap();
+        let draft_config = serve_tiny_config(256);
+        let draft_path = draft_dir.join("draft.safetensors");
+        save_serve_test_model(&draft_path, &draft_config, 2);
+        let bpe = BpeTokenizer::from_merges(Vec::new(), Vec::new()).unwrap();
+        assert_eq!(bpe.vocab_size(), 256);
+        bpe.save_json(&draft_dir.join("tokenizer.json")).unwrap();
+
+        let mut args = serve_args(None);
+        args.draft_model = Some(draft_path);
+        let message = format!("{:#}", serve_build_err(&args));
+        assert!(message.contains("vocab_size"), "{message}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn build_serve_service_with_valid_draft_serves_speculative_output() {
+        let dir = serve_temp_dir("valid-draft");
+        let config = serve_tiny_config(ByteLevelTokenizer::new().vocab_size());
+        let target_path = dir.join("target.safetensors");
+        let draft_path = dir.join("draft.safetensors");
+        save_serve_test_model(&target_path, &config, 1);
+        save_serve_test_model(&draft_path, &config, 2);
+
+        let mut args = serve_args(None);
+        args.model = Some(target_path.clone());
+        args.draft_model = Some(draft_path.clone());
+        args.draft_k = 4;
+
+        let (svc, info) = build_serve_service(&args).unwrap();
+        assert_eq!(svc.model_id(), target_path.display().to_string());
+        assert_eq!(info.tokenizer_kind, "byte");
+        let speculative = info.speculative.expect("speculative info");
+        assert_eq!(speculative.draft_k, 4);
+        assert_eq!(
+            speculative.draft_model_name,
+            draft_path.display().to_string()
+        );
+
+        let sampling = SamplingConfig {
+            temperature: 0.0,
+            max_new_tokens: 2,
+            ..SamplingConfig::default()
+        };
+        let output = svc.complete("hi", &sampling).unwrap();
+        assert!(output.prompt_tokens > 0);
+        assert!(output.generated_tokens <= 2);
+        assert_eq!(output.generated_tokens, output.token_ids.len());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

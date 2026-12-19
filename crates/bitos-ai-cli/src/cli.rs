@@ -367,6 +367,12 @@ pub struct ServeArgs {
     /// Maximum concurrent in-flight requests (0 disables limiting; omit to use config/unlimited).
     #[arg(long, env = "BITOS_AI_MAX_CONCURRENT_REQUESTS")]
     pub max_concurrent_requests: Option<usize>,
+    /// Optional draft model (.safetensors or .btq) for lossless speculative decoding.
+    #[arg(long, env = "BITOS_AI_DRAFT_MODEL")]
+    pub draft_model: Option<PathBuf>,
+    /// Draft tokens proposed per target verification step (1..=16; default 4).
+    #[arg(long, env = "BITOS_AI_DRAFT_K", default_value_t = 4)]
+    pub draft_k: usize,
 }
 
 #[derive(Debug, Subcommand)]
@@ -2020,6 +2026,31 @@ mod tests {
             panic!("expected chat subcommand");
         };
         assert_eq!(args.draft_model, Some(PathBuf::from("draft.safetensors")));
+        assert_eq!(args.draft_k, 6);
+    }
+
+    #[test]
+    fn parses_serve_speculative_draft_flags_and_defaults() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "serve"]).unwrap();
+        let Commands::Serve(args) = defaults.command else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(args.draft_model, None);
+        assert_eq!(args.draft_k, 4);
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "serve",
+            "--draft-model",
+            "draft.btq",
+            "--draft-k",
+            "6",
+        ])
+        .unwrap();
+        let Commands::Serve(args) = parsed.command else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(args.draft_model, Some(PathBuf::from("draft.btq")));
         assert_eq!(args.draft_k, 6);
     }
 

@@ -55,6 +55,7 @@ bitos-ai-api.workspace = true
 bitos-ai-sdk.workspace = true
 
 [dev-dependencies]
+futures-util.workspace = true
 tungstenite = { version = "0.29", features = ["handshake"] }
 
 [lints]

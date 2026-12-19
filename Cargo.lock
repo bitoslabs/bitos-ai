@@ -303,6 +303,7 @@ dependencies = [
  "bitos-ai-train",
  "clap",
  "data-encoding",
+ "futures-util",
  "rustls",
  "rustls-pemfile",
  "serde",

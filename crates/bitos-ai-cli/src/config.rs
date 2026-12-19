@@ -455,6 +455,12 @@ impl AppConfig {
         if !is_explicit(sub, "max_concurrent_requests") {
             args.max_concurrent_requests = Some(self.network.server.max_concurrent_requests);
         }
+        if !is_explicit(sub, "draft_model") {
+            let draft = self.inference.speculative_draft_model.trim();
+            if !draft.is_empty() {
+                args.draft_model = Some(PathBuf::from(draft));
+            }
+        }
         Ok(())
     }
 
@@ -1330,6 +1336,44 @@ mod tests {
         assert_eq!(args.rate_limit_rpm, Some(120));
         assert_eq!(args.request_timeout_secs, 120);
         assert_eq!(args.max_concurrent_requests, Some(16));
+        assert_eq!(args.draft_model, None);
+        assert_eq!(args.draft_k, 4);
+    }
+
+    #[test]
+    fn apply_defaults_fills_serve_speculative_draft_model_from_config() {
+        let cfg =
+            from_toml_str("[inference]\nspeculative_draft_model = \" draft.btq \"\n").unwrap();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "serve"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(args.draft_model, Some(PathBuf::from("draft.btq")));
+        assert_eq!(args.draft_k, 4);
+
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "serve",
+            "--draft-model",
+            "other.btq",
+            "--draft-k",
+            "6",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(args.draft_model, Some(PathBuf::from("other.btq")));
+        assert_eq!(args.draft_k, 6);
+
+        let empty = AppConfig::default();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "serve"]);
+        empty.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(args.draft_model, None);
     }
 
     #[test]

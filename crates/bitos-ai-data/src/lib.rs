@@ -29,6 +29,8 @@ pub use parquet::{
     ParquetCompression, ParquetDictionaryEncoding, ParquetStream, parquet_files_in_dir,
     read_parquet_documents, write_dictionary_text_parquet,
     write_dictionary_text_parquet_with_compression, write_dictionary_text_parquet_with_encoding,
+    write_optional_dictionary_text_parquet, write_optional_dictionary_text_parquet_with_encoding,
+    write_optional_text_parquet, write_optional_text_parquet_with_compression,
     write_text_parquet_with_compression, write_uncompressed_text_parquet,
 };
 pub use shard::{MmapShard, ShardMeta, ShardWriter};
