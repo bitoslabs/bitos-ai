@@ -16,11 +16,12 @@ import os
 import socket
 import ssl
 import struct
+import threading
 import time
 import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
-from typing import Any, Callable, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, List, Optional, Tuple, Union
 from urllib.parse import quote, urlsplit
 
 
@@ -1267,6 +1268,623 @@ class WebSocketRelay:
 
     def __exit__(self, exc_type: Any, exc: Any, tb: Any) -> None:
         self.close()
+
+
+# ---------------------------------------------------------------------------
+# WebSocket chat client (`/ws/chat`)
+# ---------------------------------------------------------------------------
+
+_WS_REQUEST_COUNTER = 0
+_WS_REQUEST_COUNTER_LOCK = threading.Lock()
+
+
+def _next_ws_request_id() -> str:
+    global _WS_REQUEST_COUNTER
+    with _WS_REQUEST_COUNTER_LOCK:
+        _WS_REQUEST_COUNTER += 1
+        sequence = _WS_REQUEST_COUNTER
+    return "sdk-ws-%d-%d" % (int(time.time() * 1000), sequence)
+
+
+def _validate_ws_port(raw: str) -> None:
+    if not raw or not all("0" <= ch <= "9" for ch in raw):
+        raise SdkError("invalid port in WebSocket URL")
+    port = int(raw)
+    if port == 0:
+        raise SdkError("port in WebSocket URL must be non-zero")
+    if port > 65535:
+        raise SdkError("invalid port in WebSocket URL")
+
+
+def _validate_ws_authority(authority: str) -> None:
+    if not authority:
+        raise SdkError("WebSocket URL is missing a host")
+    if "@" in authority:
+        raise SdkError("WebSocket URL must not contain userinfo ('@')")
+    if authority.startswith("["):
+        after_open = authority[1:]
+        close = after_open.find("]")
+        if close == -1:
+            raise SdkError("unterminated IPv6 host in WebSocket URL")
+        host = after_open[:close]
+        if not host:
+            raise SdkError("WebSocket URL is missing a host")
+        tail = after_open[close + 1:]
+        if tail:
+            if not tail.startswith(":"):
+                raise SdkError("invalid IPv6 authority in WebSocket URL")
+            _validate_ws_port(tail[1:])
+        return
+    if "[" in authority or "]" in authority:
+        raise SdkError("invalid host in WebSocket URL")
+    if authority.count(":") > 1:
+        raise SdkError("IPv6 hosts in WebSocket URLs must be bracketed")
+    if ":" in authority:
+        host, port = authority.rsplit(":", 1)
+        if not host:
+            raise SdkError("WebSocket URL is missing a host")
+        _validate_ws_port(port)
+
+
+def _normalize_ws_chat_url(raw: Any) -> Tuple[str, str, str, int, str]:
+    """Validate and normalize a `/ws/chat` endpoint or HTTP(S) base URL.
+
+    Returns ``(normalized_url, scheme, host, port, path)`` where ``scheme`` is
+    ``"ws"`` or ``"wss"``, ``host`` is unbracketed, and ``path`` is the request
+    target sent in the HTTP upgrade.
+    """
+    if not isinstance(raw, str):
+        raise SdkError("invalid WebSocket URL: expected string")
+    trimmed = raw.strip()
+    if not trimmed:
+        raise SdkError("WebSocket URL must not be empty")
+    for ch in trimmed:
+        code = ord(ch)
+        if ch.isspace() or code < 0x20 or code == 0x7F:
+            raise SdkError(
+                "WebSocket URL contains whitespace or control characters"
+            )
+    lower = trimmed.lower()
+    if lower.startswith("wss://"):
+        scheme, prefix_len = "wss", 6
+    elif lower.startswith("ws://"):
+        scheme, prefix_len = "ws", 5
+    elif lower.startswith("https://"):
+        scheme, prefix_len = "wss", 8
+    elif lower.startswith("http://"):
+        scheme, prefix_len = "ws", 7
+    else:
+        raise SdkError(
+            "WebSocket URL must start with ws://, wss://, http://, or https://"
+        )
+    rest = trimmed[prefix_len:]
+    if "?" in rest or "#" in rest:
+        raise SdkError(
+            "WebSocket URL must not contain a query string or fragment"
+        )
+    for ch in rest:
+        if ord(ch) < 0x21 or ord(ch) > 0x7E:
+            raise SdkError("invalid WebSocket URL: non-ASCII character")
+    slash = rest.find("/")
+    if slash == -1:
+        authority, path = rest, ""
+    else:
+        authority, path = rest[:slash], rest[slash:]
+    _validate_ws_authority(authority)
+    normalized_path = "/ws/chat" if path in ("", "/") else path
+    normalized = "%s://%s%s" % (scheme, authority, normalized_path)
+    try:
+        parsed = urlsplit(normalized)
+        host = parsed.hostname
+        parsed_port = parsed.port
+    except ValueError as exc:
+        raise SdkError("invalid WebSocket URL: %s" % exc) from exc
+    if not host:
+        raise SdkError("WebSocket URL is missing a host")
+    default_port = 443 if scheme == "wss" else 80
+    port = parsed_port if parsed_port is not None else default_port
+    if port < 1 or port > 65535:
+        raise SdkError("invalid port in WebSocket URL")
+    return normalized, scheme, host, port, normalized_path
+
+
+def _ws_host_header(host: str, port: int, default_port: int) -> str:
+    header_host = host
+    if ":" in host and not host.startswith("["):
+        header_host = "[%s]" % host
+    if port != default_port:
+        return "%s:%d" % (header_host, port)
+    return header_host
+
+
+def _validate_ws_api_key(api_key: Any) -> Optional[str]:
+    if api_key is None:
+        return None
+    if not isinstance(api_key, str):
+        raise SdkError("API key must be a string")
+    if not api_key:
+        return None
+    for ch in api_key:
+        code = ord(ch)
+        if code < 0x20 or code == 0x7F:
+            raise SdkError("API key must not contain control characters")
+        if code > 0x7E:
+            raise SdkError(
+                "API key contains characters not allowed in an HTTP header"
+            )
+    return api_key
+
+
+def _ws_request_id_matches(frame: Dict[str, Any], request_id: str) -> bool:
+    if "request_id" not in frame or frame.get("request_id") is None:
+        return True
+    value = frame.get("request_id")
+    if not isinstance(value, str):
+        raise SdkError(
+            "malformed websocket server frame: invalid request_id"
+        )
+    return value == request_id
+
+
+def _build_ws_chat_payload(
+    request_id: str,
+    messages: List[ChatMessage],
+    max_tokens: int,
+    temperature: Optional[float],
+    top_p: Optional[float],
+    top_k: Optional[int],
+    min_p: Optional[float],
+    repetition_penalty: Optional[float],
+    frequency_penalty: Optional[float],
+    presence_penalty: Optional[float],
+    seed: Optional[int],
+    stop: Any,
+) -> Dict[str, Any]:
+    payload: Dict[str, Any] = {
+        "type": "chat",
+        "request_id": request_id,
+        "messages": _message_dicts(messages),
+        "max_tokens": max_tokens,
+    }
+    if temperature is not None:
+        payload["temperature"] = temperature
+    if top_p is not None:
+        payload["top_p"] = top_p
+    if top_k is not None:
+        payload["top_k"] = top_k
+    if min_p is not None:
+        payload["min_p"] = min_p
+    if repetition_penalty is not None:
+        payload["repetition_penalty"] = repetition_penalty
+    if frequency_penalty is not None:
+        payload["frequency_penalty"] = frequency_penalty
+    if presence_penalty is not None:
+        payload["presence_penalty"] = presence_penalty
+    if seed is not None:
+        payload["seed"] = seed
+    if stop is not None:
+        if isinstance(stop, str):
+            if stop:
+                payload["stop"] = [stop]
+        elif isinstance(stop, (list, tuple)):
+            if len(stop) > 0:
+                payload["stop"] = list(stop)
+        else:
+            raise SdkError("stop must be a string or a list of strings")
+    return payload
+
+
+class _WsChatSession:
+    """Per-request RFC 6455 connection used by ``WsChatClient``."""
+
+    def __init__(
+        self,
+        scheme: str,
+        host: str,
+        port: int,
+        path: str,
+        host_header: str,
+        api_key: Optional[str],
+        timeout: float,
+    ) -> None:
+        self.scheme = scheme
+        self.host = host
+        self.port = port
+        self.path = path
+        self.host_header = host_header
+        self.api_key = api_key
+        self.timeout = timeout
+        self.sock: Optional[socket.socket] = None
+        self.buffer = b""
+        self.connected = False
+        self.closed = False
+
+    def connect(self) -> None:
+        effective_timeout: Optional[float] = None
+        if self.timeout is not None and self.timeout > 0:
+            effective_timeout = float(self.timeout)
+        try:
+            raw = socket.create_connection(
+                (self.host, self.port), timeout=effective_timeout
+            )
+            self.sock = raw
+            if self.scheme == "wss":
+                context = ssl.create_default_context()
+                raw = context.wrap_socket(raw, server_hostname=self.host)
+                self.sock = raw
+            raw.settimeout(effective_timeout)
+            self._handshake()
+            self.connected = True
+        except SdkError:
+            self._close_socket()
+            raise
+        except (OSError, ssl.SSLError) as exc:
+            self._close_socket()
+            raise SdkError("websocket connection error: %s" % exc) from exc
+
+    def _handshake(self) -> None:
+        key = base64.b64encode(os.urandom(16)).decode("ascii")
+        lines = [
+            "GET %s HTTP/1.1" % self.path,
+            "Host: %s" % self.host_header,
+            "Upgrade: websocket",
+            "Connection: Upgrade",
+            "Sec-WebSocket-Key: %s" % key,
+            "Sec-WebSocket-Version: 13",
+        ]
+        if self.api_key:
+            lines.append("Authorization: Bearer %s" % self.api_key)
+        request = ("\r\n".join(lines) + "\r\n\r\n").encode("ascii")
+        self._send_raw(request)
+
+        while b"\r\n\r\n" not in self.buffer:
+            if len(self.buffer) > 65536:
+                raise SdkError(
+                    "websocket handshake failed: response headers too large"
+                )
+            try:
+                chunk = self._recv_some(4096)
+            except SdkError as exc:
+                raise SdkError(
+                    "websocket handshake failed: %s" % exc.message
+                ) from exc
+            if not chunk:
+                raise SdkError(
+                    "websocket handshake failed: connection closed"
+                )
+            self.buffer += chunk
+        header_end = self.buffer.find(b"\r\n\r\n")
+        header_text = self.buffer[:header_end].decode("iso-8859-1")
+        self.buffer = self.buffer[header_end + 4:]
+        lines = header_text.split("\r\n")
+        status_line = lines[0].strip()
+        status_parts = status_line.split()
+        status_code: Optional[int] = None
+        if len(status_parts) >= 2:
+            try:
+                status_code = int(status_parts[1])
+            except ValueError:
+                status_code = None
+        if len(status_parts) < 2 or status_parts[1] != "101":
+            snippet = self._handshake_error_snippet(lines)
+            message = "websocket handshake failed: %s" % (
+                status_line or "unexpected status"
+            )
+            if snippet:
+                message += ": " + snippet
+            raise SdkError(message, status=status_code)
+
+        headers: Dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                name, value = line.split(":", 1)
+                headers[name.strip().lower()] = value.strip()
+        expected_accept = _ws_accept_key(key)
+        if headers.get("sec-websocket-accept") != expected_accept:
+            raise SdkError(
+                "websocket handshake failed: invalid Sec-WebSocket-Accept"
+            )
+        if headers.get("upgrade", "").lower() != "websocket":
+            raise SdkError("websocket handshake failed: missing Upgrade header")
+
+    def _handshake_error_snippet(self, header_lines: List[str]) -> str:
+        content_length: Optional[int] = None
+        for line in header_lines[1:]:
+            if ":" in line:
+                name, value = line.split(":", 1)
+                if name.strip().lower() == "content-length":
+                    try:
+                        content_length = int(value.strip())
+                    except ValueError:
+                        content_length = None
+        limit = 512
+        if content_length is not None:
+            want = min(content_length, limit)
+            while len(self.buffer) < want and self.sock is not None:
+                try:
+                    chunk = self.sock.recv(want - len(self.buffer))
+                except (socket.timeout, OSError):
+                    break
+                if not chunk:
+                    break
+                self.buffer += chunk
+            body_bytes = self.buffer[:want]
+        else:
+            body_bytes = self.buffer[:limit]
+            if not body_bytes and self.sock is not None:
+                try:
+                    old_timeout = self.sock.gettimeout()
+                    self.sock.settimeout(0.1)
+                    chunk = self.sock.recv(limit)
+                    self.sock.settimeout(old_timeout)
+                except (socket.timeout, OSError):
+                    chunk = b""
+                body_bytes = chunk[:limit]
+        text = body_bytes.decode("utf-8", errors="replace").strip()
+        text = " ".join(text.split())
+        if len(text) > 200:
+            text = text[:200] + "..."
+        return text
+
+    def _recv_some(self, size: int) -> bytes:
+        if self.sock is None:
+            raise SdkError("websocket connection closed")
+        try:
+            return self.sock.recv(size)
+        except socket.timeout as exc:
+            raise SdkError("websocket timeout: %s" % exc) from exc
+        except OSError as exc:
+            raise SdkError("websocket transport error: %s" % exc) from exc
+
+    def _send_raw(self, data: bytes) -> None:
+        if self.sock is None:
+            raise SdkError("websocket connection closed")
+        try:
+            self.sock.sendall(data)
+        except socket.timeout as exc:
+            raise SdkError("websocket timeout: %s" % exc) from exc
+        except OSError as exc:
+            raise SdkError("websocket transport error: %s" % exc) from exc
+
+    def _send_frame(self, payload: bytes, opcode: int = 0x1) -> None:
+        frame = _ws_encode_frame(payload, opcode=opcode, masked=True)
+        self._send_raw(frame)
+
+    def send_json(self, obj: Any) -> None:
+        try:
+            payload = json.dumps(
+                obj, separators=(",", ":"), ensure_ascii=False
+            ).encode("utf-8")
+        except (TypeError, ValueError) as exc:
+            raise SdkError(
+                "failed to encode websocket message: %s" % exc
+            ) from exc
+        self._send_frame(payload, opcode=0x1)
+
+    def _recv_frame(self) -> Tuple[bool, int, bytes]:
+        while True:
+            decoded = _ws_decode_frame(self.buffer)
+            if decoded is not None:
+                fin, opcode, payload, consumed = decoded
+                self.buffer = self.buffer[consumed:]
+                return fin, opcode, payload
+            chunk = self._recv_some(4096)
+            if not chunk:
+                self._close_socket()
+                raise SdkError("websocket connection closed")
+            self.buffer += chunk
+
+    def recv_text(self) -> str:
+        fragments: Optional[List[bytes]] = None
+        while True:
+            fin, opcode, payload = self._recv_frame()
+            if opcode == 0x9:  # ping -> masked pong with same payload
+                self._send_frame(payload, opcode=0xA)
+                continue
+            if opcode == 0xA:  # pong
+                continue
+            if opcode == 0x8:  # close
+                self._close_socket()
+                raise SdkError("websocket connection closed")
+            if opcode == 0x1:  # text
+                if fragments is not None:
+                    raise SdkError(
+                        "websocket protocol error: new text frame during "
+                        "fragmented message"
+                    )
+                if fin:
+                    return self._decode_utf8(payload)
+                fragments = [payload]
+                continue
+            if opcode == 0x0:  # continuation
+                if fragments is None:
+                    raise SdkError(
+                        "websocket protocol error: unexpected continuation frame"
+                    )
+                fragments.append(payload)
+                if fin:
+                    return self._decode_utf8(b"".join(fragments))
+                continue
+            if opcode == 0x2:
+                raise SdkError(
+                    "websocket protocol error: unexpected binary frame"
+                )
+            raise SdkError(
+                "websocket protocol error: unexpected opcode %d" % opcode
+            )
+
+    @staticmethod
+    def _decode_utf8(payload: bytes) -> str:
+        try:
+            return payload.decode("utf-8")
+        except UnicodeDecodeError as exc:
+            raise SdkError("invalid UTF-8 websocket message") from exc
+
+    def close(self) -> None:
+        if self.sock is not None:
+            if self.connected and not self.closed:
+                try:
+                    self._send_frame(b"", opcode=0x8)
+                except Exception:
+                    pass
+            self._close_socket()
+        self.closed = True
+
+    def _close_socket(self) -> None:
+        sock = self.sock
+        self.sock = None
+        if sock is not None:
+            try:
+                sock.close()
+            except OSError:
+                pass
+
+
+class WsChatClient:
+    """WebSocket chat client for ``bitos-ai-api`` ``GET /ws/chat``.
+
+    Each ``chat_stream`` call opens a fresh connection, sends one ``chat``
+    frame, forwards ``delta`` content to ``on_chunk``, and resolves on
+    ``done``. The client is reusable and holds no per-call socket state.
+    """
+
+    def __init__(
+        self,
+        url: str,
+        api_key: Optional[str] = None,
+        model: Optional[str] = None,
+        timeout: float = 60.0,
+    ) -> None:
+        self.url = url
+        self.api_key = api_key
+        self.model = model
+        self.timeout = timeout
+
+    def chat_stream(
+        self,
+        messages: Any,
+        *,
+        max_tokens: int = 256,
+        temperature: Optional[float] = None,
+        top_p: Optional[float] = None,
+        top_k: Optional[int] = None,
+        min_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
+        seed: Optional[int] = None,
+        stop: Optional[Union[str, List[str]]] = None,
+        model: Optional[str] = None,
+        on_chunk: Optional[Callable[[str], None]] = None,
+    ) -> ChatReply:
+        normalized_messages = _normalize_messages(messages)
+        api_key = _validate_ws_api_key(self.api_key)
+        (
+            _normalized_url,
+            scheme,
+            host,
+            port,
+            path,
+        ) = _normalize_ws_chat_url(self.url)
+        effective_model = (model if model else self.model) or "default"
+        default_port = 443 if scheme == "wss" else 80
+        host_header = _ws_host_header(host, port, default_port)
+        request_id = _next_ws_request_id()
+        payload = _build_ws_chat_payload(
+            request_id,
+            normalized_messages,
+            max_tokens,
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            repetition_penalty,
+            frequency_penalty,
+            presence_penalty,
+            seed,
+            stop,
+        )
+        session = _WsChatSession(
+            scheme, host, port, path, host_header, api_key, self.timeout
+        )
+        try:
+            session.connect()
+            session.send_json(payload)
+            parts: List[str] = []
+            while True:
+                raw = session.recv_text()
+                frame = _decode_json(raw, "websocket frame")
+                if not isinstance(frame, dict):
+                    raise SdkError(
+                        "malformed websocket server frame: expected JSON object"
+                    )
+                frame_type = frame.get("type")
+                if not isinstance(frame_type, str):
+                    raise SdkError(
+                        "malformed websocket server frame: missing type"
+                    )
+                if frame_type == "delta":
+                    if not _ws_request_id_matches(frame, request_id):
+                        continue
+                    content = frame.get("content")
+                    if not isinstance(content, str):
+                        raise SdkError(
+                            "malformed delta frame: missing or invalid content"
+                        )
+                    if content:
+                        parts.append(content)
+                        if on_chunk is not None:
+                            try:
+                                on_chunk(content)
+                            except BaseException:
+                                try:
+                                    session.send_json(
+                                        {
+                                            "type": "abort",
+                                            "request_id": request_id,
+                                        }
+                                    )
+                                except Exception:
+                                    pass
+                                session.close()
+                                raise
+                elif frame_type == "done":
+                    if not _ws_request_id_matches(frame, request_id):
+                        continue
+                    finish_reason = frame.get("finish_reason")
+                    if not isinstance(finish_reason, str) or not finish_reason:
+                        finish_reason = "stop"
+                    return ChatReply(
+                        text="".join(parts),
+                        model=effective_model,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        finish_reason=finish_reason,
+                    )
+                elif frame_type == "aborted":
+                    if not _ws_request_id_matches(frame, request_id):
+                        continue
+                    raise SdkError("generation aborted")
+                elif frame_type == "error":
+                    if not _ws_request_id_matches(frame, request_id):
+                        continue
+                    message = frame.get("message")
+                    if not isinstance(message, str) or not message:
+                        message = "unknown server error"
+                    raise SdkError("WebSocket server error: %s" % message)
+                elif frame_type == "pong":
+                    continue
+                else:
+                    raise SdkError(
+                        "malformed websocket server frame: unknown type '%s'"
+                        % frame_type
+                    )
+        finally:
+            session.close()
+
+    def chat(self, messages: Any, **kwargs: Any) -> ChatReply:
+        """Convenience wrapper calling ``chat_stream`` without ``on_chunk``."""
+        return self.chat_stream(messages, **kwargs)
 
 
 # ---------------------------------------------------------------------------

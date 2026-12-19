@@ -3,6 +3,8 @@
 // Uses only Node.js built-ins and Web standard `fetch`, `TextDecoder`, and `WebSocket`.
 
 import { createHash, randomBytes } from "node:crypto";
+import * as http from "node:http";
+import * as https from "node:https";
 
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
@@ -808,6 +810,948 @@ export class BitosClient {
       completionTokens: 0,
       finishReason: capturedFinish ?? "stop",
     };
+  }
+}
+
+export interface WsChatClientOptions {
+  apiKey?: string;
+  model?: string;
+  timeoutMs?: number;
+}
+
+const WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+const DEFAULT_WS_TIMEOUT_MS = 60_000;
+const MAX_WS_ERROR_BODY_BYTES = 8192;
+
+let wsRequestCounter = 0;
+
+function hasControlCharacters(value: string): boolean {
+  return /[\u0000-\u001f\u007f]/.test(value);
+}
+
+function validateWsPort(raw: string): void {
+  if (raw.length === 0 || !/^[0-9]+$/.test(raw)) {
+    throw new SdkError("invalid port in WebSocket URL");
+  }
+  const port = Number(raw);
+  if (!Number.isInteger(port) || port > 65535) {
+    throw new SdkError("invalid port in WebSocket URL");
+  }
+  if (port === 0) {
+    throw new SdkError("port in WebSocket URL must be non-zero");
+  }
+}
+
+function validateWsAuthority(authority: string): void {
+  if (authority.length === 0) {
+    throw new SdkError("WebSocket URL is missing a host");
+  }
+  if (authority.includes("@")) {
+    throw new SdkError("WebSocket URL must not contain userinfo ('@')");
+  }
+  if (authority.startsWith("[")) {
+    const close = authority.indexOf("]");
+    if (close === -1) {
+      throw new SdkError("unterminated IPv6 host in WebSocket URL");
+    }
+    const host = authority.slice(1, close);
+    if (host.length === 0) {
+      throw new SdkError("WebSocket URL is missing a host");
+    }
+    if (host.includes("[") || host.includes("]")) {
+      throw new SdkError("invalid host in WebSocket URL");
+    }
+    const tail = authority.slice(close + 1);
+    if (tail.length > 0) {
+      if (!tail.startsWith(":")) {
+        throw new SdkError("invalid IPv6 authority in WebSocket URL");
+      }
+      validateWsPort(tail.slice(1));
+    }
+    return;
+  }
+  if (authority.includes("[") || authority.includes("]")) {
+    throw new SdkError("invalid host in WebSocket URL");
+  }
+  if (authority.includes(":")) {
+    const colon = authority.lastIndexOf(":");
+    const host = authority.slice(0, colon);
+    const port = authority.slice(colon + 1);
+    if (host.length === 0) {
+      throw new SdkError("WebSocket URL is missing a host");
+    }
+    if (host.includes(":")) {
+      throw new SdkError("IPv6 hosts in WebSocket URLs must be bracketed");
+    }
+    validateWsPort(port);
+  }
+}
+
+export function normalizeWsUrl(raw: string): string {
+  if (typeof raw !== "string") {
+    throw new SdkError("invalid WebSocket URL");
+  }
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    throw new SdkError("WebSocket URL must not be empty");
+  }
+  if (hasControlCharacters(trimmed) || /\s/.test(trimmed)) {
+    throw new SdkError("WebSocket URL contains whitespace or control characters");
+  }
+  const match = /^(wss?|https?):\/\//i.exec(trimmed);
+  if (!match) {
+    throw new SdkError(
+      "WebSocket URL must start with ws://, wss://, http://, or https://",
+    );
+  }
+  const scheme = match[1].toLowerCase();
+  const wsScheme = scheme === "wss" || scheme === "https" ? "wss" : "ws";
+  const rest = trimmed.slice(match[0].length);
+  if (rest.includes("?") || rest.includes("#")) {
+    throw new SdkError("WebSocket URL must not contain a query string or fragment");
+  }
+  const slash = rest.indexOf("/");
+  const authority = slash === -1 ? rest : rest.slice(0, slash);
+  let path = slash === -1 ? "" : rest.slice(slash);
+  validateWsAuthority(authority);
+  if (path.length === 0 || path === "/") {
+    path = "/ws/chat";
+  }
+  const normalized = `${wsScheme}://${authority}${path}`;
+  let parsed: URL;
+  try {
+    parsed = new URL(normalized);
+  } catch {
+    throw new SdkError(`invalid WebSocket URL: ${trimmed}`);
+  }
+  if (!parsed.hostname) {
+    throw new SdkError("WebSocket URL is missing a host");
+  }
+  return normalized;
+}
+
+function encodeWsFrame(opcode: number, payload: Buffer, fin: boolean = true): Buffer {
+  const length = payload.length;
+  let headerLength: number;
+  if (length < 126) {
+    headerLength = 2;
+  } else if (length <= 0xffff) {
+    headerLength = 4;
+  } else {
+    headerLength = 10;
+  }
+  const frame = Buffer.allocUnsafe(headerLength + 4 + length);
+  frame[0] = (fin ? 0x80 : 0) | (opcode & 0x0f);
+  if (length < 126) {
+    frame[1] = 0x80 | length;
+  } else if (length <= 0xffff) {
+    frame[1] = 0x80 | 126;
+    frame.writeUInt16BE(length, 2);
+  } else {
+    frame[1] = 0x80 | 127;
+    frame.writeBigUInt64BE(BigInt(length), 2);
+  }
+  const mask = randomBytes(4);
+  mask.copy(frame, headerLength);
+  const payloadOffset = headerLength + 4;
+  for (let i = 0; i < length; i += 1) {
+    frame[payloadOffset + i] = payload[i] ^ mask[i & 3];
+  }
+  return frame;
+}
+
+type WsIncomingEvent =
+  | { type: "text"; text: string }
+  | { type: "ping"; payload: Buffer }
+  | { type: "pong" }
+  | { type: "close" };
+
+class WsFrameParser {
+  buffer: Buffer;
+  fragments: Buffer[];
+  fragmentOpcode: number | null;
+
+  constructor() {
+    this.buffer = Buffer.alloc(0);
+    this.fragments = [];
+    this.fragmentOpcode = null;
+  }
+
+  decodeText(payload: Buffer): string {
+    try {
+      return new TextDecoder("utf-8", { fatal: true }).decode(payload);
+    } catch {
+      throw new SdkError("Malformed WebSocket text frame: invalid UTF-8");
+    }
+  }
+
+  feed(chunk: Buffer): WsIncomingEvent[] {
+    const input = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    if (input.length > 0) {
+      this.buffer =
+        this.buffer.length === 0 ? input : Buffer.concat([this.buffer, input]);
+    }
+    const events: WsIncomingEvent[] = [];
+    while (this.buffer.length >= 2) {
+      const first = this.buffer[0];
+      const second = this.buffer[1];
+      const fin = (first & 0x80) !== 0;
+      const rsv = first & 0x70;
+      const opcode = first & 0x0f;
+      const masked = (second & 0x80) !== 0;
+      if (rsv !== 0) {
+        throw new SdkError("Malformed WebSocket frame: reserved bits set");
+      }
+      if (
+        opcode !== 0x0 &&
+        opcode !== 0x1 &&
+        opcode !== 0x2 &&
+        opcode !== 0x8 &&
+        opcode !== 0x9 &&
+        opcode !== 0x0a
+      ) {
+        throw new SdkError("Malformed WebSocket frame: unknown opcode");
+      }
+      let payloadLength = second & 0x7f;
+      let offset = 2;
+      if (payloadLength === 126) {
+        if (this.buffer.length < offset + 2) {
+          break;
+        }
+        payloadLength = this.buffer.readUInt16BE(offset);
+        offset += 2;
+      } else if (payloadLength === 127) {
+        if (this.buffer.length < offset + 8) {
+          break;
+        }
+        const large = this.buffer.readBigUInt64BE(offset);
+        offset += 8;
+        if (large > BigInt(Number.MAX_SAFE_INTEGER)) {
+          throw new SdkError("Malformed WebSocket frame: payload too large");
+        }
+        payloadLength = Number(large);
+      }
+      const isControl = opcode >= 0x8;
+      if (isControl) {
+        if (!fin) {
+          throw new SdkError("Malformed WebSocket frame: fragmented control frame");
+        }
+        if (payloadLength > 125) {
+          throw new SdkError("Malformed WebSocket frame: control frame too large");
+        }
+      }
+      let maskKey: Buffer | null = null;
+      if (masked) {
+        if (this.buffer.length < offset + 4) {
+          break;
+        }
+        maskKey = Buffer.from(this.buffer.subarray(offset, offset + 4));
+        offset += 4;
+      }
+      if (this.buffer.length < offset + payloadLength) {
+        break;
+      }
+      const payload = Buffer.from(
+        this.buffer.subarray(offset, offset + payloadLength),
+      );
+      this.buffer = this.buffer.subarray(offset + payloadLength);
+      if (this.buffer.length === 0) {
+        this.buffer = Buffer.alloc(0);
+      }
+      if (maskKey) {
+        for (let i = 0; i < payload.length; i += 1) {
+          payload[i] ^= maskKey[i & 3];
+        }
+      }
+      if (opcode === 0x1) {
+        if (this.fragmentOpcode !== null) {
+          throw new SdkError("Malformed WebSocket frame: unexpected text frame");
+        }
+        if (fin) {
+          events.push({ type: "text", text: this.decodeText(payload) });
+        } else {
+          this.fragmentOpcode = 0x1;
+          this.fragments = [payload];
+        }
+      } else if (opcode === 0x2) {
+        if (this.fragmentOpcode !== null) {
+          throw new SdkError("Malformed WebSocket frame: unexpected binary frame");
+        }
+        if (!fin) {
+          this.fragmentOpcode = 0x2;
+          this.fragments = [payload];
+        }
+      } else if (opcode === 0x0) {
+        if (this.fragmentOpcode === null) {
+          throw new SdkError(
+            "Malformed WebSocket frame: unexpected continuation frame",
+          );
+        }
+        this.fragments.push(payload);
+        if (fin) {
+          const assembled = Buffer.concat(this.fragments);
+          const messageOpcode = this.fragmentOpcode;
+          this.fragmentOpcode = null;
+          this.fragments = [];
+          if (messageOpcode === 0x1) {
+            events.push({ type: "text", text: this.decodeText(assembled) });
+          }
+        }
+      } else if (opcode === 0x9) {
+        events.push({ type: "ping", payload });
+      } else if (opcode === 0x0a) {
+        events.push({ type: "pong" });
+      } else if (opcode === 0x8) {
+        events.push({ type: "close" });
+      }
+    }
+    return events;
+  }
+}
+
+function parseHttpErrorMessage(raw: string, status: number | undefined): string {
+  const trimmed = raw.trim();
+  if (trimmed.length === 0) {
+    return `HTTP ${status ?? 0}`;
+  }
+  try {
+    const parsed = JSON.parse(trimmed);
+    if (parsed && typeof parsed === "object") {
+      const obj = parsed as Record<string, unknown>;
+      const error = obj.error;
+      if (error && typeof error === "object") {
+        const detail = (error as Record<string, unknown>).message;
+        if (typeof detail === "string" && detail.trim().length > 0) {
+          return detail.trim();
+        }
+      } else if (typeof error === "string" && error.trim().length > 0) {
+        return error.trim();
+      } else if (typeof obj.message === "string" && obj.message.trim().length > 0) {
+        return obj.message.trim();
+      }
+    }
+  } catch {
+    // Fall back to the raw response body.
+  }
+  return trimmed;
+}
+
+async function connectWsEndpoint(
+  endpoint: string,
+  apiKey: string | undefined,
+  timeoutMs: number,
+): Promise<{ socket: any; head: Buffer }> {
+  const parsed = new URL(endpoint);
+  const secure = parsed.protocol === "wss:";
+  let hostname = parsed.hostname;
+  if (hostname.startsWith("[") && hostname.endsWith("]")) {
+    hostname = hostname.slice(1, -1);
+  }
+  const port = parsed.port.length > 0 ? Number(parsed.port) : secure ? 443 : 80;
+  const path = `${parsed.pathname}${parsed.search}`;
+  const key = randomBytes(16).toString("base64");
+  const expectedAccept = createHash("sha1")
+    .update(`${key}${WS_GUID}`, "utf8")
+    .digest("base64");
+  const headers: Record<string, string> = {
+    Connection: "Upgrade",
+    Upgrade: "websocket",
+    "Sec-WebSocket-Key": key,
+    "Sec-WebSocket-Version": "13",
+  };
+  if (apiKey !== undefined && apiKey.length > 0) {
+    headers.Authorization = `Bearer ${apiKey}`;
+  }
+  const sanitize = (message: string): string =>
+    apiKey ? message.split(apiKey).join("[REDACTED]") : message;
+
+  return await new Promise((resolve, reject) => {
+    let settled = false;
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const transport = secure ? https : http;
+    const cleanup = (): void => {
+      if (timer !== undefined) {
+        clearTimeout(timer);
+        timer = undefined;
+      }
+    };
+    let req: any;
+    try {
+      req = transport.request({
+        hostname,
+        port,
+        path,
+        method: "GET",
+        headers,
+      });
+    } catch (error) {
+      reject(
+        new SdkError(
+          sanitize(
+            `Failed to connect to WebSocket endpoint: ${errorMessage(error)}`,
+          ),
+        ),
+      );
+      return;
+    }
+    const fail = (error: SdkError): void => {
+      if (settled) {
+        return;
+      }
+      settled = true;
+      cleanup();
+      try {
+        req.destroy();
+      } catch {
+        // Ignore destroy errors after a failed handshake.
+      }
+      reject(error);
+    };
+    const onUpgrade = (res: any, socket: any, head: Buffer): void => {
+      if (settled) {
+        try {
+          socket.destroy();
+        } catch {
+          // Ignore stale socket destroy errors.
+        }
+        return;
+      }
+      const status = res?.statusCode;
+      const rawAccept = res?.headers?.["sec-websocket-accept"];
+      const accept = Array.isArray(rawAccept) ? rawAccept[0] : rawAccept;
+      if (status !== 101) {
+        try {
+          socket.destroy();
+        } catch {
+          // Ignore stale socket destroy errors.
+        }
+        fail(new SdkError(`WebSocket upgrade failed with HTTP ${status ?? 0}`));
+        return;
+      }
+      if (accept !== expectedAccept) {
+        try {
+          socket.destroy();
+        } catch {
+          // Ignore stale socket destroy errors.
+        }
+        fail(new SdkError("Invalid WebSocket upgrade response: accept key mismatch"));
+        return;
+      }
+      settled = true;
+      cleanup();
+      resolve({
+        socket,
+        head: Buffer.isBuffer(head) ? head : Buffer.alloc(0),
+      });
+    };
+    const onResponse = (res: any): void => {
+      if (settled) {
+        try {
+          res.destroy();
+        } catch {
+          // Ignore stale response destroy errors.
+        }
+        return;
+      }
+      const chunks: Buffer[] = [];
+      let total = 0;
+      res.on("data", (chunk: any) => {
+        if (settled) {
+          return;
+        }
+        const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        const remaining = MAX_WS_ERROR_BODY_BYTES - total;
+        if (remaining <= 0) {
+          return;
+        }
+        const kept =
+          buffer.length <= remaining ? buffer : buffer.subarray(0, remaining);
+        chunks.push(kept);
+        total += kept.length;
+      });
+      res.on("end", () => {
+        if (settled) {
+          return;
+        }
+        const raw = Buffer.concat(chunks).toString("utf8");
+        const status =
+          typeof res.statusCode === "number" ? res.statusCode : undefined;
+        const message = parseHttpErrorMessage(raw, status);
+        fail(new SdkError(sanitize(message), status));
+      });
+      res.on("error", (error: any) => {
+        if (settled) {
+          return;
+        }
+        fail(
+          new SdkError(
+            sanitize(
+              `Failed to read WebSocket upgrade response: ${errorMessage(error)}`,
+            ),
+          ),
+        );
+      });
+    };
+    req.on("upgrade", onUpgrade);
+    req.on("response", onResponse);
+    req.on("error", (error: any) => {
+      if (settled) {
+        return;
+      }
+      fail(
+        new SdkError(
+          sanitize(
+            `Failed to connect to WebSocket endpoint: ${errorMessage(error)}`,
+          ),
+        ),
+      );
+    });
+    if (timeoutMs > 0) {
+      timer = setTimeout(() => {
+        fail(
+          new SdkError(
+            `Timed out connecting to WebSocket endpoint after ${timeoutMs}ms`,
+          ),
+        );
+      }, timeoutMs);
+    }
+    req.end();
+  });
+}
+
+function nextWsRequestId(): string {
+  wsRequestCounter += 1;
+  return `sdk-ws-${Date.now()}-${wsRequestCounter}`;
+}
+
+function buildWsChatRequest(
+  requestId: string,
+  messages: ChatMessage[],
+  options: ChatOptions,
+): Record<string, unknown> {
+  const body: Record<string, unknown> = {
+    type: "chat",
+    request_id: requestId,
+    messages,
+    max_tokens: options.maxTokens ?? 256,
+  };
+  if (options.temperature !== undefined) {
+    body.temperature = options.temperature;
+  }
+  if (options.topP !== undefined) {
+    body.top_p = options.topP;
+  }
+  if (options.topK !== undefined) {
+    body.top_k = options.topK;
+  }
+  if (options.minP !== undefined) {
+    body.min_p = options.minP;
+  }
+  if (options.repetitionPenalty !== undefined) {
+    body.repetition_penalty = options.repetitionPenalty;
+  }
+  if (options.frequencyPenalty !== undefined) {
+    body.frequency_penalty = options.frequencyPenalty;
+  }
+  if (options.presencePenalty !== undefined) {
+    body.presence_penalty = options.presencePenalty;
+  }
+  if (options.seed !== undefined) {
+    body.seed = options.seed;
+  }
+  if (options.stop !== undefined && options.stop.length > 0) {
+    body.stop = options.stop;
+  }
+  return body;
+}
+
+export class WsChatClient {
+  url: string;
+  apiKey: string | null;
+  model: string | null;
+  timeoutMs: number;
+
+  constructor(url: string, options: WsChatClientOptions = {}) {
+    this.url = typeof url === "string" ? url : "";
+    const opts = options ?? {};
+    this.apiKey =
+      typeof opts.apiKey === "string" && opts.apiKey.length > 0
+        ? opts.apiKey
+        : null;
+    this.model =
+      typeof opts.model === "string" && opts.model.length > 0
+        ? opts.model
+        : null;
+    const timeout = opts.timeoutMs ?? DEFAULT_WS_TIMEOUT_MS;
+    this.timeoutMs =
+      typeof timeout === "number" && Number.isFinite(timeout) && timeout > 0
+        ? Math.floor(timeout)
+        : 0;
+  }
+
+  async chatStream(
+    messages: ChatMessage[] | string,
+    options?: ChatOptions,
+    onDelta?: (delta: string) => void,
+  ): Promise<ChatReply> {
+    const normalizedMessages = normalizeChatMessages(messages);
+    const endpoint = normalizeWsUrl(this.url);
+    const opts = options ?? {};
+    const apiKey = this.apiKey;
+    if (apiKey !== null && hasControlCharacters(apiKey)) {
+      throw new SdkError("API key must not contain control characters");
+    }
+    const requestId = nextWsRequestId();
+    const request = buildWsChatRequest(requestId, normalizedMessages, opts);
+    const { socket, head } = await connectWsEndpoint(
+      endpoint,
+      apiKey ?? undefined,
+      this.timeoutMs,
+    );
+    const timeoutMs = this.timeoutMs;
+    const modelLabel = opts.model ?? this.model ?? "default";
+    const sanitize = (message: string): string =>
+      apiKey !== null ? message.split(apiKey).join("[REDACTED]") : message;
+
+    return await new Promise<ChatReply>((resolve, reject) => {
+      const parser = new WsFrameParser();
+      let text = "";
+      let settled = false;
+      let timer: ReturnType<typeof setTimeout> | undefined;
+
+      function clearTimer(): void {
+        if (timer !== undefined) {
+          clearTimeout(timer);
+          timer = undefined;
+        }
+      }
+
+      function shutdown(graceful: boolean): void {
+        try {
+          if (graceful && !socket.destroyed && socket.writable) {
+            if (!socket.writableEnded) {
+              socket.write(encodeWsFrame(0x8, Buffer.from([0x03, 0xe8])));
+            }
+            socket.end();
+          } else if (!socket.destroyed) {
+            socket.destroy();
+          }
+        } catch {
+          try {
+            socket.destroy();
+          } catch {
+            // Ignore socket cleanup errors.
+          }
+        }
+      }
+
+      function cleanup(): void {
+        clearTimer();
+        socket.removeListener("data", onData);
+        socket.removeListener("close", onClose);
+      }
+
+      function fail(error: SdkError, graceful: boolean = false): void {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        shutdown(graceful);
+        reject(error);
+      }
+
+      function succeed(reply: ChatReply): void {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        shutdown(true);
+        resolve(reply);
+      }
+
+      function armTimer(): void {
+        if (settled || timeoutMs <= 0) {
+          return;
+        }
+        clearTimer();
+        timer = setTimeout(() => {
+          fail(
+            new SdkError(
+              `Timed out waiting for WebSocket frame after ${timeoutMs}ms`,
+            ),
+            false,
+          );
+        }, timeoutMs);
+      }
+
+      function onError(error: any): void {
+        if (settled) {
+          return;
+        }
+        fail(
+          new SdkError(`WebSocket error: ${sanitize(errorMessage(error))}`),
+          false,
+        );
+      }
+
+      function onClose(): void {
+        if (settled) {
+          return;
+        }
+        fail(
+          new SdkError(
+            "server closed WebSocket connection before chat completed",
+          ),
+          false,
+        );
+      }
+
+      function failCallback(error: unknown): void {
+        if (settled) {
+          return;
+        }
+        settled = true;
+        cleanup();
+        try {
+          if (!socket.destroyed && socket.writable) {
+            socket.write(
+              encodeWsFrame(
+                0x1,
+                Buffer.from(
+                  JSON.stringify({ type: "abort", request_id: requestId }),
+                  "utf8",
+                ),
+              ),
+            );
+          }
+        } catch {
+          // Best-effort abort notification.
+        }
+        shutdown(true);
+        reject(
+          new SdkError(
+            `onDelta callback failed: ${sanitize(errorMessage(error))}`,
+          ),
+        );
+      }
+
+      function writeFrame(frame: Buffer): boolean {
+        if (settled) {
+          return false;
+        }
+        if (socket.destroyed || !socket.writable) {
+          fail(
+            new SdkError(
+              "Failed to send WebSocket frame: connection is not writable",
+            ),
+            false,
+          );
+          return false;
+        }
+        try {
+          socket.write(frame);
+          return true;
+        } catch (error) {
+          fail(
+            new SdkError(
+              sanitize(`Failed to write WebSocket frame: ${errorMessage(error)}`),
+            ),
+            false,
+          );
+          return false;
+        }
+      }
+
+      function sendPong(payload: Buffer): void {
+        if (settled) {
+          return;
+        }
+        writeFrame(encodeWsFrame(0x0a, payload));
+      }
+
+      function handleServerText(rawText: string): void {
+        if (settled) {
+          return;
+        }
+        let parsed: unknown;
+        try {
+          parsed = JSON.parse(rawText);
+        } catch {
+          fail(
+            new SdkError("Malformed WebSocket server frame: invalid JSON"),
+            true,
+          );
+          return;
+        }
+        if (parsed === null || typeof parsed !== "object" || Array.isArray(parsed)) {
+          fail(new SdkError("Malformed WebSocket server frame"), true);
+          return;
+        }
+        const frame = parsed as Record<string, unknown>;
+        const type = frame.type;
+        const frameRequestId = frame.request_id;
+        const mismatched =
+          frameRequestId !== undefined &&
+          frameRequestId !== null &&
+          frameRequestId !== requestId;
+        if (type === "delta") {
+          if (mismatched) {
+            return;
+          }
+          if (typeof frame.content !== "string") {
+            fail(new SdkError("Malformed WebSocket delta frame"), true);
+            return;
+          }
+          if (frame.content.length === 0) {
+            return;
+          }
+          if (typeof onDelta === "function") {
+            try {
+              onDelta(frame.content);
+            } catch (error) {
+              failCallback(error);
+              return;
+            }
+          }
+          text += frame.content;
+          return;
+        }
+        if (type === "done") {
+          if (mismatched) {
+            return;
+          }
+          const finishReason =
+            typeof frame.finish_reason === "string" &&
+            frame.finish_reason.length > 0
+              ? frame.finish_reason
+              : "stop";
+          succeed({
+            text,
+            model: modelLabel,
+            promptTokens: 0,
+            completionTokens: 0,
+            finishReason,
+          });
+          return;
+        }
+        if (type === "aborted") {
+          if (mismatched) {
+            return;
+          }
+          fail(new SdkError("generation aborted"), true);
+          return;
+        }
+        if (type === "error") {
+          const message =
+            typeof frame.message === "string"
+              ? frame.message
+              : "WebSocket server error";
+          fail(
+            new SdkError(sanitize(`WebSocket server error: ${message}`)),
+            true,
+          );
+          return;
+        }
+        if (type === "pong") {
+          return;
+        }
+        fail(
+          new SdkError("Malformed WebSocket server frame: unknown message type"),
+          true,
+        );
+      }
+
+      function onData(chunk: Buffer): void {
+        if (settled) {
+          return;
+        }
+        armTimer();
+        let events: WsIncomingEvent[];
+        try {
+          events = parser.feed(chunk);
+        } catch (error) {
+          const message =
+            error instanceof SdkError
+              ? error.message
+              : `Malformed WebSocket frame: ${errorMessage(error)}`;
+          fail(new SdkError(sanitize(message)), true);
+          return;
+        }
+        for (const event of events) {
+          if (settled) {
+            return;
+          }
+          if (event.type === "text") {
+            handleServerText(event.text);
+          } else if (event.type === "ping") {
+            sendPong(event.payload);
+          } else if (event.type === "close") {
+            fail(
+              new SdkError(
+                "server closed WebSocket connection before chat completed",
+              ),
+              false,
+            );
+            return;
+          }
+        }
+      }
+
+      socket.on("data", onData);
+      socket.on("error", onError);
+      socket.on("close", onClose);
+
+      if (socket.destroyed || !socket.writable) {
+        fail(
+          new SdkError("WebSocket connection is not writable"),
+          false,
+        );
+        return;
+      }
+      try {
+        socket.write(
+          encodeWsFrame(
+            0x1,
+            Buffer.from(JSON.stringify(request), "utf8"),
+          ),
+          (error: any) => {
+            if (error) {
+              fail(
+                new SdkError(
+                  sanitize(
+                    `Failed to send WebSocket chat request: ${errorMessage(error)}`,
+                  ),
+                ),
+                false,
+              );
+            }
+          },
+        );
+      } catch (error) {
+        fail(
+          new SdkError(
+            sanitize(
+              `Failed to send WebSocket chat request: ${errorMessage(error)}`,
+            ),
+          ),
+          false,
+        );
+        return;
+      }
+      armTimer();
+      if (head.length > 0) {
+        onData(head);
+      }
+    });
+  }
+
+  async chat(
+    messages: ChatMessage[] | string,
+    options?: ChatOptions,
+  ): Promise<ChatReply> {
+    return await this.chatStream(messages, options);
   }
 }
 

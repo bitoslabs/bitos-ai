@@ -65,6 +65,39 @@ reply = client.stream_chat(
 print("\nfinish:", reply.finish_reason)
 ```
 
+## WebSocket chat (`/ws/chat`)
+
+```python
+from bitos_ai import WsChatClient
+
+client = WsChatClient("http://127.0.0.1:8080", api_key="optional-key")
+reply = client.chat_stream(
+    "Write a haiku",
+    max_tokens=128,
+    temperature=0.7,
+    top_k=40,
+    min_p=0.05,
+    on_chunk=lambda chunk: print(chunk, end="", flush=True),
+)
+print("\nfinish:", reply.finish_reason)
+```
+
+`WsChatClient(url, api_key=None, model=None, timeout=60.0)` accepts a
+`ws://`/`wss://` endpoint, or an `http://`/`https://` base URL converted to
+`ws`/`wss` with `/ws/chat` appended when the path is empty or `/`. Explicit
+paths are preserved. Query strings, fragments, userinfo, and whitespace or
+control characters are rejected with `SdkError`.
+
+`chat_stream` accepts the same keyword-only sampling options as
+`BitosClient.chat` (defaults `max_tokens=256`; optional fields omitted when
+`None`), plus `stop` (string or list of strings) and `on_chunk`. Each call opens
+a fresh WebSocket connection; `api_key` is sent as `Authorization: Bearer ...`
+on upgrade and is never included in error messages. `chat(messages, **kwargs)`
+is a convenience wrapper around `chat_stream`. Server `delta` frames are
+forwarded to `on_chunk`, and the reply resolves on `done` with zero token
+counts and `finish_reason` from the server. Callback exceptions send a
+best-effort `abort` frame, close the socket, and propagate.
+
 ## Models and health
 
 ```python

@@ -1,11 +1,13 @@
 """Unit tests for the stdlib-only BitOS Python SDK (T-11.4)."""
 
 import json
+import socket
+import struct
 import threading
 import time
 import unittest
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from typing import Any, Dict, List
+from typing import Any, Dict, List, Optional
 
 from bitos_ai import (
     BitosClient,
@@ -19,6 +21,8 @@ from bitos_ai import (
     SdkError,
     ServerHealth,
     WebSocketRelay,
+    WsChatClient,
+    _normalize_ws_chat_url,
     _ws_accept_key,
     _ws_decode_frame,
     _ws_encode_frame,
@@ -1136,6 +1140,720 @@ class WebSocketHelperTests(unittest.TestCase):
         ):
             with self.assertRaises(SdkError):
                 WebSocketRelay(bad_url)
+
+
+class _MockWsConn:
+    """Minimal server-side RFC 6455 connection for mock chat tests."""
+
+    def __init__(self, sock: socket.socket, initial: bytes = b"") -> None:
+        self.sock = sock
+        self.buffer = initial
+
+    def _recv_exact(self, count: int) -> bytes:
+        while len(self.buffer) < count:
+            chunk = self.sock.recv(4096)
+            if not chunk:
+                raise EOFError("mock websocket peer closed")
+            self.buffer += chunk
+        data = self.buffer[:count]
+        self.buffer = self.buffer[count:]
+        return data
+
+    def recv_frame(self) -> Any:
+        first, second = self._recv_exact(2)
+        fin = bool(first & 0x80)
+        opcode = first & 0x0F
+        masked = bool(second & 0x80)
+        length = second & 0x7F
+        if length == 126:
+            length = struct.unpack("!H", self._recv_exact(2))[0]
+        elif length == 127:
+            length = struct.unpack("!Q", self._recv_exact(8))[0]
+        mask = self._recv_exact(4) if masked else None
+        payload = self._recv_exact(length) if length else b""
+        if mask is not None:
+            payload = bytes(
+                byte ^ mask[index % 4] for index, byte in enumerate(payload)
+            )
+        return fin, opcode, payload
+
+    def recv_json(self) -> Any:
+        fragments: List[bytes] = []
+        active = False
+        while True:
+            fin, opcode, payload = self.recv_frame()
+            if opcode == 0x9:
+                self.send_frame(payload, opcode=0xA)
+                continue
+            if opcode == 0xA:
+                continue
+            if opcode == 0x8:
+                return None
+            if opcode == 0x1:
+                if fin:
+                    return json.loads(payload.decode("utf-8"))
+                fragments = [payload]
+                active = True
+                continue
+            if opcode == 0x0 and active:
+                fragments.append(payload)
+                if fin:
+                    return json.loads(b"".join(fragments).decode("utf-8"))
+                continue
+            raise AssertionError("unexpected opcode %d" % opcode)
+
+    def send_frame(
+        self,
+        payload: bytes,
+        opcode: int = 0x1,
+        fin: bool = True,
+    ) -> None:
+        self.sock.sendall(
+            _ws_encode_frame(payload, opcode=opcode, masked=False, fin=fin)
+        )
+
+    def send_json(self, obj: Any) -> None:
+        self.send_frame(json.dumps(obj).encode("utf-8"), opcode=0x1)
+
+
+class _MockWsChatServer:
+    """Plain-socket mock `/ws/chat` server capturing handshake and frames."""
+
+    def __init__(
+        self,
+        on_connect: Any = None,
+        http_response: Optional[bytes] = None,
+    ) -> None:
+        self.on_connect = on_connect
+        self.http_response = http_response
+        self.requests: List[Dict[str, Any]] = []
+        self.errors: List[BaseException] = []
+        self._stop = threading.Event()
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        listener.bind(("127.0.0.1", 0))
+        listener.listen(8)
+        listener.settimeout(0.1)
+        self._listener = listener
+        self.port = listener.getsockname()[1]
+        self.thread = threading.Thread(target=self._run, daemon=True)
+        self.thread.start()
+
+    @property
+    def http_url(self) -> str:
+        return "http://127.0.0.1:%d" % self.port
+
+    @property
+    def ws_url(self) -> str:
+        return "ws://127.0.0.1:%d/ws/chat" % self.port
+
+    def close(self) -> None:
+        self._stop.set()
+        try:
+            self._listener.close()
+        except OSError:
+            pass
+        self.thread.join(timeout=5)
+
+    def _run(self) -> None:
+        while not self._stop.is_set():
+            try:
+                conn, _ = self._listener.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            try:
+                conn.settimeout(2.0)
+                self._handle(conn)
+            except BaseException as exc:
+                self.errors.append(exc)
+            finally:
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+    def _handle(self, conn: socket.socket) -> None:
+        data = b""
+        while b"\r\n\r\n" not in data:
+            chunk = conn.recv(4096)
+            if not chunk:
+                raise EOFError("handshake closed")
+            data += chunk
+            if len(data) > 65536:
+                raise AssertionError("handshake too large")
+        marker = data.index(b"\r\n\r\n")
+        head = data[:marker].decode("iso-8859-1")
+        rest = data[marker + 4:]
+        lines = head.split("\r\n")
+        request_parts = lines[0].split(" ")
+        if len(request_parts) < 2:
+            raise AssertionError("bad request line: %r" % lines[0])
+        path = request_parts[1]
+        headers: Dict[str, str] = {}
+        for line in lines[1:]:
+            if ":" in line:
+                name, value = line.split(":", 1)
+                headers[name.strip().lower()] = value.strip()
+        record: Dict[str, Any] = {
+            "path": path,
+            "headers": headers,
+            "key": headers.get("sec-websocket-key"),
+        }
+        self.requests.append(record)
+        if self.http_response is not None:
+            conn.sendall(self.http_response)
+            return
+        key = record["key"]
+        if not key:
+            raise AssertionError("missing Sec-WebSocket-Key")
+        accept = _ws_accept_key(key)
+        response = (
+            "HTTP/1.1 101 Switching Protocols\r\n"
+            "Upgrade: websocket\r\n"
+            "Connection: Upgrade\r\n"
+            "Sec-WebSocket-Accept: %s\r\n"
+            "\r\n" % accept
+        ).encode("ascii")
+        conn.sendall(response)
+        ws = _MockWsConn(conn, rest)
+        if self.on_connect is not None:
+            self.on_connect(ws, record)
+
+
+class WsChatClientTests(unittest.TestCase):
+    def test_url_normalization_and_validation(self) -> None:
+        cases = [
+            (
+                "http://127.0.0.1:8080",
+                "ws://127.0.0.1:8080/ws/chat",
+                "ws",
+                "127.0.0.1",
+                8080,
+                "/ws/chat",
+            ),
+            (
+                "https://example.com/",
+                "wss://example.com/ws/chat",
+                "wss",
+                "example.com",
+                443,
+                "/ws/chat",
+            ),
+            (
+                " ws://127.0.0.1:8080/custom ",
+                "ws://127.0.0.1:8080/custom",
+                "ws",
+                "127.0.0.1",
+                8080,
+                "/custom",
+            ),
+            (
+                "wss://example.com/ws/chat",
+                "wss://example.com/ws/chat",
+                "wss",
+                "example.com",
+                443,
+                "/ws/chat",
+            ),
+            (
+                "HTTP://127.0.0.1:8080",
+                "ws://127.0.0.1:8080/ws/chat",
+                "ws",
+                "127.0.0.1",
+                8080,
+                "/ws/chat",
+            ),
+            (
+                "http://127.0.0.1:8080/base",
+                "ws://127.0.0.1:8080/base",
+                "ws",
+                "127.0.0.1",
+                8080,
+                "/base",
+            ),
+            (
+                "ws://[::1]:9000",
+                "ws://[::1]:9000/ws/chat",
+                "ws",
+                "::1",
+                9000,
+                "/ws/chat",
+            ),
+        ]
+        for raw, normalized, scheme, host, port, path in cases:
+            got = _normalize_ws_chat_url(raw)
+            self.assertEqual(
+                got, (normalized, scheme, host, port, path)
+            )
+
+        for bad_url in (
+            "",
+            "   ",
+            "ftp://127.0.0.1:1",
+            "ws://",
+            "wss://",
+            "ws:///path",
+            "wss:///path",
+            "ws://:8080",
+            "ws://127.0.0.1:0",
+            "ws://127.0.0.1:abc",
+            "ws://127.0.0.1:99999",
+            "ws://127.0.0.1:80/path?x=1",
+            "ws://127.0.0.1:80/path#frag",
+            "ws://user:pass@127.0.0.1:80",
+            "ws://127.0.0.1:80/a b",
+            "ws://127.0.0.1:80/\r\nX: y",
+            "ws://::1:80",
+            "ws://[::1",
+            "ws://127.0.0.1/caf\u00e9",
+        ):
+            with self.assertRaises(SdkError) as ctx:
+                _normalize_ws_chat_url(bad_url)
+            self.assertTrue(str(ctx.exception))
+
+        with self.assertRaises(SdkError):
+            WsChatClient("ws://127.0.0.1:0/ws/chat").chat("hi")
+
+    def test_chat_stream_auth_sampling_ping_and_reply(self) -> None:
+        captured: Dict[str, Any] = {}
+        pongs: List[bytes] = []
+
+        def on_connect(ws: _MockWsConn, record: Dict[str, Any]) -> None:
+            request = ws.recv_json()
+            captured["request"] = request
+            captured["path"] = record["path"]
+            captured["authorization"] = record["headers"].get("authorization")
+            ws.send_json(
+                {
+                    "type": "delta",
+                    "request_id": "someone-else",
+                    "content": "ignore",
+                }
+            )
+            ws.send_frame(b"keepalive", opcode=0x9)
+            _fin, opcode, payload = ws.recv_frame()
+            self.assertEqual(opcode, 0xA)
+            pongs.append(payload)
+            ws.send_frame(b"server-pong", opcode=0xA)
+            request_id = request["request_id"]
+            for delta in ("Hel", "lo"):
+                ws.send_json(
+                    {
+                        "type": "delta",
+                        "request_id": request_id,
+                        "content": delta,
+                    }
+                )
+            ws.send_json(
+                {
+                    "type": "done",
+                    "request_id": request_id,
+                    "finish_reason": "length",
+                }
+            )
+
+        server = _MockWsChatServer(on_connect=on_connect)
+        chunks: List[str] = []
+        try:
+            client = WsChatClient(
+                server.http_url,
+                api_key="sk-test-secret",
+                model="sdk-model",
+            )
+            reply = client.chat_stream(
+                [
+                    ChatMessage("system", "be brief"),
+                    {"role": "user", "content": "hi"},
+                ],
+                max_tokens=11,
+                temperature=0.3,
+                top_p=0.8,
+                top_k=17,
+                min_p=0.12,
+                repetition_penalty=1.25,
+                frequency_penalty=0.2,
+                presence_penalty=0.35,
+                seed=77,
+                stop="END",
+                on_chunk=chunks.append,
+            )
+        finally:
+            server.close()
+
+        self.assertEqual(server.errors, [])
+        self.assertIsInstance(reply, ChatReply)
+        self.assertEqual(reply.text, "Hello")
+        self.assertEqual(reply.model, "sdk-model")
+        self.assertEqual(reply.prompt_tokens, 0)
+        self.assertEqual(reply.completion_tokens, 0)
+        self.assertEqual(reply.finish_reason, "length")
+        self.assertEqual(chunks, ["Hel", "lo"])
+        self.assertEqual(pongs, [b"keepalive"])
+        self.assertEqual(captured["path"], "/ws/chat")
+        self.assertEqual(captured["authorization"], "Bearer sk-test-secret")
+        body = captured["request"]
+        self.assertEqual(body["type"], "chat")
+        self.assertTrue(body["request_id"].startswith("sdk-ws-"))
+        self.assertEqual(
+            body["messages"],
+            [
+                {"role": "system", "content": "be brief"},
+                {"role": "user", "content": "hi"},
+            ],
+        )
+        self.assertEqual(body["max_tokens"], 11)
+        self.assertEqual(body["temperature"], 0.3)
+        self.assertEqual(body["top_p"], 0.8)
+        self.assertEqual(body["top_k"], 17)
+        self.assertEqual(body["min_p"], 0.12)
+        self.assertEqual(body["repetition_penalty"], 1.25)
+        self.assertEqual(body["frequency_penalty"], 0.2)
+        self.assertEqual(body["presence_penalty"], 0.35)
+        self.assertEqual(body["seed"], 77)
+        self.assertEqual(body["stop"], ["END"])
+        self.assertNotIn("model", body)
+
+    def test_chat_defaults_path_preservation_and_stop_normalization(self) -> None:
+        requests_seen: List[Dict[str, Any]] = []
+
+        def on_connect(ws: _MockWsConn, record: Dict[str, Any]) -> None:
+            request = ws.recv_json()
+            requests_seen.append(request)
+            ws.send_json(
+                {
+                    "type": "done",
+                    "request_id": request["request_id"],
+                    "finish_reason": "length",
+                }
+            )
+
+        server = _MockWsChatServer(on_connect=on_connect)
+        try:
+            default_client = WsChatClient(server.http_url)
+            reply = default_client.chat("hi", stop=[])
+            custom = WsChatClient(
+                "ws://127.0.0.1:%d/custom" % server.port,
+                model="configured",
+            )
+            reply2 = custom.chat(
+                [ChatMessage("user", "hey")],
+                max_tokens=7,
+                model="override",
+                stop=["A", "B"],
+            )
+        finally:
+            server.close()
+
+        self.assertEqual(server.errors, [])
+        self.assertEqual(reply.text, "")
+        self.assertEqual(reply.model, "default")
+        self.assertEqual(reply.finish_reason, "length")
+        self.assertEqual(reply.prompt_tokens, 0)
+        self.assertEqual(reply.completion_tokens, 0)
+        self.assertEqual(reply2.model, "override")
+        self.assertEqual(
+            [record["path"] for record in server.requests],
+            ["/ws/chat", "/custom"],
+        )
+        self.assertNotIn("authorization", server.requests[0]["headers"])
+        first = requests_seen[0]
+        self.assertEqual(first["type"], "chat")
+        self.assertEqual(first["max_tokens"], 256)
+        self.assertEqual(
+            first["messages"], [{"role": "user", "content": "hi"}]
+        )
+        for key in (
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+            "seed",
+            "stop",
+            "model",
+        ):
+            self.assertNotIn(key, first)
+        second = requests_seen[1]
+        self.assertEqual(second["max_tokens"], 7)
+        self.assertEqual(second["stop"], ["A", "B"])
+
+    def test_server_errors_aborted_malformed_and_closed(self) -> None:
+        def error_with_id(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            request = ws.recv_json()
+            ws.send_json(
+                {
+                    "type": "error",
+                    "request_id": request["request_id"],
+                    "message": "bad request: invalid sampling",
+                }
+            )
+
+        server = _MockWsChatServer(on_connect=error_with_id)
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                WsChatClient(server.ws_url).chat("hi")
+        finally:
+            server.close()
+        self.assertIn("bad request: invalid sampling", str(ctx.exception))
+
+        def error_without_id(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            ws.recv_json()
+            ws.send_json({"type": "error", "message": "no id error"})
+
+        server = _MockWsChatServer(on_connect=error_without_id)
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                WsChatClient(server.ws_url).chat("hi")
+        finally:
+            server.close()
+        self.assertIn("no id error", str(ctx.exception))
+
+        def mismatched_error(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            request = ws.recv_json()
+            ws.send_json(
+                {
+                    "type": "error",
+                    "request_id": "other",
+                    "message": "ignore me",
+                }
+            )
+            ws.send_json(
+                {
+                    "type": "delta",
+                    "request_id": "other",
+                    "content": "bad",
+                }
+            )
+            ws.send_json(
+                {
+                    "type": "delta",
+                    "request_id": request["request_id"],
+                    "content": "ok",
+                }
+            )
+            ws.send_json(
+                {
+                    "type": "done",
+                    "request_id": request["request_id"],
+                }
+            )
+
+        server = _MockWsChatServer(on_connect=mismatched_error)
+        try:
+            reply = WsChatClient(server.ws_url).chat("hi")
+        finally:
+            server.close()
+        self.assertEqual(reply.text, "ok")
+        self.assertEqual(reply.finish_reason, "stop")
+
+        def aborted(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            request = ws.recv_json()
+            ws.send_json(
+                {
+                    "type": "aborted",
+                    "request_id": request["request_id"],
+                }
+            )
+
+        server = _MockWsChatServer(on_connect=aborted)
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                WsChatClient(server.ws_url).chat("hi")
+        finally:
+            server.close()
+        self.assertIn("generation aborted", str(ctx.exception))
+
+        def malformed(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            ws.recv_json()
+            ws.send_frame(b"not-json", opcode=0x1)
+
+        server = _MockWsChatServer(on_connect=malformed)
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                WsChatClient(server.ws_url).chat("hi")
+        finally:
+            server.close()
+        self.assertIn("invalid JSON", str(ctx.exception))
+
+        def closed(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            ws.recv_json()
+            ws.send_frame(b"", opcode=0x8)
+
+        server = _MockWsChatServer(on_connect=closed)
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                WsChatClient(server.ws_url).chat("hi")
+        finally:
+            server.close()
+        self.assertIn("websocket connection closed", str(ctx.exception))
+
+        def drop_tcp(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            ws.recv_json()
+
+        server = _MockWsChatServer(on_connect=drop_tcp)
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                WsChatClient(server.ws_url).chat("hi")
+        finally:
+            server.close()
+        self.assertIn("websocket connection closed", str(ctx.exception))
+
+    def test_fragmented_text_frame_and_ping_during_fragment(self) -> None:
+        pongs: List[Any] = []
+
+        def on_connect(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            request = ws.recv_json()
+            request_id = request["request_id"]
+            payload = json.dumps(
+                {
+                    "type": "delta",
+                    "request_id": request_id,
+                    "content": "frag",
+                }
+            ).encode("utf-8")
+            midpoint = len(payload) // 2
+            ws.send_frame(payload[:midpoint], opcode=0x1, fin=False)
+            ws.send_frame(b"mid-ping", opcode=0x9)
+            _fin, opcode, pong_payload = ws.recv_frame()
+            pongs.append((opcode, pong_payload))
+            ws.send_frame(payload[midpoint:], opcode=0x0, fin=True)
+            ws.send_json(
+                {
+                    "type": "done",
+                    "request_id": request_id,
+                    "finish_reason": "stop",
+                }
+            )
+
+        server = _MockWsChatServer(on_connect=on_connect)
+        try:
+            reply = WsChatClient(server.ws_url).chat("hi")
+        finally:
+            server.close()
+        self.assertEqual(server.errors, [])
+        self.assertEqual(reply.text, "frag")
+        self.assertEqual(pongs, [(0xA, b"mid-ping")])
+
+    def test_callback_exception_sends_abort_and_propagates(self) -> None:
+        captured: Dict[str, Any] = {}
+
+        def on_connect(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            request = ws.recv_json()
+            captured["request_id"] = request["request_id"]
+            ws.send_json(
+                {
+                    "type": "delta",
+                    "request_id": request["request_id"],
+                    "content": "first",
+                }
+            )
+            frames: List[Dict[str, Any]] = []
+            while True:
+                try:
+                    frame = ws.recv_json()
+                except (EOFError, OSError, socket.timeout):
+                    break
+                if frame is None:
+                    break
+                frames.append(frame)
+                if frame.get("type") == "abort":
+                    break
+            captured["frames"] = frames
+
+        def reject(chunk: str) -> None:
+            raise ValueError("callback rejected: %s" % chunk)
+
+        server = _MockWsChatServer(on_connect=on_connect)
+        try:
+            with self.assertRaises(ValueError) as ctx:
+                WsChatClient(server.ws_url).chat_stream(
+                    "hi", on_chunk=reject
+                )
+        finally:
+            server.close()
+        self.assertIn("callback rejected: first", str(ctx.exception))
+        self.assertEqual(server.errors, [])
+        frames = captured.get("frames", [])
+        self.assertTrue(
+            any(
+                frame.get("type") == "abort"
+                and frame.get("request_id") == captured.get("request_id")
+                for frame in frames
+            ),
+            "expected abort frame, got %r" % (frames,),
+        )
+
+    def test_handshake_error_connection_refused_and_input_validation(
+        self,
+    ) -> None:
+        secret = "sk-super-secret-key"
+        body = b'{"error":{"message":"invalid api key"}}'
+        response = (
+            b"HTTP/1.1 401 Unauthorized\r\n"
+            b"Content-Type: application/json\r\n"
+            b"Content-Length: "
+            + str(len(body)).encode("ascii")
+            + b"\r\n"
+            b"Connection: close\r\n\r\n"
+            + body
+        )
+        server = _MockWsChatServer(http_response=response)
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                WsChatClient(server.http_url, api_key=secret).chat("hi")
+        finally:
+            server.close()
+        err = ctx.exception
+        self.assertEqual(err.status, 401)
+        self.assertIn("401", str(err))
+        self.assertIn("invalid api key", str(err))
+        self.assertNotIn(secret, str(err))
+        self.assertEqual(server.requests[0]["path"], "/ws/chat")
+        self.assertEqual(
+            server.requests[0]["headers"].get("authorization"),
+            "Bearer %s" % secret,
+        )
+
+        listener = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        listener.bind(("127.0.0.1", 0))
+        free_port = listener.getsockname()[1]
+        listener.close()
+        with self.assertRaises(SdkError) as refused_ctx:
+            WsChatClient(
+                "ws://127.0.0.1:%d/ws/chat" % free_port, timeout=1.0
+            ).chat("hi")
+        self.assertIn("connect", str(refused_ctx.exception).lower())
+
+        bad_key = "bad\nsecret-key"
+        with self.assertRaises(SdkError) as key_ctx:
+            WsChatClient(
+                "ws://127.0.0.1:%d/ws/chat" % free_port,
+                api_key=bad_key,
+            ).chat("hi")
+        self.assertNotIn(bad_key, str(key_ctx.exception))
+        self.assertNotIn("secret-key", str(key_ctx.exception))
+
+        with self.assertRaises(SdkError):
+            WsChatClient("ws://127.0.0.1:%d/ws/chat" % free_port).chat([])
+        with self.assertRaises(SdkError):
+            WsChatClient("ws://127.0.0.1:%d/ws/chat" % free_port).chat("")
+
+    def test_read_timeout_maps_to_sdk_error(self) -> None:
+        def hang(ws: _MockWsConn, _record: Dict[str, Any]) -> None:
+            ws.recv_json()
+            time.sleep(0.4)
+
+        server = _MockWsChatServer(on_connect=hang)
+        try:
+            with self.assertRaises(SdkError) as ctx:
+                WsChatClient(server.ws_url, timeout=0.1).chat("hi")
+        finally:
+            server.close()
+        self.assertIn("timed out", str(ctx.exception).lower())
 
 
 class RenderPromptTests(unittest.TestCase):

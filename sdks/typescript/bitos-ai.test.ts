@@ -9,6 +9,8 @@ import {
   NostrDvmClient,
   NostrKeypair,
   SdkError,
+  WsChatClient,
+  normalizeWsUrl,
   renderPrompt,
 } from "./bitos-ai.ts";
 
@@ -947,4 +949,795 @@ test("NostrDvmClient times out without a result and rejects empty inputs", async
   await assert.rejects(() => dvm.complete(""), SdkError);
   await assert.rejects(() => dvm.chat([]), SdkError);
   assert.equal(relay.events.length, 1);
+});
+
+const WS_TEST_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
+
+interface TestWsFrame {
+  opcode: number;
+  payload: Buffer;
+  fin: boolean;
+  masked: boolean;
+}
+
+function encodeTestServerFrame(
+  opcode: number,
+  payload: Buffer | string = Buffer.alloc(0),
+  fin: boolean = true,
+): Buffer {
+  const data = Buffer.isBuffer(payload) ? payload : Buffer.from(payload, "utf8");
+  let header: Buffer;
+  if (data.length < 126) {
+    header = Buffer.from([(fin ? 0x80 : 0) | (opcode & 0x0f), data.length]);
+  } else if (data.length <= 0xffff) {
+    header = Buffer.alloc(4);
+    header[0] = (fin ? 0x80 : 0) | (opcode & 0x0f);
+    header[1] = 126;
+    header.writeUInt16BE(data.length, 2);
+  } else {
+    header = Buffer.alloc(10);
+    header[0] = (fin ? 0x80 : 0) | (opcode & 0x0f);
+    header[1] = 127;
+    header.writeBigUInt64BE(BigInt(data.length), 2);
+  }
+  return Buffer.concat([header, data]);
+}
+
+class TestWsPeer {
+  socket: any;
+  buffer: Buffer = Buffer.alloc(0);
+  frames: TestWsFrame[] = [];
+  waiters: (() => void)[] = [];
+  closed: boolean = false;
+  ended: boolean = false;
+
+  constructor(socket: any) {
+    this.socket = socket;
+    socket.on("data", (chunk: Buffer) => {
+      this.buffer = Buffer.concat([this.buffer, chunk]);
+      this.parse();
+      this.notify();
+    });
+    socket.on("close", () => {
+      this.closed = true;
+      this.notify();
+    });
+    socket.on("end", () => {
+      this.ended = true;
+      this.notify();
+    });
+    socket.on("error", () => {
+      this.closed = true;
+      this.notify();
+    });
+  }
+
+  notify(): void {
+    const waiters = this.waiters;
+    this.waiters = [];
+    for (const waiter of waiters) {
+      waiter();
+    }
+  }
+
+  parse(): void {
+    while (this.buffer.length >= 2) {
+      const first = this.buffer[0];
+      const second = this.buffer[1];
+      const fin = (first & 0x80) !== 0;
+      const opcode = first & 0x0f;
+      const masked = (second & 0x80) !== 0;
+      let length = second & 0x7f;
+      let offset = 2;
+      if (length === 126) {
+        if (this.buffer.length < offset + 2) {
+          break;
+        }
+        length = this.buffer.readUInt16BE(offset);
+        offset += 2;
+      } else if (length === 127) {
+        if (this.buffer.length < offset + 8) {
+          break;
+        }
+        length = Number(this.buffer.readBigUInt64BE(offset));
+        offset += 8;
+      }
+      let maskKey: Buffer | null = null;
+      if (masked) {
+        if (this.buffer.length < offset + 4) {
+          break;
+        }
+        maskKey = Buffer.from(this.buffer.subarray(offset, offset + 4));
+        offset += 4;
+      }
+      if (this.buffer.length < offset + length) {
+        break;
+      }
+      const payload = Buffer.from(this.buffer.subarray(offset, offset + length));
+      this.buffer = this.buffer.subarray(offset + length);
+      if (maskKey) {
+        for (let i = 0; i < payload.length; i += 1) {
+          payload[i] ^= maskKey[i & 3];
+        }
+      }
+      this.frames.push({ opcode, payload, fin, masked });
+    }
+  }
+
+  async nextFrame(index: number, timeoutMs: number = 3000): Promise<TestWsFrame> {
+    const deadline = Date.now() + timeoutMs;
+    while (this.frames.length <= index) {
+      if (this.closed || this.ended) {
+        throw new Error(`connection closed before frame ${index}`);
+      }
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error(`timed out waiting for client frame ${index}`);
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, remaining);
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+    return this.frames[index];
+  }
+
+  async waitClosed(timeoutMs: number = 3000): Promise<void> {
+    const deadline = Date.now() + timeoutMs;
+    while (!this.closed && !this.ended) {
+      const remaining = deadline - Date.now();
+      if (remaining <= 0) {
+        throw new Error("timed out waiting for client socket to close");
+      }
+      await new Promise<void>((resolve) => {
+        const timer = setTimeout(resolve, remaining);
+        this.waiters.push(() => {
+          clearTimeout(timer);
+          resolve();
+        });
+      });
+    }
+  }
+
+  sendFrame(
+    opcode: number,
+    payload: Buffer | string = Buffer.alloc(0),
+    fin: boolean = true,
+  ): void {
+    this.socket.write(encodeTestServerFrame(opcode, payload, fin));
+  }
+
+  sendJson(value: unknown): void {
+    this.sendFrame(0x1, JSON.stringify(value));
+  }
+}
+
+async function startWsServer(
+  onUpgrade: (req: any, peer: TestWsPeer, socket: any) => Promise<void> | void,
+): Promise<{
+  url: string;
+  wsUrl: string;
+  connections: TestWsPeer[];
+  tasks: Promise<void>[];
+  close: () => Promise<void>;
+}> {
+  const connections: TestWsPeer[] = [];
+  const sockets = new Set<any>();
+  const tasks: Promise<void>[] = [];
+  const server = createServer((_req, res) => {
+    res.statusCode = 404;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ error: { message: "not found" } }));
+  });
+  server.on("upgrade", (req, socket, head) => {
+    sockets.add(socket);
+    socket.on("close", () => sockets.delete(socket));
+    socket.on("error", () => {});
+    const keyHeader = req.headers["sec-websocket-key"];
+    const key = Array.isArray(keyHeader) ? keyHeader[0] : keyHeader;
+    if (typeof key !== "string" || key.length === 0) {
+      socket.write("HTTP/1.1 400 Bad Request\r\nConnection: close\r\n\r\n");
+      socket.destroy();
+      return;
+    }
+    const accept = createHash("sha1")
+      .update(key + WS_TEST_GUID, "utf8")
+      .digest("base64");
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        `Sec-WebSocket-Accept: ${accept}\r\n\r\n`,
+    );
+    const peer = new TestWsPeer(socket);
+    connections.push(peer);
+    if (head && head.length > 0) {
+      socket.emit("data", head);
+    }
+    const task = Promise.resolve().then(() => onUpgrade(req, peer, socket));
+    tasks.push(task);
+    task.catch(() => {
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    });
+  });
+  await new Promise<void>((resolve, reject) => {
+    server.once("error", reject);
+    server.listen(0, "127.0.0.1", () => resolve());
+  });
+  const address = server.address();
+  const port = typeof address === "object" && address ? address.port : 0;
+  return {
+    url: `http://127.0.0.1:${port}`,
+    wsUrl: `ws://127.0.0.1:${port}/ws/chat`,
+    connections,
+    tasks,
+    close: async () => {
+      for (const socket of sockets) {
+        try {
+          socket.destroy();
+        } catch {
+          // Ignore destroy errors.
+        }
+      }
+      await new Promise<void>((resolve) => {
+        server.close(() => resolve());
+        if (typeof (server as any).closeAllConnections === "function") {
+          (server as any).closeAllConnections();
+        }
+      });
+    },
+  };
+}
+
+test("WsChatClient URL normalization accepts endpoints and HTTP(S) bases", () => {
+  assert.equal(
+    normalizeWsUrl("http://127.0.0.1:8080"),
+    "ws://127.0.0.1:8080/ws/chat",
+  );
+  assert.equal(
+    normalizeWsUrl("https://example.com/"),
+    "wss://example.com/ws/chat",
+  );
+  assert.equal(
+    normalizeWsUrl(" ws://127.0.0.1:8080/custom "),
+    "ws://127.0.0.1:8080/custom",
+  );
+  assert.equal(
+    normalizeWsUrl("wss://example.com/ws/chat"),
+    "wss://example.com/ws/chat",
+  );
+  assert.equal(
+    normalizeWsUrl("HTTP://127.0.0.1:8080"),
+    "ws://127.0.0.1:8080/ws/chat",
+  );
+  assert.equal(
+    normalizeWsUrl("http://127.0.0.1:8080/base"),
+    "ws://127.0.0.1:8080/base",
+  );
+  assert.equal(normalizeWsUrl("ws://[::1]:9000"), "ws://[::1]:9000/ws/chat");
+  assert.equal(
+    normalizeWsUrl("wss://[::1]:9000/custom/path"),
+    "wss://[::1]:9000/custom/path",
+  );
+});
+
+test("WsChatClient rejects invalid URLs, empty messages, and bad API keys before connecting", async () => {
+  for (const url of [
+    "",
+    "   ",
+    "ftp://127.0.0.1:1",
+    "ws://",
+    "wss://",
+    "ws:///path",
+    "wss:///path",
+    "ws://:8080",
+    "ws://127.0.0.1:0",
+    "ws://127.0.0.1:abc",
+    "ws://127.0.0.1:99999",
+    "ws://127.0.0.1:80/path?x=1",
+    "ws://127.0.0.1:80/path#frag",
+    "ws://user:pass@127.0.0.1:80",
+    "ws://127.0.0.1:80/a b",
+    "ws://127.0.0.1:80/\r\nX: y",
+    "ws://::1:80",
+    "ws://[::1",
+  ]) {
+    assert.throws(
+      () => normalizeWsUrl(url),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        return true;
+      },
+      `URL ${JSON.stringify(url)} should be rejected`,
+    );
+  }
+
+  const server = await startWsServer(async () => {});
+  try {
+    for (const url of ["ftp://127.0.0.1:1", "ws://", "ws://:8080", "ws://127.0.0.1:0"]) {
+      const client = new WsChatClient(url);
+      await assert.rejects(() => client.chat("hi"), SdkError);
+    }
+    const emptyClient = new WsChatClient(server.wsUrl);
+    await assert.rejects(() => emptyClient.chat([]), SdkError);
+    await assert.rejects(() => emptyClient.chat(""), SdkError);
+
+    for (const key of ["bad\nkey", "bad\rkey", "bad\0key", "bad\u0001key"]) {
+      const client = new WsChatClient(server.wsUrl, { apiKey: key });
+      await assert.rejects(
+        () => client.chat("hi"),
+        (error: any) => {
+          assert.ok(error instanceof SdkError);
+          assert.match(error.message, /control/i);
+          assert.equal(error.message.includes(key), false);
+          return true;
+        },
+      );
+    }
+    assert.equal(server.connections.length, 0);
+  } finally {
+    await server.close();
+  }
+});
+
+test("WsChatClient.chatStream sends auth upgrade, maps sampling options, handles ping/pong, and streams", async () => {
+  let captured: any = null;
+  let capturedPong: TestWsFrame | null = null;
+  const server = await startWsServer(async (req, peer) => {
+    const chatFrame = await peer.nextFrame(0);
+    const chat = JSON.parse(chatFrame.payload.toString("utf8"));
+    captured = {
+      path: req.url,
+      headers: req.headers,
+      frame: chatFrame,
+      body: chat,
+    };
+    const requestId = chat.request_id;
+    peer.sendJson({ type: "delta", request_id: "other-request", content: "ignored" });
+    peer.sendJson({ type: "delta", request_id: requestId, content: "Hel" });
+    peer.sendFrame(0x9, "keepalive");
+    capturedPong = await peer.nextFrame(1);
+    peer.sendJson({ type: "delta", request_id: requestId, content: "lo" });
+    peer.sendJson({ type: "done", request_id: requestId, finish_reason: "stop" });
+    await peer.waitClosed();
+  });
+
+  try {
+    const client = new WsChatClient(server.url, {
+      apiKey: "test-key",
+      model: "constructor-model",
+      timeoutMs: 5000,
+    });
+    const chunks: string[] = [];
+    const reply = await client.chatStream(
+      [
+        { role: "system", content: "be brief" },
+        { role: "user", content: "hi" },
+        { role: "assistant", content: "hello" },
+        { role: "tool", content: "result" },
+      ],
+      {
+        maxTokens: 11,
+        temperature: 0.3,
+        topP: 0.8,
+        topK: 17,
+        minP: 0.12,
+        repetitionPenalty: 1.25,
+        frequencyPenalty: 0.2,
+        presencePenalty: 0.35,
+        seed: 77,
+        stop: ["END"],
+        model: "options-model",
+      },
+      (delta) => chunks.push(delta),
+    );
+
+    assert.equal(captured.path, "/ws/chat");
+    assert.equal(captured.headers.authorization, "Bearer test-key");
+    assert.equal(String(captured.headers.upgrade).toLowerCase(), "websocket");
+    assert.equal(String(captured.headers.connection).toLowerCase(), "upgrade");
+    assert.equal(captured.headers["sec-websocket-version"], "13");
+    assert.equal(typeof captured.headers["sec-websocket-key"], "string");
+
+    assert.equal(captured.frame.opcode, 0x1);
+    assert.equal(captured.frame.fin, true);
+    assert.equal(captured.frame.masked, true);
+
+    const body = captured.body;
+    assert.equal(body.type, "chat");
+    assert.equal(typeof body.request_id, "string");
+    assert.ok(body.request_id.startsWith("sdk-ws-"));
+    assert.deepEqual(body.messages, [
+      { role: "system", content: "be brief" },
+      { role: "user", content: "hi" },
+      { role: "assistant", content: "hello" },
+      { role: "tool", content: "result" },
+    ]);
+    assert.equal(body.max_tokens, 11);
+    assert.equal(body.temperature, 0.3);
+    assert.equal(body.top_p, 0.8);
+    assert.equal(body.top_k, 17);
+    assert.equal(body.min_p, 0.12);
+    assert.equal(body.repetition_penalty, 1.25);
+    assert.equal(body.frequency_penalty, 0.2);
+    assert.equal(body.presence_penalty, 0.35);
+    assert.equal(body.seed, 77);
+    assert.deepEqual(body.stop, ["END"]);
+    assert.equal("model" in body, false);
+    for (const key of ["maxTokens", "topP", "topK", "minP", "repetitionPenalty", "frequencyPenalty", "presencePenalty"]) {
+      assert.equal(key in body, false);
+    }
+
+    assert.ok(capturedPong !== null);
+    assert.equal(capturedPong!.opcode, 0x0a);
+    assert.equal(capturedPong!.masked, true);
+    assert.equal(capturedPong!.payload.toString("utf8"), "keepalive");
+
+    assert.deepEqual(chunks, ["Hel", "lo"]);
+    assert.deepEqual(reply, {
+      text: "Hello",
+      model: "options-model",
+      promptTokens: 0,
+      completionTokens: 0,
+      finishReason: "stop",
+    });
+    await Promise.all(server.tasks);
+  } finally {
+    await server.close();
+  }
+});
+
+test("WsChatClient.chat uses defaults, omits unset sampling fields, and accepts a full ws URL", async () => {
+  let captured: any = null;
+  const server = await startWsServer(async (req, peer) => {
+    const frame = await peer.nextFrame(0);
+    const chat = JSON.parse(frame.payload.toString("utf8"));
+    captured = { path: req.url, headers: req.headers, body: chat };
+    peer.sendJson({ type: "delta", request_id: chat.request_id, content: "Hi" });
+    peer.sendJson({ type: "done", request_id: chat.request_id, finish_reason: "length" });
+    await peer.waitClosed();
+  });
+
+  try {
+    const client = new WsChatClient(server.wsUrl, { model: "ws-default" });
+    const reply = await client.chat("hey");
+
+    assert.equal(captured.path, "/ws/chat");
+    assert.equal(captured.headers.authorization, undefined);
+    assert.equal(captured.body.type, "chat");
+    assert.ok(captured.body.request_id.startsWith("sdk-ws-"));
+    assert.deepEqual(captured.body.messages, [{ role: "user", content: "hey" }]);
+    assert.equal(captured.body.max_tokens, 256);
+    assert.equal("model" in captured.body, false);
+    for (const key of [
+      "temperature",
+      "top_p",
+      "top_k",
+      "min_p",
+      "repetition_penalty",
+      "frequency_penalty",
+      "presence_penalty",
+      "seed",
+      "stop",
+    ]) {
+      assert.equal(key in captured.body, false);
+    }
+
+    assert.deepEqual(reply, {
+      text: "Hi",
+      model: "ws-default",
+      promptTokens: 0,
+      completionTokens: 0,
+      finishReason: "length",
+    });
+    await Promise.all(server.tasks);
+  } finally {
+    await server.close();
+  }
+});
+
+test("WsChatClient reassembles fragmented text frames and extended payload lengths", async () => {
+  const big = "x".repeat(200);
+  const server = await startWsServer(async (_req, peer) => {
+    const frame = await peer.nextFrame(0);
+    const chat = JSON.parse(frame.payload.toString("utf8"));
+    const payload = Buffer.from(
+      JSON.stringify({
+        type: "delta",
+        request_id: chat.request_id,
+        content: big,
+      }),
+      "utf8",
+    );
+    const split = 100;
+    peer.sendFrame(0x1, payload.subarray(0, split), false);
+    peer.sendFrame(0x0, payload.subarray(split), true);
+    peer.sendJson({ type: "done", request_id: chat.request_id, finish_reason: "stop" });
+    await peer.waitClosed();
+  });
+
+  try {
+    const client = new WsChatClient(server.wsUrl, { timeoutMs: 5000 });
+    const chunks: string[] = [];
+    const reply = await client.chatStream("fragment", {}, (delta) => chunks.push(delta));
+    assert.deepEqual(chunks, [big]);
+    assert.equal(reply.text, big);
+    assert.equal(reply.finishReason, "stop");
+    await Promise.all(server.tasks);
+  } finally {
+    await server.close();
+  }
+});
+
+test("WsChatClient surfaces server error and aborted frames as SdkError", async () => {
+  let errorServer = await startWsServer(async (_req, peer) => {
+    const frame = await peer.nextFrame(0);
+    const chat = JSON.parse(frame.payload.toString("utf8"));
+    peer.sendJson({
+      type: "error",
+      request_id: chat.request_id,
+      message: "invalid sampling super-secret-key",
+    });
+    await peer.waitClosed();
+  });
+  try {
+    const client = new WsChatClient(errorServer.wsUrl, { apiKey: "super-secret-key" });
+    await assert.rejects(
+      () => client.chat("hi"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /invalid sampling/);
+        assert.equal(error.message.includes("super-secret-key"), false);
+        return true;
+      },
+    );
+    await Promise.all(errorServer.tasks);
+  } finally {
+    await errorServer.close();
+  }
+
+  const abortedServer = await startWsServer(async (_req, peer) => {
+    const frame = await peer.nextFrame(0);
+    const chat = JSON.parse(frame.payload.toString("utf8"));
+    peer.sendJson({ type: "aborted", request_id: chat.request_id });
+    await peer.waitClosed();
+  });
+  try {
+    const client = new WsChatClient(abortedServer.wsUrl);
+    await assert.rejects(
+      () => client.chat("hi"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /generation aborted/);
+        return true;
+      },
+    );
+    await Promise.all(abortedServer.tasks);
+  } finally {
+    await abortedServer.close();
+  }
+});
+
+test("WsChatClient rejects malformed server frames and closed connections", async () => {
+  const malformedServer = await startWsServer(async (_req, peer) => {
+    await peer.nextFrame(0);
+    peer.sendFrame(0x1, "not-json");
+    await peer.waitClosed();
+  });
+  try {
+    const client = new WsChatClient(malformedServer.wsUrl);
+    await assert.rejects(
+      () => client.chat("hi"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /Malformed WebSocket server frame/);
+        return true;
+      },
+    );
+    await Promise.all(malformedServer.tasks);
+  } finally {
+    await malformedServer.close();
+  }
+
+  const closeFrameServer = await startWsServer(async (_req, peer) => {
+    await peer.nextFrame(0);
+    peer.sendFrame(0x8, Buffer.from([0x03, 0xe8]));
+    await peer.waitClosed();
+  });
+  try {
+    const client = new WsChatClient(closeFrameServer.wsUrl);
+    await assert.rejects(
+      () => client.chat("hi"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /closed/);
+        return true;
+      },
+    );
+    await Promise.all(closeFrameServer.tasks);
+  } finally {
+    await closeFrameServer.close();
+  }
+
+  const socketEndServer = await startWsServer(async (_req, peer) => {
+    await peer.nextFrame(0);
+    peer.socket.end();
+  });
+  try {
+    const client = new WsChatClient(socketEndServer.wsUrl);
+    await assert.rejects(
+      () => client.chat("hi"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /closed/);
+        return true;
+      },
+    );
+    await Promise.all(socketEndServer.tasks);
+  } finally {
+    await socketEndServer.close();
+  }
+});
+
+test("WsChatClient callback exceptions send abort and reject with SdkError", async () => {
+  let capturedAbort: any = null;
+  const server = await startWsServer(async (_req, peer) => {
+    const frame = await peer.nextFrame(0);
+    const chat = JSON.parse(frame.payload.toString("utf8"));
+    peer.sendJson({ type: "delta", request_id: chat.request_id, content: "first" });
+    const abortFrame = await peer.nextFrame(1);
+    capturedAbort = JSON.parse(abortFrame.payload.toString("utf8"));
+    await peer.waitClosed();
+  });
+
+  try {
+    const client = new WsChatClient(server.wsUrl, { timeoutMs: 5000 });
+    await assert.rejects(
+      () =>
+        client.chatStream("hi", {}, () => {
+          throw new Error("callback rejected delta");
+        }),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /callback rejected delta/);
+        return true;
+      },
+    );
+    await Promise.all(server.tasks);
+    assert.equal(capturedAbort.type, "abort");
+    assert.ok(typeof capturedAbort.request_id === "string");
+    assert.ok(capturedAbort.request_id.startsWith("sdk-ws-"));
+  } finally {
+    await server.close();
+  }
+});
+
+test("WsChatClient handshake failures surface SdkError without leaking API keys", async () => {
+  let capturedAuthorization: string | undefined;
+  const unauthorized = await startServer(async (req, res) => {
+    capturedAuthorization = req.headers.authorization;
+    res.statusCode = 401;
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        error: { message: "unauthorized handshake-secret-key" },
+      }),
+    );
+  });
+  try {
+    const client = new WsChatClient(unauthorized.url, {
+      apiKey: "handshake-secret-key",
+    });
+    await assert.rejects(
+      () => client.chat("hi"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.equal(error.status, 401);
+        assert.match(error.message, /unauthorized/);
+        assert.equal(error.message.includes("handshake-secret-key"), false);
+        return true;
+      },
+    );
+    assert.equal(capturedAuthorization, "Bearer handshake-secret-key");
+  } finally {
+    await unauthorized.close();
+  }
+
+  const badAcceptServer = createServer();
+  const badAcceptSockets = new Set<any>();
+  badAcceptServer.on("upgrade", (_req, socket) => {
+    badAcceptSockets.add(socket);
+    socket.on("error", () => {});
+    socket.write(
+      "HTTP/1.1 101 Switching Protocols\r\n" +
+        "Upgrade: websocket\r\n" +
+        "Connection: Upgrade\r\n" +
+        "Sec-WebSocket-Accept: invalid-accept\r\n\r\n",
+    );
+  });
+  await new Promise<void>((resolve, reject) => {
+    badAcceptServer.once("error", reject);
+    badAcceptServer.listen(0, "127.0.0.1", () => resolve());
+  });
+  const badAcceptAddress = badAcceptServer.address();
+  const badAcceptPort =
+    typeof badAcceptAddress === "object" && badAcceptAddress
+      ? badAcceptAddress.port
+      : 0;
+  try {
+    const client = new WsChatClient(`ws://127.0.0.1:${badAcceptPort}/ws/chat`);
+    await assert.rejects(
+      () => client.chat("hi"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /accept/i);
+        return true;
+      },
+    );
+  } finally {
+    for (const socket of badAcceptSockets) {
+      try {
+        socket.destroy();
+      } catch {
+        // Ignore cleanup errors.
+      }
+    }
+    await new Promise<void>((resolve) => badAcceptServer.close(() => resolve()));
+  }
+
+  const dead = await startServer(async () => {});
+  const deadUrl = dead.url;
+  await dead.close();
+  const refusedClient = new WsChatClient(deadUrl, { timeoutMs: 2000 });
+  await assert.rejects(
+    () => refusedClient.chat("hi"),
+    (error: any) => {
+      assert.ok(error instanceof SdkError);
+      assert.match(error.message, /connect|ECONNREFUSED|refused/i);
+      return true;
+    },
+  );
+});
+
+test("WsChatClient enforces read and handshake timeouts", async () => {
+  let server = await startWsServer(async (_req, peer) => {
+    await peer.nextFrame(0);
+    await peer.waitClosed();
+  });
+  try {
+    const client = new WsChatClient(server.wsUrl, { timeoutMs: 100 });
+    await assert.rejects(
+      () => client.chat("hi"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /timed out/i);
+        return true;
+      },
+    );
+    await Promise.allSettled(server.tasks);
+  } finally {
+    await server.close();
+  }
+
+  const hanging = await startServer(async () => {});
+  try {
+    const client = new WsChatClient(hanging.url, { timeoutMs: 100 });
+    await assert.rejects(
+      () => client.chat("hi"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /timed out connecting/i);
+        return true;
+      },
+    );
+  } finally {
+    await hanging.close();
+  }
 });

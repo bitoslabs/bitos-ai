@@ -3,6 +3,7 @@
 Thin, dependency-free TypeScript client for:
 
 - `bitos-ai-api` OpenAI-compatible HTTP/SSE endpoints (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`)
+- `bitos-ai-api` bidirectional WebSocket chat endpoint (`/ws/chat`) via `WsChatClient`
 - Compute marketplace HTTP endpoints (`/v1/marketplace/workers`, `/v1/marketplace/jobs`, `/v1/marketplace/escrow/deposit`, `/v1/marketplace/tick`)
 - BitOS Nostr NIP-90 DVM jobs (`kind: 5050` request, `7000` feedback, `6050` result) with an in-memory or WebSocket relay transport
 
@@ -103,6 +104,37 @@ const reply = await client.chat("Hi", {
   presencePenalty: 0.3,
 });
 ```
+
+## WebSocket chat client (`/ws/chat`)
+
+`WsChatClient` implements the `/ws/chat` protocol directly over Node's `node:http`/`node:https` upgrade support (a dependency-free RFC 6455 client) so it can send `Authorization: Bearer <key>` on the WebSocket upgrade request, which the global `WebSocket` API cannot do. It accepts full `ws://`/`wss://` endpoint URLs or `http://`/`https://` API base URLs (bases normalize to `/ws/chat`; paths are preserved).
+
+```ts
+import { WsChatClient } from "./bitos-ai.ts";
+
+const ws = new WsChatClient("http://127.0.0.1:8080", {
+  apiKey: process.env.BITOS_API_KEY,
+  model: "bitos-test",
+  timeoutMs: 60000,
+});
+
+const reply = await ws.chatStream(
+  [{ role: "user", content: "Hi over WebSocket" }],
+  { maxTokens: 64, temperature: 0.7, topP: 0.9, topK: 40, seed: 42 },
+  (delta) => process.stdout.write(delta),
+);
+console.log(reply.text, reply.finishReason);
+
+const simple = await ws.chat("One-shot reply");
+```
+
+| Option | Type | Notes |
+| --- | --- | --- |
+| `apiKey` | `string` | Sent as `Authorization: Bearer <key>` on the upgrade request; control characters are rejected. |
+| `model` | `string` | Label reported in `ChatReply.model` (defaults to `"default"`); the WS protocol has no model field. |
+| `timeoutMs` | `number` | Handshake and per-frame read timeout in milliseconds. Defaults to `60000`; `0` disables timeouts. |
+
+`ChatOptions` are mapped to snake_case fields in the `chat` frame: `max_tokens` (defaults to `256`), `temperature`, `top_p`, `top_k`, `min_p`, `repetition_penalty`, `frequency_penalty`, `presence_penalty`, `seed`, and `stop` (omitted when empty). The server's `delta`, `done`, `aborted`, `error`, and `pong` frames are handled; if the `onDelta` callback throws, the client sends an `abort` frame and closes the socket. All failures are thrown as `SdkError` (with `status` for rejected upgrade responses), and API keys are never logged or included in error messages.
 
 ## Nostr NIP-90 DVM client
 
