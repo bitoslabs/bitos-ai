@@ -87,6 +87,7 @@ class _MockApiServer:
 
             do_GET = _handle
             do_POST = _handle
+            do_DELETE = _handle
 
         self.httpd = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
         self.httpd.records = self.records  # type: ignore[attr-defined]
@@ -395,6 +396,273 @@ class HttpClientTests(unittest.TestCase):
         self.assertEqual(body["max_tokens"], 16)
         self.assertEqual(body["temperature"], 0.2)
         self.assertEqual(body["model"], "default-model")
+
+    def test_marketplace_lifecycle_refunds_tick_and_path_encoding(self) -> None:
+        profile: Dict[str, Any] = {
+            "worker_id": "worker-1",
+            "models": ["bitos-nano-test"],
+            "quantizations": ["q8"],
+            "vram_mb": 8192,
+            "ram_mb": 16384,
+            "compute_score": 80.0,
+            "latency_ms": 200.0,
+            "price_msats_per_1k_tokens": 100,
+            "payment_rails": ["Lightning"],
+            "status": "Available",
+            "updated_at_ms": 1000,
+            "reliability_bps": 9000,
+        }
+        assignment: Dict[str, Any] = {
+            "job_id": "job-1",
+            "worker_id": "worker-1",
+            "quoted_cost_msats": 200,
+            "payment_rail": "Lightning",
+            "estimated_latency_ms": 200.0,
+            "composite_score": 0.8,
+            "alternatives": [],
+        }
+        held_escrow: Dict[str, Any] = {
+            "job_id": "job-1",
+            "requester_id": "requester",
+            "worker_id": "worker-1",
+            "rail": "Lightning",
+            "locked_msats": 200,
+            "settled_msats": 0,
+            "state": "Held",
+            "created_at_ms": 1000,
+            "updated_at_ms": 1000,
+            "settlement_ref": None,
+        }
+        settlement: Dict[str, Any] = {
+            "job_id": "job-1",
+            "requester_id": "requester",
+            "worker_id": "worker-1",
+            "rail": "Lightning",
+            "settled_msats": 200,
+            "proof_reference": "zap-receipt-1",
+            "settled_at_ms": 1500,
+        }
+        refunded_escrow = dict(
+            held_escrow,
+            job_id="job-fail",
+            state="Refunded",
+            settlement_ref="refund:worker timeout",
+        )
+        jobs_calls = {"count": 0}
+
+        def workers_route(h: BaseHTTPRequestHandler, body: Any) -> None:
+            if h.command == "GET":
+                _send_json(h, 200, {"workers": [profile]})
+            else:
+                _send_json(h, 200, body)
+
+        def deregister_route(h: BaseHTTPRequestHandler, body: Any) -> None:
+            removed = dict(profile, worker_id="a/b c")
+            _send_json(h, 200, removed)
+
+        def jobs_route(h: BaseHTTPRequestHandler, body: Any) -> None:
+            if h.command == "POST":
+                _send_json(h, 200, {"assignment": assignment, "escrow": held_escrow})
+                return
+            jobs_calls["count"] += 1
+            if jobs_calls["count"] == 1:
+                _send_json(h, 200, {"active": [assignment], "settlements": []})
+            else:
+                _send_json(h, 200, {"active": [], "settlements": [settlement]})
+
+        def deposit_route(h: BaseHTTPRequestHandler, body: Any) -> None:
+            _send_json(h, 200, {"owner_id": body["owner_id"], "available_msats": 10000})
+
+        def tick_route(h: BaseHTTPRequestHandler, body: Any) -> None:
+            _send_json(
+                h,
+                200,
+                {"offline_workers": ["worker-1"], "refunded_escrows": [refunded_escrow]},
+            )
+
+        self.server.routes["/v1/marketplace/workers"] = workers_route
+        self.server.routes["/v1/marketplace/workers/a%2Fb%20c"] = deregister_route
+        self.server.routes["/v1/marketplace/jobs"] = jobs_route
+        self.server.routes["/v1/marketplace/jobs/job-1/complete"] = (
+            lambda h, b: _send_json(h, 200, settlement)
+        )
+        self.server.routes["/v1/marketplace/jobs/job-fail/fail"] = (
+            lambda h, b: _send_json(h, 200, dict(refunded_escrow, job_id="job-fail"))
+        )
+        self.server.routes["/v1/marketplace/jobs/job-cancel/cancel"] = (
+            lambda h, b: _send_json(
+                h, 200, dict(refunded_escrow, job_id="job-cancel", settlement_ref="refund:cancelled")
+            )
+        )
+        self.server.routes["/v1/marketplace/escrow/deposit"] = deposit_route
+        self.server.routes["/v1/marketplace/tick"] = tick_route
+
+        registered = self.client.marketplace_register_worker(profile)
+        self.assertEqual(registered, profile)
+        record = self.server.records[-1]
+        self.assertEqual(record["method"], "POST")
+        self.assertEqual(record["path"], "/v1/marketplace/workers")
+        self.assertEqual(record["headers"].get("authorization"), "Bearer test-key")
+        self.assertEqual(record["headers"].get("content-type"), "application/json")
+        self.assertEqual(record["body"], profile)
+
+        workers = self.client.marketplace_workers()
+        self.assertEqual(workers, [profile])
+        record = self.server.records[-1]
+        self.assertEqual(record["method"], "GET")
+        self.assertEqual(record["path"], "/v1/marketplace/workers")
+        self.assertEqual(record["headers"].get("authorization"), "Bearer test-key")
+
+        deposit_payload = {
+            "owner_id": "requester",
+            "rail": "Lightning",
+            "amount_msats": 10000,
+            "now_ms": 900,
+        }
+        deposit = self.client.marketplace_deposit(deposit_payload)
+        self.assertEqual(deposit, {"owner_id": "requester", "available_msats": 10000})
+        record = self.server.records[-1]
+        self.assertEqual(record["path"], "/v1/marketplace/escrow/deposit")
+        self.assertEqual(record["body"], deposit_payload)
+
+        job_request: Dict[str, Any] = {
+            "job_id": "job-1",
+            "requester_id": "requester",
+            "requirements": {
+                "model": "bitos-nano-test",
+                "quantization": "q8",
+                "min_vram_mb": 4096,
+                "max_latency_ms": 1000,
+                "max_price_msats_per_1k_tokens": 200,
+                "min_compute_score": 20.0,
+            },
+            "tokens": {"input_tokens": 1000, "max_output_tokens": 1000},
+            "max_budget_msats": 1000,
+            "payment_rail": "Lightning",
+            "max_wait_ms": 5000,
+            "created_at_ms": 500,
+        }
+        receipt = self.client.marketplace_submit_job(job_request, now_ms=1000)
+        self.assertEqual(receipt, {"assignment": assignment, "escrow": held_escrow})
+        record = self.server.records[-1]
+        self.assertEqual(record["method"], "POST")
+        self.assertEqual(record["path"], "/v1/marketplace/jobs")
+        expected_body = dict(job_request, now_ms=1000)
+        self.assertEqual(record["body"], expected_body)
+        self.assertNotIn("request", record["body"])
+        self.assertEqual(record["body"]["requirements"]["min_vram_mb"], 4096)
+        # The caller's request dict must not be mutated.
+        self.assertNotIn("now_ms", job_request)
+
+        self.client.marketplace_submit_job(job_request)
+        record = self.server.records[-1]
+        self.assertNotIn("now_ms", record["body"])
+
+        jobs = self.client.marketplace_jobs()
+        self.assertEqual(jobs, {"active": [assignment], "settlements": []})
+        record = self.server.records[-1]
+        self.assertEqual(record["method"], "GET")
+        self.assertEqual(record["path"], "/v1/marketplace/jobs")
+
+        complete_payload = {
+            "actual_cost_msats": 200,
+            "actual_latency_ms": 150.0,
+            "settlement_ref": "zap-receipt-1",
+            "now_ms": 1500,
+        }
+        completed = self.client.marketplace_complete_job("job-1", complete_payload)
+        self.assertEqual(completed, settlement)
+        record = self.server.records[-1]
+        self.assertEqual(record["method"], "POST")
+        self.assertEqual(record["path"], "/v1/marketplace/jobs/job-1/complete")
+        self.assertEqual(record["body"], complete_payload)
+
+        jobs = self.client.marketplace_jobs()
+        self.assertEqual(jobs, {"active": [], "settlements": [settlement]})
+
+        fail_payload = {
+            "reason": "worker timeout",
+            "actual_latency_ms": 300.0,
+            "now_ms": 100,
+        }
+        failed = self.client.marketplace_fail_job("job-fail", fail_payload)
+        self.assertEqual(failed["state"], "Refunded")
+        record = self.server.records[-1]
+        self.assertEqual(record["path"], "/v1/marketplace/jobs/job-fail/fail")
+        self.assertEqual(record["body"], fail_payload)
+
+        cancelled = self.client.marketplace_cancel_job("job-cancel")
+        self.assertEqual(cancelled["state"], "Refunded")
+        record = self.server.records[-1]
+        self.assertEqual(record["path"], "/v1/marketplace/jobs/job-cancel/cancel")
+        self.assertEqual(record["body"], {})
+        self.assertEqual(record["headers"].get("content-type"), "application/json")
+
+        self.client.marketplace_cancel_job("job-cancel", now_ms=300)
+        record = self.server.records[-1]
+        self.assertEqual(record["body"], {"now_ms": 300})
+
+        tick = self.client.marketplace_tick(
+            {
+                "heartbeat_timeout_ms": 1000,
+                "escrow_timeout_ms": 2000,
+                "now_ms": 5000,
+            }
+        )
+        self.assertEqual(
+            tick,
+            {"offline_workers": ["worker-1"], "refunded_escrows": [refunded_escrow]},
+        )
+        record = self.server.records[-1]
+        self.assertEqual(record["path"], "/v1/marketplace/tick")
+        self.assertEqual(
+            record["body"],
+            {
+                "heartbeat_timeout_ms": 1000,
+                "escrow_timeout_ms": 2000,
+                "now_ms": 5000,
+            },
+        )
+
+        removed = self.client.marketplace_deregister_worker("a/b c")
+        self.assertEqual(removed["worker_id"], "a/b c")
+        record = self.server.records[-1]
+        self.assertEqual(record["method"], "DELETE")
+        self.assertEqual(record["path"], "/v1/marketplace/workers/a%2Fb%20c")
+        self.assertEqual(record["headers"].get("authorization"), "Bearer test-key")
+
+        for recorded in self.server.records:
+            self.assertEqual(recorded["headers"].get("authorization"), "Bearer test-key")
+
+    def test_marketplace_rejects_empty_ids_and_maps_api_errors(self) -> None:
+        before = len(self.server.records)
+        with self.assertRaises(SdkError):
+            self.client.marketplace_deregister_worker("")
+        with self.assertRaises(SdkError):
+            self.client.marketplace_deregister_worker("   ")
+        with self.assertRaises(SdkError):
+            self.client.marketplace_complete_job("", {"actual_cost_msats": 1})
+        with self.assertRaises(SdkError):
+            self.client.marketplace_fail_job(" ", {"reason": "nope"})
+        with self.assertRaises(SdkError):
+            self.client.marketplace_cancel_job("")
+        with self.assertRaises(SdkError):
+            self.client.marketplace_register_worker([])  # type: ignore[arg-type]
+        self.assertEqual(len(self.server.records), before)
+
+        self.server.routes["/v1/marketplace/workers/missing"] = lambda h, b: _send_json(
+            h, 404, {"error": {"message": "worker `missing` is not registered"}}
+        )
+        with self.assertRaises(SdkError) as ctx:
+            self.client.marketplace_deregister_worker("missing")
+        self.assertEqual(ctx.exception.status, 404)
+        self.assertEqual(
+            ctx.exception.message, "worker `missing` is not registered"
+        )
+        self.assertEqual(len(self.server.records), before + 1)
+        record = self.server.records[-1]
+        self.assertEqual(record["method"], "DELETE")
+        self.assertEqual(record["path"], "/v1/marketplace/workers/missing")
 
 
 class NostrTests(unittest.TestCase):

@@ -3,6 +3,7 @@
 Thin, dependency-free TypeScript client for:
 
 - `bitos-ai-api` OpenAI-compatible HTTP/SSE endpoints (`/health`, `/v1/models`, `/v1/completions`, `/v1/chat/completions`)
+- Compute marketplace HTTP endpoints (`/v1/marketplace/workers`, `/v1/marketplace/jobs`, `/v1/marketplace/escrow/deposit`, `/v1/marketplace/tick`)
 - BitOS Nostr NIP-90 DVM jobs (`kind: 5050` request, `7000` feedback, `6050` result) with an in-memory or WebSocket relay transport
 
 Requires Node.js 24+ (native `.ts` type stripping). No install step or npm dependencies.
@@ -16,6 +17,59 @@ const reply = await client.chat([{ role: "user", content: "Hi!" }]);
 const stream = await client.streamChat("Tell me a story", {}, (delta) => process.stdout.write(delta));
 console.log(reply.text, stream.finishReason, await client.health(), await client.models());
 ```
+
+## Compute marketplace
+
+```ts
+import { BitosClient } from "./bitos-ai.ts";
+const client = new BitosClient("http://127.0.0.1:8080", "api-key");
+
+const worker = {
+  worker_id: "worker-1",
+  models: ["bitos-test"],
+  quantizations: ["q8"],
+  vram_mb: 8192,
+  ram_mb: 16384,
+  compute_score: 80,
+  latency_ms: 200,
+  price_msats_per_1k_tokens: 100,
+  payment_rails: ["Lightning" as const],
+  status: "Available" as const,
+  updated_at_ms: 1000,
+  reliability_bps: 9000,
+};
+await client.marketplaceRegisterWorker(worker);
+console.log(await client.marketplaceWorkers());
+
+await client.marketplaceDeposit({
+  owner_id: "requester",
+  rail: "Lightning",
+  amount_msats: 10000,
+});
+const receipt = await client.marketplaceSubmitJob(
+  {
+    job_id: "job-1",
+    requester_id: "requester",
+    requirements: { model: "bitos-test", quantization: "q8", min_vram_mb: 4096 },
+    tokens: { input_tokens: 1000, max_output_tokens: 1000 },
+    max_budget_msats: 1000,
+    payment_rail: "Lightning",
+    created_at_ms: 500,
+  },
+  1000, // optional now_ms
+);
+console.log(receipt.assignment, receipt.escrow);
+
+await client.marketplaceCompleteJob("job-1", {
+  actual_cost_msats: 200,
+  actual_latency_ms: 150,
+  settlement_ref: "zap-receipt-1",
+});
+console.log(await client.marketplaceJobs());
+await client.marketplaceDeregisterWorker("worker-1");
+```
+
+The other helpers are `marketplaceFailJob`, `marketplaceCancelJob`, and `marketplaceTick`. Request bodies use the API's snake_case wire fields; `now_ms` is omitted when not provided. Worker and job path ids are percent-encoded, and empty ids throw `SdkError` before any request is sent. Errors from the API surface as `SdkError` with `status`.
 
 ## Nostr NIP-90 DVM client
 

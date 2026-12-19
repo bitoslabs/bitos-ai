@@ -106,6 +106,8 @@ The API server exposes the in-memory compute marketplace coordinator under the s
 
 Request bodies accept an optional `now_ms` logical timestamp on mutation endpoints for deterministic testing/time-travel; otherwise wall-clock milliseconds are used.
 
+Typed clients cover the full endpoint set: Rust SDK `ServerClient::marketplace_*`, TypeScript `BitosClient.marketplace*`, and Python `BitosClient.marketplace_*` (workers, jobs, escrow deposit, complete/fail/cancel, tick). All honor the client's configured base URL, Bearer API key, and HTTPS settings.
+
 ---
 
 ## 4. Runtime Modes
@@ -115,7 +117,7 @@ Request bodies accept an optional `now_ms` logical timestamp on mutation endpoin
 3. **Nostr DVM & Marketplace Mode:** `bitos-ai nostr dvm` serves NIP-44 encrypted AI jobs on Nostr with optional Lightning Zaps / Cashu payments.
 4. **Hybrid Edge + Cloud/Nostr Mode:** Local `Nano` draft model on Raspberry Pi/laptop paired with a remote target model via speculative decoding.
 5. **Distributed Cluster Mode:** Multi-device LAN (`mDNS`) or Internet (`Nostr + QUIC iroh + Blossom`) clusters for Pipeline Parallelism, DiLoCo training, and volunteer idle-compute pools.
-6. **AI Agent Mode:** `bitos-ai agent` runs autonomous multi-step tool workflows on top of local or decentralized models.
+6. **AI Agent Mode:** `bitos-ai agent` runs autonomous multi-step tool workflows on top of local or decentralized models. The sandboxed `web` tool performs allowlisted `http://` and `https://` GET fetches (TLS via rustls + webpki roots).
 7. **Model & Dataset Hub Mode:** `bitos-ai hub` publishes artifact files to Blossom (`http://` or `https://` with rustls/webpki roots), indexes signed kind `31995` manifests on Nostr relays, and searches, pulls, and SHA-256-verifies community models, datasets, tokenizers, and LoRA adapters by ID, `id@version`, or file hash. Pull validates manifest filenames as single safe path components before writing anything.
 
-> **HTTPS endpoints:** Remote HTTP client modes (`chat --mode remote`, `agent --mode remote`), the Rust SDK `ServerClient`, and `HttpBlossomTransport` accept both `http://` and `https://` URLs (TLS 1.2/1.3 via rustls + webpki roots). The SDK and Blossom transport also expose `with_tls_root_cert(...)` for private/self-hosted CAs.
+> **HTTPS endpoints:** Remote HTTP clients (`chat --mode remote`, `agent --mode remote`), the sandboxed agent `web` tool, the Rust SDK `ServerClient`, and `HttpBlossomTransport` accept both `http://` and `https://` URLs (TLS 1.2/1.3 via rustls + webpki roots). `ServerClient`, `HttpBlossomTransport`, `RemoteChatBackend`, and `WebTool` expose `with_tls_root_cert(...)` for private/self-hosted CAs.

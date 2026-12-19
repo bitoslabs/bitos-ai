@@ -40,6 +40,138 @@ export interface ServerHealth {
   version: string;
 }
 
+export type PaymentRail = "Lightning" | { Cashu: { mint_url: string } };
+
+export type WorkerStatus = "Available" | "Busy" | "Paused" | "Offline";
+
+export type EscrowState = "Held" | "Released" | "Refunded";
+
+export interface TokenEstimate {
+  input_tokens: number;
+  max_output_tokens: number;
+}
+
+export interface JobRequirements {
+  model: string;
+  quantization?: string | null;
+  min_vram_mb: number;
+  max_latency_ms?: number | null;
+  max_price_msats_per_1k_tokens?: number | null;
+  min_compute_score?: number | null;
+}
+
+export interface WorkerProfile {
+  worker_id: string;
+  models: string[];
+  quantizations: string[];
+  vram_mb: number;
+  ram_mb: number;
+  compute_score: number;
+  latency_ms: number;
+  price_msats_per_1k_tokens: number;
+  payment_rails: PaymentRail[];
+  status: WorkerStatus;
+  updated_at_ms: number;
+  reliability_bps: number;
+}
+
+export interface MarketplaceJobRequest {
+  job_id: string;
+  requester_id: string;
+  requirements: JobRequirements;
+  tokens: TokenEstimate;
+  max_budget_msats: number;
+  payment_rail: PaymentRail;
+  max_wait_ms?: number | null;
+  created_at_ms: number;
+}
+
+export interface WorkerQuote {
+  worker_id: string;
+  estimated_cost_msats: number;
+  estimated_latency_ms: number;
+  composite_score: number;
+}
+
+export interface JobAssignment {
+  job_id: string;
+  worker_id: string;
+  quoted_cost_msats: number;
+  payment_rail: PaymentRail;
+  estimated_latency_ms: number;
+  composite_score: number;
+  alternatives: WorkerQuote[];
+}
+
+export interface EscrowEntry {
+  job_id: string;
+  requester_id: string;
+  worker_id: string;
+  rail: PaymentRail;
+  locked_msats: number;
+  settled_msats: number;
+  state: EscrowState;
+  created_at_ms: number;
+  updated_at_ms: number;
+  settlement_ref: string | null;
+}
+
+export interface SettlementRecord {
+  job_id: string;
+  requester_id: string;
+  worker_id: string;
+  rail: PaymentRail;
+  settled_msats: number;
+  proof_reference: string;
+  settled_at_ms: number;
+}
+
+export interface MarketplaceJobs {
+  active: JobAssignment[];
+  settlements: SettlementRecord[];
+}
+
+export interface MarketplaceJobReceipt {
+  assignment: JobAssignment;
+  escrow: EscrowEntry;
+}
+
+export interface MarketplaceDeposit {
+  owner_id: string;
+  available_msats: number;
+}
+
+export interface MarketplaceTick {
+  offline_workers: string[];
+  refunded_escrows: EscrowEntry[];
+}
+
+export interface MarketplaceCompleteJobPayload {
+  actual_cost_msats: number;
+  actual_latency_ms: number;
+  settlement_ref: string;
+  now_ms?: number;
+}
+
+export interface MarketplaceFailJobPayload {
+  reason: string;
+  actual_latency_ms?: number;
+  now_ms?: number;
+}
+
+export interface MarketplaceDepositRequest {
+  owner_id: string;
+  rail: PaymentRail;
+  amount_msats: number;
+  now_ms?: number;
+}
+
+export interface MarketplaceTickRequest {
+  heartbeat_timeout_ms: number;
+  escrow_timeout_ms: number;
+  now_ms?: number;
+}
+
 export class SdkError extends Error {
   status: number | undefined;
 
@@ -80,6 +212,13 @@ function normalizeChatMessages(messages: ChatMessage[] | string): ChatMessage[] 
     normalized.push({ role: message.role, content: message.content });
   }
   return normalized;
+}
+
+function encodePathId(value: string, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new SdkError(`${label} must not be empty`);
+  }
+  return encodeURIComponent(value);
 }
 
 export class BitosClient {
@@ -247,6 +386,180 @@ export class BitosClient {
       ids.push((item as Record<string, unknown>).id as string);
     }
     return ids;
+  }
+
+  async marketplaceWorkers(): Promise<WorkerProfile[]> {
+    const response = await this.request("/v1/marketplace/workers", {
+      method: "GET",
+      headers: this.buildHeaders({ Accept: "application/json" }),
+    });
+    const data = await this.readJson(response, "marketplace workers");
+    if (!Array.isArray(data.workers)) {
+      throw new SdkError("Malformed marketplace workers response");
+    }
+    return data.workers as WorkerProfile[];
+  }
+
+  async marketplaceRegisterWorker(profile: WorkerProfile): Promise<WorkerProfile> {
+    const response = await this.request("/v1/marketplace/workers", {
+      method: "POST",
+      headers: this.buildHeaders({
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: JSON.stringify(profile),
+    });
+    return (await this.readJson(
+      response,
+      "marketplace worker registration",
+    )) as unknown as WorkerProfile;
+  }
+
+  async marketplaceDeregisterWorker(workerId: string): Promise<WorkerProfile> {
+    const encoded = encodePathId(workerId, "workerId");
+    const response = await this.request(`/v1/marketplace/workers/${encoded}`, {
+      method: "DELETE",
+      headers: this.buildHeaders({ Accept: "application/json" }),
+    });
+    return (await this.readJson(
+      response,
+      "marketplace worker deregistration",
+    )) as unknown as WorkerProfile;
+  }
+
+  async marketplaceJobs(): Promise<MarketplaceJobs> {
+    const response = await this.request("/v1/marketplace/jobs", {
+      method: "GET",
+      headers: this.buildHeaders({ Accept: "application/json" }),
+    });
+    const data = await this.readJson(response, "marketplace jobs");
+    if (!Array.isArray(data.active) || !Array.isArray(data.settlements)) {
+      throw new SdkError("Malformed marketplace jobs response");
+    }
+    return {
+      active: data.active as JobAssignment[],
+      settlements: data.settlements as SettlementRecord[],
+    };
+  }
+
+  async marketplaceSubmitJob(
+    request: MarketplaceJobRequest,
+    nowMs?: number,
+  ): Promise<MarketplaceJobReceipt> {
+    const body: Record<string, unknown> = { ...request };
+    if (nowMs !== undefined) {
+      body.now_ms = nowMs;
+    }
+    const response = await this.request("/v1/marketplace/jobs", {
+      method: "POST",
+      headers: this.buildHeaders({
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: JSON.stringify(body),
+    });
+    return (await this.readJson(
+      response,
+      "marketplace job submission",
+    )) as unknown as MarketplaceJobReceipt;
+  }
+
+  async marketplaceCompleteJob(
+    jobId: string,
+    payload: MarketplaceCompleteJobPayload,
+  ): Promise<SettlementRecord> {
+    const encoded = encodePathId(jobId, "jobId");
+    const response = await this.request(
+      `/v1/marketplace/jobs/${encoded}/complete`,
+      {
+        method: "POST",
+        headers: this.buildHeaders({
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        }),
+        body: JSON.stringify(payload),
+      },
+    );
+    return (await this.readJson(
+      response,
+      "marketplace job completion",
+    )) as unknown as SettlementRecord;
+  }
+
+  async marketplaceFailJob(
+    jobId: string,
+    payload: MarketplaceFailJobPayload,
+  ): Promise<EscrowEntry> {
+    const encoded = encodePathId(jobId, "jobId");
+    const response = await this.request(`/v1/marketplace/jobs/${encoded}/fail`, {
+      method: "POST",
+      headers: this.buildHeaders({
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: JSON.stringify(payload),
+    });
+    return (await this.readJson(
+      response,
+      "marketplace job failure",
+    )) as unknown as EscrowEntry;
+  }
+
+  async marketplaceCancelJob(jobId: string, nowMs?: number): Promise<EscrowEntry> {
+    const encoded = encodePathId(jobId, "jobId");
+    const body: Record<string, unknown> = {};
+    if (nowMs !== undefined) {
+      body.now_ms = nowMs;
+    }
+    const response = await this.request(
+      `/v1/marketplace/jobs/${encoded}/cancel`,
+      {
+        method: "POST",
+        headers: this.buildHeaders({
+          "Content-Type": "application/json",
+          Accept: "application/json",
+        }),
+        body: JSON.stringify(body),
+      },
+    );
+    return (await this.readJson(
+      response,
+      "marketplace job cancellation",
+    )) as unknown as EscrowEntry;
+  }
+
+  async marketplaceDeposit(
+    payload: MarketplaceDepositRequest,
+  ): Promise<MarketplaceDeposit> {
+    const response = await this.request("/v1/marketplace/escrow/deposit", {
+      method: "POST",
+      headers: this.buildHeaders({
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: JSON.stringify(payload),
+    });
+    return (await this.readJson(
+      response,
+      "marketplace escrow deposit",
+    )) as unknown as MarketplaceDeposit;
+  }
+
+  async marketplaceTick(
+    payload: MarketplaceTickRequest,
+  ): Promise<MarketplaceTick> {
+    const response = await this.request("/v1/marketplace/tick", {
+      method: "POST",
+      headers: this.buildHeaders({
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: JSON.stringify(payload),
+    });
+    return (await this.readJson(
+      response,
+      "marketplace tick",
+    )) as unknown as MarketplaceTick;
   }
 
   async chat(messages: ChatMessage[] | string, options?: ChatOptions): Promise<ChatReply> {

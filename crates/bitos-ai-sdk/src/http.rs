@@ -183,7 +183,7 @@ impl ServerClient {
     }
 
     /// Validate and send one HTTP request, returning the body for 2xx responses.
-    fn send_request(
+    pub(crate) fn send_request(
         &self,
         method: &str,
         path: &str,

@@ -9,7 +9,7 @@ repository.workspace = true
 bitos-ai-model.workspace = true
 bitos-ai-tokenizer.workspace = true
 bitos-ai-infer.workspace = true
-bitos-ai-net.workspace = true
+bitos-ai-net = { workspace = true, features = ["nostr"] }
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true

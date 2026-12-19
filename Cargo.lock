@@ -246,6 +246,7 @@ dependencies = [
  "bitos-ai-tokenizer",
  "bitos-ai-train",
  "clap",
+ "rustls",
  "serde",
  "serde_json",
  "tokio",
@@ -253,6 +254,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -282,10 +284,12 @@ dependencies = [
  "bitos-ai-quant",
  "bitos-ai-tokenizer",
  "futures-util",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
  "tokio",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]

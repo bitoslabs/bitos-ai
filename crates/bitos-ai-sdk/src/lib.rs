@@ -32,6 +32,7 @@
 pub mod error;
 pub mod http;
 pub mod local;
+pub mod marketplace;
 pub mod nostr;
 pub mod types;
 
@@ -39,6 +40,11 @@ pub use bitos_ai_net::nostr::{InMemoryRelayBus, NostrKeypair, RelayPool, RelayTr
 pub use error::{SdkError, SdkResult};
 pub use http::ServerClient;
 pub use local::LocalClient;
+pub use marketplace::{
+    EscrowEntry, EscrowState, JobAssignment, JobRequirements, MarketplaceDeposit,
+    MarketplaceJobReceipt, MarketplaceJobRequest, MarketplaceJobs, MarketplaceTick, PaymentRail,
+    SettlementRecord, TokenEstimate, WorkerProfile, WorkerStatus,
+};
 pub use nostr::{DEFAULT_NOSTR_MAX_POLLS, DEFAULT_NOSTR_POLL_DELAY_MS, NostrClient};
 pub use types::{
     ChatMessage, ChatReply, ChatRole, CompletionReply, InferenceBackend, SamplingConfig,

@@ -3,16 +3,19 @@
 //! Provides three [`AgentTool`] implementations:
 //! - [`FileTool`]: sandboxed file read/write/append/list/exists/delete operations.
 //! - [`ShellTool`]: sandboxed direct program execution without shell interpolation.
-//! - [`WebTool`]: sandboxed plain-HTTP GET fetches.
+//! - [`WebTool`]: sandboxed HTTP/HTTPS GET fetches.
 //!
 //! Every operation delegates permission and path/policy checks to [`SandboxPolicy`].
 
 use std::fs::{self, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, Read, Write};
 use std::net::TcpStream;
 use std::process::{Command, Stdio};
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::Value;
 
 use crate::agent::sandbox::{SandboxPolicy, ToolPermission};
@@ -297,23 +300,64 @@ impl AgentTool for ShellTool {
 // WebTool
 // ---------------------------------------------------------------------------
 
-/// Sandboxed HTTP GET fetch tool (name `"web"`).
+/// Sandboxed HTTP/HTTPS GET fetch tool (name `"web"`).
 #[derive(Debug, Clone, Default)]
-pub struct WebTool;
+pub struct WebTool {
+    tls_root_certs: Vec<Vec<u8>>,
+}
 
 impl WebTool {
     /// Create a new [`WebTool`].
     #[must_use]
     pub const fn new() -> Self {
-        Self
+        Self {
+            tls_root_certs: Vec::new(),
+        }
+    }
+
+    /// Add a DER-encoded root certificate trusted for `https://` requests.
+    ///
+    /// May be called more than once to trust additional roots (for example a
+    /// private CA). Certificate bytes are validated when an `https://`
+    /// connection is established; invalid certificate data causes the request
+    /// to fail with an [`InferError::Agent`] error.
+    #[must_use]
+    pub fn with_tls_root_cert(mut self, cert_der: impl Into<Vec<u8>>) -> Self {
+        self.tls_root_certs.push(cert_der.into());
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HttpScheme {
+    Http,
+    Https,
+}
+
+impl HttpScheme {
+    const fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
     }
 }
 
 struct HttpTarget {
+    scheme: HttpScheme,
     host: String,
     port: u16,
-    authority: String,
     path: String,
+}
+
+impl HttpTarget {
+    fn host_header(&self) -> String {
+        if self.port == self.scheme.default_port() {
+            self.host.clone()
+        } else {
+            format!("{}:{}", self.host, self.port)
+        }
+    }
 }
 
 fn parse_http_url(url: &str) -> InferResult<HttpTarget> {
@@ -326,21 +370,31 @@ fn parse_http_url(url: &str) -> InferResult<HttpTarget> {
             "`url` must not contain control characters".into(),
         ));
     }
-    if url
+
+    let bytes = url.as_bytes();
+    let (scheme, rest) = if bytes
         .get(..8)
-        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("https://"))
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"https://"))
     {
-        return Err(InferError::Agent(format!(
-            "HTTPS is not supported by the web tool; use an http:// URL: `{url}`"
-        )));
-    }
-    let Some(rest) = url.strip_prefix("http://") else {
-        return Err(InferError::Agent(format!(
-            "invalid URL `{url}`: only http:// URLs are supported"
-        )));
+        (HttpScheme::Https, &url[8..])
+    } else if bytes
+        .get(..7)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case(b"http://"))
+    {
+        (HttpScheme::Http, &url[7..])
+    } else {
+        return Err(InferError::Agent(
+            "invalid URL: scheme must be http:// or https://".into(),
+        ));
     };
 
-    let (authority, path) = match rest.find(['/', '?', '#']) {
+    if rest.contains('#') {
+        return Err(InferError::Agent(
+            "URL must not contain a fragment (`#`)".into(),
+        ));
+    }
+
+    let (authority, path) = match rest.find(['/', '?']) {
         Some(index) => {
             let tail = &rest[index..];
             let path = if tail.starts_with('/') {
@@ -354,47 +408,163 @@ fn parse_http_url(url: &str) -> InferResult<HttpTarget> {
     };
 
     if authority.is_empty() {
-        return Err(InferError::Agent(format!("URL `{url}` is missing a host")));
+        return Err(InferError::Agent("URL is missing a host".into()));
     }
     if authority.contains('@') {
-        return Err(InferError::Agent(format!(
-            "URL `{url}` must not contain userinfo (`@`)"
-        )));
+        return Err(InferError::Agent(
+            "URL must not contain userinfo (`@`)".into(),
+        ));
     }
     if authority.chars().any(char::is_whitespace) {
-        return Err(InferError::Agent(format!(
-            "URL `{url}` contains whitespace in its host"
-        )));
+        return Err(InferError::Agent(
+            "URL contains whitespace in its host".into(),
+        ));
     }
 
     let (host, port) = if let Some((host_part, port_part)) = authority.rsplit_once(':') {
         if host_part.is_empty() {
-            return Err(InferError::Agent(format!("URL `{url}` is missing a host")));
+            return Err(InferError::Agent("URL is missing a host".into()));
         }
         let port = port_part
             .parse::<u16>()
-            .map_err(|_| InferError::Agent(format!("invalid port `{port_part}` in URL `{url}`")))?;
+            .map_err(|_| InferError::Agent(format!("invalid port `{port_part}` in URL")))?;
         (host_part, port)
     } else {
-        (authority, 80u16)
+        (authority, scheme.default_port())
     };
     if host.is_empty() {
-        return Err(InferError::Agent(format!("URL `{url}` is missing a host")));
+        return Err(InferError::Agent("URL is missing a host".into()));
     }
 
     Ok(HttpTarget {
+        scheme,
         host: host.to_owned(),
         port,
-        authority: authority.to_owned(),
         path,
     })
+}
+
+enum HttpStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+/// Build the ring-backed TLS crypto provider used for HTTPS requests.
+///
+/// rustls 0.23.48 deprecates the ring default provider because it lacks
+/// post-quantum key exchange; ring is the provider this crate is built against.
+#[allow(deprecated)]
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+fn connect_tls(
+    target: &HttpTarget,
+    mut stream: TcpStream,
+    tls_root_certs: &[Vec<u8>],
+) -> InferResult<HttpStream> {
+    let mut root_store = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    for (index, der) in tls_root_certs.iter().enumerate() {
+        let cert = CertificateDer::from(der.clone());
+        root_store.add(cert).map_err(|err| {
+            InferError::Agent(format!(
+                "invalid custom TLS root certificate #{}: {err}",
+                index + 1
+            ))
+        })?;
+    }
+
+    let config = ClientConfig::builder_with_provider(tls_crypto_provider())
+        .with_safe_default_protocol_versions()
+        .map_err(|err| InferError::Agent(format!("failed to configure TLS versions: {err}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let server_name = ServerName::try_from(target.host.clone()).map_err(|err| {
+        InferError::Agent(format!("invalid TLS server name `{}`: {err}", target.host))
+    })?;
+    let mut connection = ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|err| InferError::Agent(format!("failed to create TLS connection: {err}")))?;
+    while connection.is_handshaking() {
+        connection.complete_io(&mut stream).map_err(|err| {
+            InferError::Agent(format!(
+                "TLS handshake with {}:{} failed: {err}",
+                target.host, target.port
+            ))
+        })?;
+    }
+    Ok(HttpStream::Tls(Box::new(StreamOwned::new(
+        connection, stream,
+    ))))
+}
+
+fn connect(target: &HttpTarget, tls_root_certs: &[Vec<u8>]) -> InferResult<HttpStream> {
+    let host = target.host.as_str();
+    let port = target.port;
+    let stream = TcpStream::connect((host, port))
+        .map_err(|err| InferError::Agent(format!("failed to connect to {host}:{port}: {err}")))?;
+    let timeout = Duration::from_secs(5);
+    stream
+        .set_read_timeout(Some(timeout))
+        .map_err(|err| InferError::Agent(format!("failed to set read timeout: {err}")))?;
+    stream
+        .set_write_timeout(Some(timeout))
+        .map_err(|err| InferError::Agent(format!("failed to set write timeout: {err}")))?;
+
+    match target.scheme {
+        HttpScheme::Http => Ok(HttpStream::Plain(stream)),
+        HttpScheme::Https => connect_tls(target, stream, tls_root_certs),
+    }
+}
+
+fn send_http_request(stream: &mut HttpStream, target: &HttpTarget) -> InferResult<()> {
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: bitos-ai-agent\r\nAccept: */*\r\nConnection: close\r\n\r\n",
+        target.path,
+        target.host_header()
+    );
+    stream
+        .write_all(request.as_bytes())
+        .and_then(|()| stream.flush())
+        .map_err(|err| {
+            InferError::Agent(format!(
+                "failed to send HTTP request to {}:{}: {err}",
+                target.host, target.port
+            ))
+        })
 }
 
 impl AgentTool for WebTool {
     fn definition(&self) -> ToolDefinition {
         ToolDefinition {
             name: "web".into(),
-            description: "Fetch a plain HTTP (http://) URL with an allowlisted host via GET and return the response body.".into(),
+            description: "Fetch an HTTP (http://) or HTTPS (https://) URL with an allowlisted host via GET and return the response body.".into(),
             parameters: JsonSchema::Object {
                 properties: vec![
                     ("url".into(), JsonSchema::string()),
@@ -427,26 +597,9 @@ impl AgentTool for WebTool {
         sandbox.check_host(&target.host)?;
         let host = target.host.as_str();
         let port = target.port;
-        let authority = target.authority.as_str();
 
-        let mut stream = TcpStream::connect((host, port)).map_err(|err| {
-            InferError::Agent(format!("failed to connect to {host}:{port}: {err}"))
-        })?;
-        let timeout = Duration::from_secs(5);
-        stream
-            .set_read_timeout(Some(timeout))
-            .map_err(|err| InferError::Agent(format!("failed to set read timeout: {err}")))?;
-        stream
-            .set_write_timeout(Some(timeout))
-            .map_err(|err| InferError::Agent(format!("failed to set write timeout: {err}")))?;
-
-        let path = target.path.as_str();
-        let request = format!(
-            "GET {path} HTTP/1.1\r\nHost: {authority}\r\nAccept: */*\r\nConnection: close\r\n\r\n"
-        );
-        stream
-            .write_all(request.as_bytes())
-            .map_err(|err| InferError::Agent(format!("failed to send HTTP request: {err}")))?;
+        let mut stream = connect(&target, &self.tls_root_certs)?;
+        send_http_request(&mut stream, &target)?;
 
         let limit = u64::try_from(sandbox.max_output_bytes)
             .unwrap_or(u64::MAX)
@@ -502,11 +655,184 @@ pub fn register_builtin_tools(registry: &mut ToolRegistry) -> InferResult<()> {
 mod tests {
     use std::net::TcpListener;
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Mutex, mpsc};
+    use std::thread;
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, ServerConnection};
     use serde_json::json;
 
     use super::*;
+
+    const CA_CERT_DER: &[u8] = include_bytes!("../../tests/fixtures/ca_cert.der");
+    const SERVER_CERT_DER: &[u8] = include_bytes!("../../tests/fixtures/server_cert.der");
+    const SERVER_KEY_DER: &[u8] = include_bytes!("../../tests/fixtures/server_key_pkcs8.der");
+
+    /// Request line and headers captured by [`HttpsMockServer`].
+    #[derive(Debug)]
+    struct CapturedRequest {
+        request_line: String,
+        headers: Vec<(String, String)>,
+    }
+
+    impl CapturedRequest {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(key, _)| key.eq_ignore_ascii_case(name))
+                .map(|(_, value)| value.as_str())
+        }
+    }
+
+    /// Multi-connection local HTTPS mock server for `WebTool` tests.
+    struct HttpsMockServer {
+        port: u16,
+        shutdown: Arc<AtomicBool>,
+        captured: mpsc::Receiver<CapturedRequest>,
+        accept_handle: Option<thread::JoinHandle<()>>,
+        connection_handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    }
+
+    impl HttpsMockServer {
+        fn start(body: impl Into<String>) -> Self {
+            let body = body.into();
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let config = ServerConfig::builder_with_provider(tls_crypto_provider())
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(SERVER_CERT_DER.to_vec()),
+                        CertificateDer::from(CA_CERT_DER.to_vec()),
+                    ],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(SERVER_KEY_DER.to_vec())),
+                )
+                .unwrap();
+            let config = Arc::new(config);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let connection_handles = Arc::new(Mutex::new(Vec::new()));
+            let loop_shutdown = Arc::clone(&shutdown);
+            let loop_handles = Arc::clone(&connection_handles);
+            let accept_handle = thread::spawn(move || {
+                while !loop_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let config = Arc::clone(&config);
+                            let response = response.clone();
+                            let tx = tx.clone();
+                            let handle = thread::spawn(move || {
+                                handle_https_connection(stream, config, &response, &tx);
+                            });
+                            if let Ok(mut handles) = loop_handles.lock() {
+                                handles.push(handle);
+                            }
+                        }
+                        Err(err) if err.kind() == io::ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                shutdown,
+                captured: rx,
+                accept_handle: Some(accept_handle),
+                connection_handles,
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("https://localhost:{}", self.port)
+        }
+
+        fn next_request(&self) -> CapturedRequest {
+            self.captured.recv_timeout(Duration::from_secs(10)).unwrap()
+        }
+    }
+
+    impl Drop for HttpsMockServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.accept_handle.take() {
+                let _ = handle.join();
+            }
+            let handles = self
+                .connection_handles
+                .lock()
+                .map_or_default(|mut guard| std::mem::take(&mut *guard));
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    fn find_header_end(buf: &[u8]) -> Option<usize> {
+        buf.windows(4)
+            .position(|window| window == b"\r\n\r\n")
+            .map(|index| index + 4)
+    }
+
+    fn handle_https_connection(
+        stream: TcpStream,
+        config: Arc<ServerConfig>,
+        response: &str,
+        captured: &mpsc::Sender<CapturedRequest>,
+    ) {
+        if stream.set_nonblocking(false).is_err() {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let Ok(connection) = ServerConnection::new(config) else {
+            return;
+        };
+        let mut tls = StreamOwned::new(connection, stream);
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 2048];
+        let header_end = loop {
+            match tls.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(count) => {
+                    buf.extend_from_slice(&tmp[..count]);
+                    if let Some(end) = find_header_end(&buf) {
+                        break end;
+                    }
+                }
+            }
+        };
+
+        let head = String::from_utf8_lossy(&buf[..header_end - 4]);
+        let mut lines = head.split("\r\n");
+        let request_line = lines.next().unwrap_or_default().to_owned();
+        let mut headers = Vec::new();
+        for line in lines {
+            if let Some((name, value)) = line.split_once(':') {
+                headers.push((name.trim().to_owned(), value.trim().to_owned()));
+            }
+        }
+        let _ = captured.send(CapturedRequest {
+            request_line,
+            headers,
+        });
+
+        if tls.write_all(response.as_bytes()).is_ok() {
+            let _ = tls.flush();
+        }
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    }
 
     struct Workspace {
         abs: PathBuf,
@@ -896,6 +1222,7 @@ mod tests {
         let tool = WebTool::new();
         let def = tool.definition();
         assert_eq!(def.name, "web");
+        assert!(def.description.contains("https://"), "{}", def.description);
         assert!(matches!(
             tool.permission(&json!({"url": "http://127.0.0.1/"})),
             ToolPermission::Network
@@ -916,20 +1243,34 @@ mod tests {
             tool.execute(&json!({"url": "http://127.0.0.1:1/"}), &disabled)
                 .is_err()
         );
+        assert!(
+            tool.execute(&json!({"url": "https://127.0.0.1:1/"}), &disabled)
+                .is_err()
+        );
 
-        let policy = SandboxPolicy::default().allow_network(["127.0.0.1"]);
+        let policy = SandboxPolicy::default().allow_network(["127.0.0.1", "localhost"]);
         assert!(
             tool.execute(&json!({"url": "http://127.0.0.2:1/"}), &policy)
                 .is_err()
         );
+        assert!(
+            tool.execute(&json!({"url": "https://127.0.0.2:1/"}), &policy)
+                .is_err()
+        );
         for bad in [
             "",
-            "https://example.com/",
             "example.com/path",
+            "ftp://localhost/",
             "http://",
             "http:///path",
+            "https://",
+            "https:///path",
             "http://user@127.0.0.1/",
+            "https://user@localhost/",
             "http://127.0.0.1:notaport/",
+            "https://localhost:notaport/",
+            "https://localhost:99999/",
+            "https://localhost/#fragment",
         ] {
             assert!(
                 tool.execute(&json!({"url": bad}), &policy).is_err(),
@@ -946,6 +1287,78 @@ mod tests {
         assert!(
             tool.execute(&json!({"url": "http://127.0.0.1:1/", "method": 5}), &policy)
                 .is_err()
+        );
+        assert!(matches!(
+            tool.permission(&json!({"url": "https://localhost/"})),
+            ToolPermission::Network
+        ));
+    }
+
+    #[test]
+    fn web_tool_fetches_https_from_allowlisted_host_with_custom_root() {
+        let server = HttpsMockServer::start("hello over tls");
+        let tool = WebTool::new().with_tls_root_cert(CA_CERT_DER.to_vec());
+        let policy = SandboxPolicy::default().allow_network(["localhost"]);
+        let url = format!("{}/hello?x=1", server.base_url());
+        let out = tool.execute(&json!({"url": url}), &policy).unwrap();
+        assert_eq!(out, "hello over tls");
+
+        let request = server.next_request();
+        assert_eq!(request.request_line, "GET /hello?x=1 HTTP/1.1");
+        let expected_host = format!("localhost:{}", server.port);
+        assert_eq!(request.header("host"), Some(expected_host.as_str()));
+        assert_eq!(request.header("user-agent"), Some("bitos-ai-agent"));
+        assert_eq!(request.header("accept"), Some("*/*"));
+        assert_eq!(request.header("connection"), Some("close"));
+    }
+
+    #[test]
+    fn web_tool_rejects_https_without_custom_root() {
+        let server = HttpsMockServer::start("untrusted");
+        let tool = WebTool::new();
+        let policy = SandboxPolicy::default().allow_network(["localhost"]);
+        let err = tool
+            .execute(&json!({"url": format!("{}/", server.base_url())}), &policy)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(msg.contains("TLS handshake"), "unexpected error: {msg}");
+    }
+
+    #[test]
+    fn web_tool_rejects_invalid_custom_tls_root() {
+        let server = HttpsMockServer::start("body");
+        let tool = WebTool::new().with_tls_root_cert(b"not-a-certificate".to_vec());
+        let policy = SandboxPolicy::default().allow_network(["localhost"]);
+        let err = tool
+            .execute(&json!({"url": format!("{}/", server.base_url())}), &policy)
+            .unwrap_err();
+        let msg = err.to_string();
+        assert!(
+            msg.contains("invalid custom TLS root certificate"),
+            "unexpected error: {msg}"
+        );
+    }
+
+    #[test]
+    fn web_tool_enforces_sandbox_for_https() {
+        let tool = WebTool::new().with_tls_root_cert(CA_CERT_DER.to_vec());
+
+        let disabled = SandboxPolicy::default();
+        let err = tool
+            .execute(&json!({"url": "https://localhost:1/"}), &disabled)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("sandbox denies tool permission"),
+            "{err}"
+        );
+
+        let policy = SandboxPolicy::default().allow_network(["127.0.0.1"]);
+        let err = tool
+            .execute(&json!({"url": "https://localhost:1/"}), &policy)
+            .unwrap_err();
+        assert!(
+            err.to_string().contains("host is not allowed by sandbox"),
+            "{err}"
         );
     }
 

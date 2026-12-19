@@ -447,6 +447,311 @@ test("BitosClient rejects empty messages and prompts before making requests", as
   await assert.rejects(() => client.complete(""), SdkError);
 });
 
+test("BitosClient marketplace lifecycle uses authenticated requests, flattened bodies, and encoded paths", async () => {
+  const requests: any[] = [];
+  const profile: any = {
+    worker_id: "worker-1",
+    models: ["bitos-nano-test"],
+    quantizations: ["q8"],
+    vram_mb: 8192,
+    ram_mb: 16384,
+    compute_score: 80,
+    latency_ms: 200,
+    price_msats_per_1k_tokens: 100,
+    payment_rails: ["Lightning"],
+    status: "Available",
+    updated_at_ms: 1000,
+    reliability_bps: 9000,
+  };
+  const assignment: any = {
+    job_id: "job-1",
+    worker_id: "worker-1",
+    quoted_cost_msats: 200,
+    payment_rail: "Lightning",
+    estimated_latency_ms: 200,
+    composite_score: 0.8,
+    alternatives: [],
+  };
+  const heldEscrow: any = {
+    job_id: "job-1",
+    requester_id: "requester",
+    worker_id: "worker-1",
+    rail: "Lightning",
+    locked_msats: 200,
+    settled_msats: 0,
+    state: "Held",
+    created_at_ms: 1000,
+    updated_at_ms: 1000,
+    settlement_ref: null,
+  };
+  const settlement: any = {
+    job_id: "job-1",
+    requester_id: "requester",
+    worker_id: "worker-1",
+    rail: "Lightning",
+    settled_msats: 200,
+    proof_reference: "zap-receipt-1",
+    settled_at_ms: 1500,
+  };
+  const refundedEscrow: any = {
+    ...heldEscrow,
+    job_id: "job-fail",
+    state: "Refunded",
+    settlement_ref: "refund:worker timeout",
+  };
+  let jobsCalls = 0;
+
+  const server = await startServer(async (req, res) => {
+    const raw = await readBody(req);
+    const record: any = {
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization,
+      contentType: req.headers["content-type"],
+      body: raw.length > 0 ? JSON.parse(raw) : undefined,
+    };
+    requests.push(record);
+    res.setHeader("Content-Type", "application/json");
+    const url = req.url ?? "";
+    const method = req.method ?? "";
+    const reply = (payload: unknown) => {
+      res.statusCode = 200;
+      res.end(JSON.stringify(payload));
+    };
+
+    if (url === "/v1/marketplace/workers" && method === "GET") {
+      reply({ workers: [profile] });
+      return;
+    }
+    if (url === "/v1/marketplace/workers" && method === "POST") {
+      reply(record.body);
+      return;
+    }
+    if (url.startsWith("/v1/marketplace/workers/") && method === "DELETE") {
+      const decoded = decodeURIComponent(url.slice("/v1/marketplace/workers/".length));
+      reply({ ...profile, worker_id: decoded });
+      return;
+    }
+    if (url === "/v1/marketplace/jobs" && method === "GET") {
+      jobsCalls += 1;
+      reply(
+        jobsCalls === 1
+          ? { active: [assignment], settlements: [] }
+          : { active: [], settlements: [settlement] },
+      );
+      return;
+    }
+    if (url === "/v1/marketplace/jobs" && method === "POST") {
+      reply({ assignment, escrow: heldEscrow });
+      return;
+    }
+    if (url === "/v1/marketplace/jobs/job-1/complete" && method === "POST") {
+      reply(settlement);
+      return;
+    }
+    if (url === "/v1/marketplace/jobs/job-fail/fail" && method === "POST") {
+      reply({ ...refundedEscrow, job_id: "job-fail" });
+      return;
+    }
+    if (url === "/v1/marketplace/jobs/job-cancel/cancel" && method === "POST") {
+      reply({ ...refundedEscrow, job_id: "job-cancel" });
+      return;
+    }
+    if (url === "/v1/marketplace/escrow/deposit" && method === "POST") {
+      reply({ owner_id: record.body.owner_id, available_msats: 10000 });
+      return;
+    }
+    if (url === "/v1/marketplace/tick" && method === "POST") {
+      reply({ offline_workers: ["worker-1"], refunded_escrows: [refundedEscrow] });
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: { message: "not found" } }));
+  });
+
+  try {
+    const client = new BitosClient(server.url, "marketplace-key");
+    const last = () => requests[requests.length - 1];
+
+    assert.deepEqual(await client.marketplaceRegisterWorker(profile), profile);
+    assert.equal(last().method, "POST");
+    assert.equal(last().url, "/v1/marketplace/workers");
+    assert.equal(last().authorization, "Bearer marketplace-key");
+    assert.equal(last().contentType, "application/json");
+    assert.deepEqual(last().body, profile);
+
+    assert.deepEqual(await client.marketplaceWorkers(), [profile]);
+    assert.equal(last().method, "GET");
+    assert.equal(last().url, "/v1/marketplace/workers");
+
+    const deposit = await client.marketplaceDeposit({
+      owner_id: "requester",
+      rail: "Lightning",
+      amount_msats: 10000,
+      now_ms: 900,
+    });
+    assert.deepEqual(deposit, { owner_id: "requester", available_msats: 10000 });
+    assert.equal(last().url, "/v1/marketplace/escrow/deposit");
+    assert.deepEqual(last().body, {
+      owner_id: "requester",
+      rail: "Lightning",
+      amount_msats: 10000,
+      now_ms: 900,
+    });
+
+    const jobRequest: any = {
+      job_id: "job-1",
+      requester_id: "requester",
+      requirements: {
+        model: "bitos-nano-test",
+        quantization: "q8",
+        min_vram_mb: 4096,
+        max_latency_ms: 1000,
+        max_price_msats_per_1k_tokens: 200,
+        min_compute_score: 20,
+      },
+      tokens: { input_tokens: 1000, max_output_tokens: 1000 },
+      max_budget_msats: 1000,
+      payment_rail: "Lightning",
+      max_wait_ms: 5000,
+      created_at_ms: 500,
+    };
+    const receipt = await client.marketplaceSubmitJob(jobRequest, 1000);
+    assert.deepEqual(receipt, { assignment, escrow: heldEscrow });
+    assert.equal(last().method, "POST");
+    assert.equal(last().url, "/v1/marketplace/jobs");
+    assert.deepEqual(last().body, { ...jobRequest, now_ms: 1000 });
+    assert.equal("request" in last().body, false);
+    assert.equal(last().body.requirements.min_vram_mb, 4096);
+
+    await client.marketplaceSubmitJob(jobRequest);
+    assert.equal("now_ms" in last().body, false);
+
+    assert.deepEqual(await client.marketplaceJobs(), {
+      active: [assignment],
+      settlements: [],
+    });
+    assert.equal(last().method, "GET");
+    assert.equal(last().url, "/v1/marketplace/jobs");
+
+    assert.deepEqual(
+      await client.marketplaceCompleteJob("job-1", {
+        actual_cost_msats: 200,
+        actual_latency_ms: 150,
+        settlement_ref: "zap-receipt-1",
+        now_ms: 1500,
+      }),
+      settlement,
+    );
+    assert.equal(last().url, "/v1/marketplace/jobs/job-1/complete");
+    assert.deepEqual(last().body, {
+      actual_cost_msats: 200,
+      actual_latency_ms: 150,
+      settlement_ref: "zap-receipt-1",
+      now_ms: 1500,
+    });
+
+    assert.deepEqual(await client.marketplaceJobs(), {
+      active: [],
+      settlements: [settlement],
+    });
+
+    const failed = await client.marketplaceFailJob("job-fail", {
+      reason: "worker timeout",
+      actual_latency_ms: 300,
+      now_ms: 100,
+    });
+    assert.equal(failed.state, "Refunded");
+    assert.equal(last().url, "/v1/marketplace/jobs/job-fail/fail");
+    assert.deepEqual(last().body, {
+      reason: "worker timeout",
+      actual_latency_ms: 300,
+      now_ms: 100,
+    });
+
+    const cancelled = await client.marketplaceCancelJob("job-cancel");
+    assert.equal(cancelled.state, "Refunded");
+    assert.equal(last().url, "/v1/marketplace/jobs/job-cancel/cancel");
+    assert.deepEqual(last().body, {});
+
+    await client.marketplaceCancelJob("job-cancel", 300);
+    assert.deepEqual(last().body, { now_ms: 300 });
+
+    const tick = await client.marketplaceTick({
+      heartbeat_timeout_ms: 1000,
+      escrow_timeout_ms: 2000,
+      now_ms: 5000,
+    });
+    assert.deepEqual(tick, {
+      offline_workers: ["worker-1"],
+      refunded_escrows: [refundedEscrow],
+    });
+    assert.equal(last().url, "/v1/marketplace/tick");
+    assert.deepEqual(last().body, {
+      heartbeat_timeout_ms: 1000,
+      escrow_timeout_ms: 2000,
+      now_ms: 5000,
+    });
+
+    const removed = await client.marketplaceDeregisterWorker("a/b c");
+    assert.equal(removed.worker_id, "a/b c");
+    assert.equal(last().method, "DELETE");
+    assert.equal(last().url, "/v1/marketplace/workers/a%2Fb%20c");
+    assert.equal(last().body, undefined);
+
+    for (const request of requests) {
+      assert.equal(request.authorization, "Bearer marketplace-key");
+    }
+  } finally {
+    await server.close();
+  }
+});
+
+test("BitosClient marketplace validates ids and surfaces API errors", async () => {
+  let requestCount = 0;
+  const server = await startServer(async (req, res) => {
+    await readBody(req);
+    requestCount += 1;
+    res.statusCode = 404;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ error: { message: "worker `missing` is not registered" } }));
+  });
+
+  try {
+    const client = new BitosClient(server.url, "secret-key");
+    await assert.rejects(() => client.marketplaceDeregisterWorker(""), SdkError);
+    await assert.rejects(() => client.marketplaceDeregisterWorker("   "), SdkError);
+    await assert.rejects(
+      () =>
+        client.marketplaceCompleteJob("", {
+          actual_cost_msats: 1,
+          actual_latency_ms: 1,
+          settlement_ref: "ref",
+        }),
+      SdkError,
+    );
+    await assert.rejects(
+      () => client.marketplaceFailJob(" ", { reason: "nope" }),
+      SdkError,
+    );
+    await assert.rejects(() => client.marketplaceCancelJob(""), SdkError);
+    assert.equal(requestCount, 0);
+
+    await assert.rejects(
+      () => client.marketplaceDeregisterWorker("missing"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.equal(error.status, 404);
+        assert.match(error.message, /worker `missing` is not registered/);
+        return true;
+      },
+    );
+    assert.equal(requestCount, 1);
+  } finally {
+    await server.close();
+  }
+});
+
 test("NostrDvmClient submits NIP-90 jobs, consumes feedback/result, and streams", async () => {
   const clientKeys = NostrKeypair.fromSecret(new Uint8Array(32).fill(1));
   const providerKeys = NostrKeypair.fromSecret(new Uint8Array(32).fill(2));

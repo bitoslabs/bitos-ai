@@ -1,7 +1,8 @@
 """Thin, stdlib-only Python SDK for BitOS Intelligence (T-11.4).
 
 Supports:
-- Local/remote ``bitos-ai-api`` HTTP + SSE chat/completions, models, and health.
+- Local/remote ``bitos-ai-api`` HTTP + SSE chat/completions, models, health,
+  and the compute marketplace endpoints (``/v1/marketplace/*``).
 - BitOS-compatible Nostr NIP-90 DVM requests (kinds 5050, 7000, 6050).
 - A minimal RFC 6455 WebSocket relay client for ws:// and wss:// relays.
 
@@ -20,7 +21,7 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Optional, Tuple
-from urllib.parse import urlsplit
+from urllib.parse import quote, urlsplit
 
 
 class SdkError(Exception):
@@ -456,6 +457,18 @@ def _http_error_to_sdk(exc: urllib.error.HTTPError) -> SdkError:
     return SdkError(message, status=status)
 
 
+def _marketplace_id(value: Any, label: str) -> str:
+    if not isinstance(value, str) or not value.strip():
+        raise SdkError("%s must be a non-empty string" % label)
+    return quote(value, safe="")
+
+
+def _marketplace_payload(value: Any, label: str) -> Dict[str, Any]:
+    if not isinstance(value, dict):
+        raise SdkError("%s must be a JSON object" % label)
+    return dict(value)
+
+
 class BitosClient:
     """OpenAI-compatible thin client for a BitOS Intelligence HTTP server."""
 
@@ -582,6 +595,104 @@ class BitosClient:
                 raise SdkError("malformed models response: missing model id")
             models.append(model_id)
         return models
+
+    def _marketplace_json(
+        self,
+        method: str,
+        path: str,
+        payload: Optional[Dict[str, Any]] = None,
+    ) -> Dict[str, Any]:
+        data = self._request_json(method, path, payload)
+        if not isinstance(data, dict):
+            raise SdkError("malformed marketplace response: expected JSON object")
+        return data
+
+    def marketplace_workers(self) -> List[Dict[str, Any]]:
+        data = self._marketplace_json("GET", "/v1/marketplace/workers")
+        workers = data.get("workers")
+        if not isinstance(workers, list):
+            raise SdkError("malformed marketplace workers response: missing workers")
+        result: List[Dict[str, Any]] = []
+        for worker in workers:
+            if not isinstance(worker, dict):
+                raise SdkError("malformed marketplace workers response: invalid worker")
+            result.append(worker)
+        return result
+
+    def marketplace_register_worker(self, profile: Dict[str, Any]) -> Dict[str, Any]:
+        body = _marketplace_payload(profile, "worker profile")
+        return self._marketplace_json("POST", "/v1/marketplace/workers", body)
+
+    def marketplace_deregister_worker(self, worker_id: str) -> Dict[str, Any]:
+        encoded = _marketplace_id(worker_id, "worker_id")
+        return self._marketplace_json(
+            "DELETE", "/v1/marketplace/workers/%s" % encoded
+        )
+
+    def marketplace_jobs(self) -> Dict[str, Any]:
+        data = self._marketplace_json("GET", "/v1/marketplace/jobs")
+        active = data.get("active")
+        settlements = data.get("settlements")
+        if not isinstance(active, list) or not isinstance(settlements, list):
+            raise SdkError(
+                "malformed marketplace jobs response: missing active or settlements"
+            )
+        return data
+
+    def marketplace_submit_job(
+        self,
+        request: Dict[str, Any],
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        body = _marketplace_payload(request, "job request")
+        if now_ms is not None:
+            body["now_ms"] = now_ms
+        return self._marketplace_json("POST", "/v1/marketplace/jobs", body)
+
+    def marketplace_complete_job(
+        self,
+        job_id: str,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        encoded = _marketplace_id(job_id, "job_id")
+        body = _marketplace_payload(payload, "complete payload")
+        return self._marketplace_json(
+            "POST", "/v1/marketplace/jobs/%s/complete" % encoded, body
+        )
+
+    def marketplace_fail_job(
+        self,
+        job_id: str,
+        payload: Dict[str, Any],
+    ) -> Dict[str, Any]:
+        encoded = _marketplace_id(job_id, "job_id")
+        body = _marketplace_payload(payload, "fail payload")
+        return self._marketplace_json(
+            "POST", "/v1/marketplace/jobs/%s/fail" % encoded, body
+        )
+
+    def marketplace_cancel_job(
+        self,
+        job_id: str,
+        now_ms: Optional[int] = None,
+    ) -> Dict[str, Any]:
+        encoded = _marketplace_id(job_id, "job_id")
+        body: Dict[str, Any] = {}
+        if now_ms is not None:
+            body["now_ms"] = now_ms
+        return self._marketplace_json(
+            "POST", "/v1/marketplace/jobs/%s/cancel" % encoded, body
+        )
+
+    def marketplace_deposit(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = _marketplace_payload(payload, "deposit payload")
+        return self._marketplace_json(
+            "POST", "/v1/marketplace/escrow/deposit", body
+        )
+
+    def marketplace_tick(self, payload: Dict[str, Any]) -> Dict[str, Any]:
+        body = _marketplace_payload(payload, "tick payload")
+        return self._marketplace_json("POST", "/v1/marketplace/tick", body)
 
     def chat(
         self,

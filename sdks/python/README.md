@@ -2,7 +2,7 @@
 
 Thin, stdlib-only Python 3.9+ client for:
 
-- `bitos-ai-api` HTTP/SSE inference (`BitosClient`)
+- `bitos-ai-api` HTTP/SSE inference and compute marketplace (`BitosClient`)
 - Nostr NIP-90 DVM inference (`NostrDvmClient`)
 - Minimal RFC 6455 relay transport (`WebSocketRelay`) and `InMemoryRelay`
 
@@ -59,6 +59,71 @@ client = BitosClient("http://127.0.0.1:8080")
 print(client.health())
 print(client.models())
 ```
+
+## Compute marketplace
+
+```python
+from bitos_ai import BitosClient
+
+client = BitosClient("http://127.0.0.1:8080", api_key="optional-key")
+
+client.marketplace_register_worker(
+    {
+        "worker_id": "worker-1",
+        "models": ["bitos-nano"],
+        "quantizations": ["q8"],
+        "vram_mb": 8192,
+        "ram_mb": 16384,
+        "compute_score": 80.0,
+        "latency_ms": 200.0,
+        "price_msats_per_1k_tokens": 100,
+        "payment_rails": ["Lightning"],
+        "status": "Available",
+        "updated_at_ms": 1000,
+        "reliability_bps": 9000,
+    }
+)
+print(client.marketplace_workers())
+
+client.marketplace_deposit(
+    {"owner_id": "requester", "rail": "Lightning", "amount_msats": 10000}
+)
+receipt = client.marketplace_submit_job(
+    {
+        "job_id": "job-1",
+        "requester_id": "requester",
+        "requirements": {
+            "model": "bitos-nano",
+            "quantization": "q8",
+            "min_vram_mb": 4096,
+        },
+        "tokens": {"input_tokens": 1000, "max_output_tokens": 1000},
+        "max_budget_msats": 1000,
+        "payment_rail": "Lightning",
+        "created_at_ms": 500,
+    },
+    now_ms=1000,  # optional
+)
+print(receipt["assignment"], receipt["escrow"])
+
+client.marketplace_complete_job(
+    "job-1",
+    {
+        "actual_cost_msats": 200,
+        "actual_latency_ms": 150.0,
+        "settlement_ref": "zap-receipt-1",
+    },
+)
+print(client.marketplace_jobs())
+client.marketplace_deregister_worker("worker-1")
+```
+
+The other helpers are `marketplace_fail_job`, `marketplace_cancel_job`, and
+`marketplace_tick`. Request and response values are plain Python dicts matching
+the API's snake_case JSON fields, and `now_ms` is omitted when `None`. Worker
+and job path ids are percent-encoded with `urllib.parse.quote(..., safe="")`,
+and empty ids raise `SdkError` before any request is sent. API errors surface
+as `SdkError` with `.status` set.
 
 ## Nostr NIP-90 DVM
 

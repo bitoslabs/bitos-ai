@@ -32,7 +32,7 @@
 | `bitos-ai-net` | Nostr (NIP-01/44/57/60/90), Blossom (HTTP/HTTPS), LAN `mDNS`, QUIC P2P (`iroh`/`quinn`), idle-compute worker |
 | `bitos-ai-api` | OpenAI-compatible HTTP/SSE & WebSocket API gateway (`axum`) |
 | `bitos-ai-cli` | Unified `bitos-ai` CLI (`train`, `eval`, `chat`, `serve`, `nostr`, `worker`, `agent`, `hub`) |
-| `bitos-ai-sdk` | Ergonomic Rust SDK for local, HTTP server (`bitos-ai-api`), and Nostr NIP-90 inference; thin TypeScript/Python clients in `sdks/` |
+| `bitos-ai-sdk` | Ergonomic Rust SDK for local, HTTP server (`bitos-ai-api`, including Marketplace + HTTPS), and Nostr NIP-90 inference; thin TypeScript/Python clients in `sdks/` |
 
 ## Quick Start
 
