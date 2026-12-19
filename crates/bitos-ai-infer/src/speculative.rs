@@ -12,6 +12,7 @@ use bitos_ai_model::{ModelKvCache, TransformerLM};
 use bitos_ai_tokenizer::{SpecialTokens, Tokenizer};
 
 use crate::error::{InferError, InferResult};
+use crate::stream::Utf8StreamDecoder;
 
 /// Configuration for [`SpeculativeDecoder`].
 #[derive(Debug, Clone, Copy)]
@@ -324,21 +325,103 @@ impl<'a> SpeculativeDecoder<'a> {
         config: SpeculativeConfig,
     ) -> InferResult<SpeculativeOutput> {
         config.validate()?;
-        let eos_id = self
-            .tokenizer
-            .encode(SpecialTokens::EOS)
-            .ok()
-            .and_then(|v| (v.len() == 1).then_some(v[0]));
-
-        let mut prompt_ids: Vec<usize> = self
+        let prompt_ids: Vec<usize> = self
             .tokenizer
             .encode(prompt)?
             .into_iter()
             .map(|id| id as usize)
             .collect();
+        self.generate_stream_core(&prompt_ids, config, &mut |_| Ok(()))
+    }
+
+    /// Generate with an explicit token-id prompt (e.g. a chat-template encoded prompt).
+    pub fn generate_from_ids(
+        &self,
+        prompt_ids: &[usize],
+        config: SpeculativeConfig,
+    ) -> InferResult<SpeculativeOutput> {
+        self.generate_from_ids_stream(prompt_ids, config, &mut |_| Ok(()))
+    }
+
+    /// Generate from token-id prompt and stream incremental UTF-8 text deltas via `on_delta`.
+    ///
+    /// Concatenated deltas always equal [`SpeculativeOutput::text`]. `on_delta` is only
+    /// invoked for non-empty deltas, and an error returned by `on_delta` aborts generation
+    /// and is propagated to the caller.
+    pub fn generate_from_ids_stream(
+        &self,
+        prompt_ids: &[usize],
+        config: SpeculativeConfig,
+        on_delta: &mut dyn FnMut(&str) -> InferResult<()>,
+    ) -> InferResult<SpeculativeOutput> {
+        self.generate_stream_core(prompt_ids, config, on_delta)
+    }
+
+    fn emit_token_delta(
+        &self,
+        token: u32,
+        utf8: &mut Utf8StreamDecoder,
+        text: &mut String,
+        on_delta: &mut dyn FnMut(&str) -> InferResult<()>,
+    ) -> InferResult<()> {
+        let piece = if let Some(bytes) = self.tokenizer.token_raw_bytes(token) {
+            utf8.push_bytes(&bytes)
+        } else {
+            // Match `Tokenizer::decode`: flush pending regular-token bytes lossily
+            // before emitting a special token's textual form.
+            let mut piece = utf8.flush();
+            piece.push_str(&self.tokenizer.decode(&[token])?);
+            piece
+        };
+        if !piece.is_empty() {
+            on_delta(&piece)?;
+            text.push_str(&piece);
+        }
+        Ok(())
+    }
+
+    fn prepare_prompt_ids(&self, prompt_ids: &[usize]) -> InferResult<Vec<usize>> {
+        let mut prompt_ids = prompt_ids.to_vec();
         if prompt_ids.is_empty() {
             prompt_ids.push(0);
         }
+
+        let vocab = self.target_model.config().vocab_size;
+        for &id in &prompt_ids {
+            if id >= vocab {
+                return Err(InferError::InvalidPrompt(format!(
+                    "prompt token id {id} out of range for vocab_size {vocab}"
+                )));
+            }
+        }
+        let max_seq_len = self
+            .draft_model
+            .config()
+            .max_seq_len
+            .min(self.target_model.config().max_seq_len);
+        if prompt_ids.len() > max_seq_len {
+            return Err(InferError::InvalidPrompt(format!(
+                "prompt length {} exceeds model max_seq_len {max_seq_len}",
+                prompt_ids.len()
+            )));
+        }
+        Ok(prompt_ids)
+    }
+
+    fn generate_stream_core(
+        &self,
+        prompt_ids: &[usize],
+        config: SpeculativeConfig,
+        on_delta: &mut dyn FnMut(&str) -> InferResult<()>,
+    ) -> InferResult<SpeculativeOutput> {
+        config.validate()?;
+        let prompt_ids = self.prepare_prompt_ids(prompt_ids)?;
+
+        let eos_id = self
+            .tokenizer
+            .encode(SpecialTokens::EOS)
+            .ok()
+            .and_then(|v| (v.len() == 1).then_some(v[0]));
 
         let mut rng = SeededRng::new(config.seed);
         let mut draft_cache = self.draft_model.new_kv_cache();
@@ -347,6 +430,8 @@ impl<'a> SpeculativeDecoder<'a> {
             target_forward_calls: 1,
             ..SpeculativeMetrics::default()
         };
+        let mut utf8 = Utf8StreamDecoder::new();
+        let mut text = String::new();
 
         let (mut draft_last_logits, mut target_last_logits) =
             self.prefill_pair(&prompt_ids, &mut draft_cache, &mut target_cache)?;
@@ -392,6 +477,7 @@ impl<'a> SpeculativeDecoder<'a> {
                     break;
                 }
                 generated.push(tok);
+                self.emit_token_delta(tok, &mut utf8, &mut text, on_delta)?;
                 if generated.len() >= config.max_new_tokens {
                     break;
                 }
@@ -411,6 +497,7 @@ impl<'a> SpeculativeDecoder<'a> {
                 break;
             }
             generated.push(next_tok);
+            self.emit_token_delta(next_tok, &mut utf8, &mut text, on_delta)?;
             if generated.len() >= config.max_new_tokens {
                 break;
             }
@@ -423,8 +510,13 @@ impl<'a> SpeculativeDecoder<'a> {
                 self.prefill_pair(&[next_tok as usize], &mut draft_cache, &mut target_cache)?;
         }
 
+        let tail = utf8.flush();
+        if !tail.is_empty() {
+            on_delta(&tail)?;
+            text.push_str(&tail);
+        }
+
         metrics.total_tokens = generated.len();
-        let text = self.tokenizer.decode(&generated)?;
         Ok(SpeculativeOutput {
             generated_tokens: generated,
             text,
@@ -435,8 +527,10 @@ impl<'a> SpeculativeDecoder<'a> {
 
 #[cfg(test)]
 mod tests {
+    use bitos_ai_core::nn::Linear;
+    use bitos_ai_core::{DType, Device, Tensor, Var};
     use bitos_ai_model::ModelConfig;
-    use bitos_ai_tokenizer::ByteLevelTokenizer;
+    use bitos_ai_tokenizer::{ByteLevelTokenizer, TokenizerResult};
 
     use super::*;
     use crate::engine::GenerationEngine;
@@ -455,6 +549,18 @@ mod tests {
             rms_norm_eps: 1e-5,
             tie_embeddings: true,
         }
+    }
+
+    fn zero_logits_model(cfg: &ModelConfig, seed: u64) -> TransformerLM {
+        let mut untied = cfg.clone();
+        untied.tie_embeddings = false;
+        let mut model = TransformerLM::new(untied, seed).unwrap();
+        let weight = Tensor::zeros([cfg.vocab_size, cfg.d_model], DType::F32, Device::Cpu).unwrap();
+        model.lm_head = Some(Linear {
+            weight: Var::param(weight),
+            bias: None,
+        });
+        model
     }
 
     #[test]
@@ -500,5 +606,226 @@ mod tests {
             )
             .unwrap();
         assert_eq!(spec_div.generated_tokens, baseline.token_ids);
+    }
+
+    #[test]
+    fn generate_from_ids_matches_generate_for_encoded_prompt() {
+        let tok = ByteLevelTokenizer::new();
+        let target = TransformerLM::new(tiny_cfg(2, tok.vocab_size()), 42).unwrap();
+        let draft = TransformerLM::new(tiny_cfg(1, tok.vocab_size()), 99).unwrap();
+        let decoder = SpeculativeDecoder::new(&draft, &target, &tok).unwrap();
+
+        let prompt = "BitOS speculative ສະບາຍດີ";
+        let prompt_ids: Vec<usize> = tok
+            .encode(prompt)
+            .unwrap()
+            .into_iter()
+            .map(|id| id as usize)
+            .collect();
+
+        for (temperature, seed, max_new_tokens) in [(0.0, 1, 12), (0.7, 123, 10)] {
+            let config = SpeculativeConfig {
+                draft_k: 4,
+                max_new_tokens,
+                temperature,
+                seed,
+            };
+            let from_prompt = decoder.generate(prompt, config).unwrap();
+            let from_ids = decoder.generate_from_ids(&prompt_ids, config).unwrap();
+
+            assert_eq!(from_ids.generated_tokens, from_prompt.generated_tokens);
+            assert_eq!(from_ids.text, from_prompt.text);
+            assert_eq!(
+                from_ids.text,
+                tok.decode(&from_ids.generated_tokens).unwrap()
+            );
+            assert_eq!(
+                from_ids.metrics.total_tokens,
+                from_prompt.metrics.total_tokens
+            );
+            assert_eq!(
+                from_ids.metrics.draft_tokens_proposed,
+                from_prompt.metrics.draft_tokens_proposed
+            );
+            assert_eq!(
+                from_ids.metrics.draft_tokens_accepted,
+                from_prompt.metrics.draft_tokens_accepted
+            );
+            assert_eq!(
+                from_ids.metrics.target_forward_calls,
+                from_prompt.metrics.target_forward_calls
+            );
+        }
+    }
+
+    #[test]
+    fn streaming_deltas_concatenate_to_text_and_propagate_callback_errors() {
+        let tok = ByteLevelTokenizer::new();
+        let target = TransformerLM::new(tiny_cfg(2, tok.vocab_size()), 42).unwrap();
+        let draft = TransformerLM::new(tiny_cfg(1, tok.vocab_size()), 99).unwrap();
+        let decoder = SpeculativeDecoder::new(&draft, &target, &tok).unwrap();
+
+        let prompt_ids: Vec<usize> = tok
+            .encode("streaming ສະບາຍດີ")
+            .unwrap()
+            .into_iter()
+            .map(|id| id as usize)
+            .collect();
+        let config = SpeculativeConfig {
+            draft_k: 4,
+            max_new_tokens: 9,
+            temperature: 0.0,
+            seed: 7,
+        };
+
+        let mut chunks = Vec::new();
+        let output = decoder
+            .generate_from_ids_stream(&prompt_ids, config, &mut |delta| {
+                chunks.push(delta.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_ne!(chunks.len(), 0);
+        assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
+        assert_eq!(chunks.concat(), output.text);
+        assert_eq!(output.text, tok.decode(&output.generated_tokens).unwrap());
+
+        let err = decoder
+            .generate_from_ids_stream(&prompt_ids, config, &mut |_| Err(InferError::Cancelled))
+            .unwrap_err();
+        assert!(matches!(err, InferError::Cancelled));
+    }
+
+    #[test]
+    fn empty_prompt_and_single_token_generation_are_supported() {
+        let tok = ByteLevelTokenizer::new();
+        let target = TransformerLM::new(tiny_cfg(2, tok.vocab_size()), 42).unwrap();
+        let draft = TransformerLM::new(tiny_cfg(1, tok.vocab_size()), 99).unwrap();
+        let decoder = SpeculativeDecoder::new(&draft, &target, &tok).unwrap();
+
+        let config = SpeculativeConfig {
+            draft_k: 4,
+            max_new_tokens: 1,
+            temperature: 0.0,
+            seed: 5,
+        };
+        let from_empty = decoder.generate("", config).unwrap();
+        let from_ids = decoder.generate_from_ids(&[], config).unwrap();
+        assert_eq!(from_ids.generated_tokens, from_empty.generated_tokens);
+        assert_eq!(from_ids.text, from_empty.text);
+        assert!(from_ids.generated_tokens.len() <= 1);
+
+        let mut chunks = Vec::new();
+        let streamed = decoder
+            .generate_from_ids_stream(&[], config, &mut |delta| {
+                chunks.push(delta.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(chunks.concat(), streamed.text);
+    }
+
+    #[test]
+    fn invalid_prompt_ids_and_config_are_rejected_without_panicking() {
+        let tok = ByteLevelTokenizer::new();
+        let target = TransformerLM::new(tiny_cfg(2, tok.vocab_size()), 42).unwrap();
+        let draft = TransformerLM::new(tiny_cfg(1, tok.vocab_size()), 99).unwrap();
+        let decoder = SpeculativeDecoder::new(&draft, &target, &tok).unwrap();
+        let config = SpeculativeConfig {
+            draft_k: 4,
+            max_new_tokens: 4,
+            temperature: 0.0,
+            seed: 1,
+        };
+        let vocab = tok.vocab_size();
+
+        let err = decoder.generate_from_ids(&[vocab], config).unwrap_err();
+        assert!(matches!(err, InferError::InvalidPrompt(_)));
+        let err = decoder
+            .generate_from_ids(&[0, vocab + 10], config)
+            .unwrap_err();
+        assert!(matches!(err, InferError::InvalidPrompt(_)));
+
+        let too_long = vec![0usize; target.config().max_seq_len + 1];
+        let err = decoder.generate_from_ids(&too_long, config).unwrap_err();
+        assert!(matches!(err, InferError::InvalidPrompt(_)));
+
+        let bad_config = SpeculativeConfig {
+            draft_k: 0,
+            ..config
+        };
+        let err = decoder.generate_from_ids(&[1], bad_config).unwrap_err();
+        assert!(matches!(err, InferError::InvalidSamplingConfig(_)));
+    }
+
+    #[test]
+    fn draft_vocab_mismatch_is_rejected_by_new() {
+        let tok = ByteLevelTokenizer::new();
+        let target = TransformerLM::new(tiny_cfg(2, tok.vocab_size()), 42).unwrap();
+        let draft = TransformerLM::new(tiny_cfg(1, tok.vocab_size() - 1), 99).unwrap();
+        let err = SpeculativeDecoder::new(&draft, &target, &tok)
+            .err()
+            .unwrap();
+        assert!(matches!(err, InferError::InvalidSamplingConfig(_)));
+    }
+
+    #[test]
+    fn eos_token_is_not_emitted_and_stops_generation() {
+        struct EosZeroTokenizer {
+            vocab: usize,
+            eos_id: u32,
+        }
+
+        impl Tokenizer for EosZeroTokenizer {
+            fn encode(&self, text: &str) -> TokenizerResult<Vec<u32>> {
+                if text == SpecialTokens::EOS {
+                    return Ok(vec![self.eos_id]);
+                }
+                Ok(text
+                    .bytes()
+                    .map(u32::from)
+                    .filter(|&id| (id as usize) < self.vocab)
+                    .collect())
+            }
+
+            fn decode(&self, tokens: &[u32]) -> TokenizerResult<String> {
+                Ok(tokens.iter().map(ToString::to_string).collect())
+            }
+
+            fn vocab_size(&self) -> usize {
+                self.vocab
+            }
+
+            fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
+                ((id as usize) < self.vocab).then(|| id.to_string().into_bytes())
+            }
+        }
+
+        let cfg = tiny_cfg(1, 263);
+        let draft = zero_logits_model(&cfg, 1);
+        let target = zero_logits_model(&cfg, 2);
+        let tok = EosZeroTokenizer {
+            vocab: 263,
+            eos_id: 0,
+        };
+        let decoder = SpeculativeDecoder::new(&draft, &target, &tok).unwrap();
+        let config = SpeculativeConfig {
+            draft_k: 4,
+            max_new_tokens: 4,
+            temperature: 0.0,
+            seed: 1,
+        };
+
+        let mut chunks = Vec::new();
+        let output = decoder
+            .generate_from_ids_stream(&[1usize], config, &mut |delta| {
+                chunks.push(delta.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(output.generated_tokens, Vec::<u32>::new());
+        assert_eq!(output.text, "");
+        assert_eq!(chunks, Vec::<String>::new());
+        assert_eq!(output.metrics.total_tokens, 0);
     }
 }

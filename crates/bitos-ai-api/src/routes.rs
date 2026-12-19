@@ -221,6 +221,25 @@ async fn models_handler(State(state): State<AppState>) -> Json<ModelsListRespons
     })
 }
 
+/// Validate optional sampling overrides that are not already checked by the
+/// inference engine, returning an OpenAI `invalid_request_error` (400) on bad input.
+fn validate_sampling_overrides(
+    min_p: Option<f32>,
+    repetition_penalty: Option<f32>,
+) -> ApiResult<()> {
+    if min_p.is_some_and(|value| !value.is_finite() || !(0.0..1.0).contains(&value)) {
+        return Err(ApiError::BadRequest(
+            "min_p must be finite and in [0.0, 1.0)".into(),
+        ));
+    }
+    if repetition_penalty.is_some_and(|value| !value.is_finite() || value <= 0.0) {
+        return Err(ApiError::BadRequest(
+            "repetition_penalty must be finite and > 0.0".into(),
+        ));
+    }
+    Ok(())
+}
+
 async fn completions_handler(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
@@ -228,6 +247,7 @@ async fn completions_handler(
     if req.prompt.is_empty() {
         return Err(ApiError::BadRequest("prompt must not be empty".into()).into());
     }
+    validate_sampling_overrides(req.min_p, req.repetition_penalty)?;
 
     let model_name = req
         .model
@@ -338,6 +358,7 @@ async fn chat_completions_handler(
     if req.messages.is_empty() {
         return Err(ApiError::BadRequest("messages must not be empty".into()).into());
     }
+    validate_sampling_overrides(req.min_p, req.repetition_penalty)?;
 
     let model_name = req
         .model
@@ -911,6 +932,88 @@ mod tests {
                 .unwrap();
             let (status, _) = collect_response(response).await;
             assert_eq!(status, StatusCode::OK);
+        }
+    }
+
+    async fn post_json(app: Router, path: &str, body: &str) -> (StatusCode, Vec<u8>) {
+        let req = Request::post(path)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_owned()))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        let (status, bytes) = collect_response(response).await;
+        (status, bytes)
+    }
+
+    #[tokio::test]
+    async fn accepts_extended_sampling_fields_and_enforces_max_completion_tokens() {
+        let app = test_router();
+
+        let (status, bytes) = post_json(
+            app.clone(),
+            "/v1/chat/completions",
+            r#"{
+                "messages": [{"role": "user", "content": "Hi"}],
+                "temperature": 0.0,
+                "top_k": 10,
+                "min_p": 0.01,
+                "repetition_penalty": 1.2,
+                "max_tokens": 8,
+                "max_completion_tokens": 2
+            }"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let chat: ChatCompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(chat.object, "chat.completion");
+        assert_eq!(chat.choices.len(), 1);
+        assert!(chat.usage.completion_tokens <= 2);
+
+        let (status, bytes) = post_json(
+            app,
+            "/v1/completions",
+            r#"{
+                "prompt": "Hello BitOS",
+                "temperature": 0.0,
+                "top_k": 10,
+                "min_p": 0.01,
+                "repetition_penalty": 1.2,
+                "max_completion_tokens": 2
+            }"#,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let cmpl: CompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(cmpl.object, "text_completion");
+        assert_eq!(cmpl.choices.len(), 1);
+        assert!(cmpl.usage.completion_tokens <= 2);
+    }
+
+    #[tokio::test]
+    async fn rejects_invalid_new_sampling_fields_with_400_invalid_request_error() {
+        let app = test_router();
+        let invalid_cases = [
+            ("min_p", "1.0"),
+            ("min_p", "-0.1"),
+            ("repetition_penalty", "0.0"),
+            ("repetition_penalty", "-1.0"),
+        ];
+
+        for (field, value) in invalid_cases {
+            let chat_body =
+                format!(r#"{{"messages":[{{"role":"user","content":"hi"}}],"{field}":{value}}}"#);
+            let (status, bytes) = post_json(app.clone(), "/v1/chat/completions", &chat_body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value}");
+            let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.error_type, "invalid_request_error");
+            assert!(err.error.message.contains(field));
+
+            let completion_body = format!(r#"{{"prompt":"hi","{field}":{value}}}"#);
+            let (status, bytes) = post_json(app.clone(), "/v1/completions", &completion_body).await;
+            assert_eq!(status, StatusCode::BAD_REQUEST, "{field}={value}");
+            let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.error_type, "invalid_request_error");
+            assert!(err.error.message.contains(field));
         }
     }
 

@@ -8,7 +8,7 @@
 //! config values. [`AppConfig::apply_defaults`] only fills arguments that were
 //! not explicitly supplied by the user.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
@@ -422,6 +422,12 @@ impl AppConfig {
         }
         if !is_explicit(sub, "relays") && !self.network.nostr.relays.is_empty() {
             args.relays = Some(self.network.nostr.relays.join(","));
+        }
+        if !is_explicit(sub, "draft_model") {
+            let draft = self.inference.speculative_draft_model.trim();
+            if !draft.is_empty() {
+                args.draft_model = Some(PathBuf::from(draft));
+            }
         }
         Ok(())
     }
@@ -1198,6 +1204,44 @@ mod tests {
             args.relays.as_deref(),
             Some("wss://relay.example,wss://relay2.example")
         );
+        assert_eq!(args.draft_model, None);
+        assert_eq!(args.draft_k, 4);
+    }
+
+    #[test]
+    fn apply_defaults_fills_chat_speculative_draft_model_from_config() {
+        let cfg = from_toml_str("[inference]\nspeculative_draft_model = \" draft.safetensors \"\n")
+            .unwrap();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "chat"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Chat(args) = &cli.command else {
+            panic!("expected chat subcommand");
+        };
+        assert_eq!(args.draft_model, Some(PathBuf::from("draft.safetensors")));
+        assert_eq!(args.draft_k, 4);
+
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "chat",
+            "--draft-model",
+            "other.safetensors",
+            "--draft-k",
+            "6",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Chat(args) = &cli.command else {
+            panic!("expected chat subcommand");
+        };
+        assert_eq!(args.draft_model, Some(PathBuf::from("other.safetensors")));
+        assert_eq!(args.draft_k, 6);
+
+        let empty = AppConfig::default();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "chat"]);
+        empty.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Chat(args) = &cli.command else {
+            panic!("expected chat subcommand");
+        };
+        assert_eq!(args.draft_model, None);
     }
 
     #[test]

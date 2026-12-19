@@ -46,6 +46,15 @@ pub struct ChatCompletionRequest {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<usize>,
+    /// OpenAI `max_completion_tokens`; takes precedence over `max_tokens`.
+    #[serde(default)]
+    pub max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
@@ -60,18 +69,28 @@ pub struct ChatCompletionRequest {
 
 impl ChatCompletionRequest {
     /// Convert OpenAI request parameters into [`SamplingConfig`].
+    ///
+    /// When both `max_completion_tokens` and `max_tokens` are provided,
+    /// `max_completion_tokens` takes precedence.
     #[must_use]
     pub fn to_sampling_config(&self) -> SamplingConfig {
         let defaults = SamplingConfig::default();
         SamplingConfig {
             temperature: self.temperature.unwrap_or(defaults.temperature),
+            top_k: self.top_k.unwrap_or(defaults.top_k),
             top_p: self.top_p.unwrap_or(defaults.top_p),
-            max_new_tokens: self.max_tokens.unwrap_or(defaults.max_new_tokens),
+            min_p: self.min_p.unwrap_or(defaults.min_p),
+            repetition_penalty: self
+                .repetition_penalty
+                .unwrap_or(defaults.repetition_penalty),
+            max_new_tokens: self
+                .max_completion_tokens
+                .or(self.max_tokens)
+                .unwrap_or(defaults.max_new_tokens),
             frequency_penalty: self.frequency_penalty.unwrap_or(defaults.frequency_penalty),
             presence_penalty: self.presence_penalty.unwrap_or(defaults.presence_penalty),
             seed: self.seed.unwrap_or(defaults.seed),
             stop_sequences: self.stop.clone().unwrap_or_default(),
-            ..defaults
         }
     }
 }
@@ -88,6 +107,15 @@ pub struct CompletionRequest {
     pub top_p: Option<f32>,
     #[serde(default)]
     pub max_tokens: Option<usize>,
+    /// OpenAI `max_completion_tokens`; takes precedence over `max_tokens`.
+    #[serde(default)]
+    pub max_completion_tokens: Option<usize>,
+    #[serde(default)]
+    pub top_k: Option<usize>,
+    #[serde(default)]
+    pub min_p: Option<f32>,
+    #[serde(default)]
+    pub repetition_penalty: Option<f32>,
     #[serde(default)]
     pub stream: Option<bool>,
     #[serde(default)]
@@ -102,18 +130,28 @@ pub struct CompletionRequest {
 
 impl CompletionRequest {
     /// Convert OpenAI completion parameters into [`SamplingConfig`].
+    ///
+    /// When both `max_completion_tokens` and `max_tokens` are provided,
+    /// `max_completion_tokens` takes precedence.
     #[must_use]
     pub fn to_sampling_config(&self) -> SamplingConfig {
         let defaults = SamplingConfig::default();
         SamplingConfig {
             temperature: self.temperature.unwrap_or(defaults.temperature),
+            top_k: self.top_k.unwrap_or(defaults.top_k),
             top_p: self.top_p.unwrap_or(defaults.top_p),
-            max_new_tokens: self.max_tokens.unwrap_or(defaults.max_new_tokens),
+            min_p: self.min_p.unwrap_or(defaults.min_p),
+            repetition_penalty: self
+                .repetition_penalty
+                .unwrap_or(defaults.repetition_penalty),
+            max_new_tokens: self
+                .max_completion_tokens
+                .or(self.max_tokens)
+                .unwrap_or(defaults.max_new_tokens),
             frequency_penalty: self.frequency_penalty.unwrap_or(defaults.frequency_penalty),
             presence_penalty: self.presence_penalty.unwrap_or(defaults.presence_penalty),
             seed: self.seed.unwrap_or(defaults.seed),
             stop_sequences: self.stop.clone().unwrap_or_default(),
-            ..defaults
         }
     }
 }
@@ -211,5 +249,139 @@ pub const fn finish_reason_str(reason: &StopReason) -> &'static str {
     match reason {
         StopReason::EosToken | StopReason::StopSequence(_) => "stop",
         StopReason::MaxNewTokens | StopReason::ContextLimit => "length",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn chat_request_maps_new_sampling_fields_and_max_completion_tokens() {
+        let config: SamplingConfig = serde_json::from_str::<ChatCompletionRequest>(
+            r#"{
+                "messages": [{"role": "user", "content": "hi"}],
+                "temperature": 0.3,
+                "top_p": 0.8,
+                "top_k": 20,
+                "min_p": 0.1,
+                "repetition_penalty": 1.3,
+                "frequency_penalty": 0.2,
+                "presence_penalty": 0.4,
+                "max_tokens": 64,
+                "max_completion_tokens": 12,
+                "seed": 7,
+                "stop": ["end"]
+            }"#,
+        )
+        .map(|req| req.to_sampling_config())
+        .expect("request payload deserializes");
+
+        assert_eq!(config.temperature, 0.3);
+        assert_eq!(config.top_p, 0.8);
+        assert_eq!(config.top_k, 20);
+        assert_eq!(config.min_p, 0.1);
+        assert_eq!(config.repetition_penalty, 1.3);
+        assert_eq!(config.frequency_penalty, 0.2);
+        assert_eq!(config.presence_penalty, 0.4);
+        assert_eq!(config.max_new_tokens, 12);
+        assert_eq!(config.seed, 7);
+        assert_eq!(config.stop_sequences, vec!["end".to_owned()]);
+    }
+
+    #[test]
+    fn chat_request_defaults_unchanged_when_new_fields_omitted() {
+        let defaults = SamplingConfig::default();
+        let config = serde_json::from_str::<ChatCompletionRequest>(
+            r#"{"messages": [{"role": "user", "content": "hi"}]}"#,
+        )
+        .map(|req| req.to_sampling_config())
+        .expect("request payload deserializes");
+
+        assert_eq!(config.temperature, defaults.temperature);
+        assert_eq!(config.top_p, defaults.top_p);
+        assert_eq!(config.top_k, defaults.top_k);
+        assert_eq!(config.min_p, defaults.min_p);
+        assert_eq!(config.repetition_penalty, defaults.repetition_penalty);
+        assert_eq!(config.max_new_tokens, defaults.max_new_tokens);
+        assert_eq!(config.frequency_penalty, defaults.frequency_penalty);
+        assert_eq!(config.presence_penalty, defaults.presence_penalty);
+        assert_eq!(config.seed, defaults.seed);
+    }
+
+    #[test]
+    fn chat_request_max_completion_tokens_alone_takes_effect() {
+        let config = serde_json::from_str::<ChatCompletionRequest>(
+            r#"{
+                "messages": [{"role": "user", "content": "hi"}],
+                "max_completion_tokens": 5
+            }"#,
+        )
+        .map(|req| req.to_sampling_config())
+        .expect("request payload deserializes");
+
+        assert_eq!(config.max_new_tokens, 5);
+    }
+
+    #[test]
+    fn completion_request_maps_new_sampling_fields_and_max_completion_tokens() {
+        let config: SamplingConfig = serde_json::from_str::<CompletionRequest>(
+            r#"{
+                "prompt": "Hello",
+                "temperature": 0.2,
+                "top_p": 0.7,
+                "top_k": 0,
+                "min_p": 0.0,
+                "repetition_penalty": 1.0,
+                "frequency_penalty": 0.1,
+                "presence_penalty": 0.3,
+                "max_tokens": 64,
+                "max_completion_tokens": 9,
+                "seed": 11,
+                "stop": ["END"]
+            }"#,
+        )
+        .map(|req| req.to_sampling_config())
+        .expect("request payload deserializes");
+
+        assert_eq!(config.temperature, 0.2);
+        assert_eq!(config.top_p, 0.7);
+        assert_eq!(config.top_k, 0);
+        assert_eq!(config.min_p, 0.0);
+        assert_eq!(config.repetition_penalty, 1.0);
+        assert_eq!(config.frequency_penalty, 0.1);
+        assert_eq!(config.presence_penalty, 0.3);
+        assert_eq!(config.max_new_tokens, 9);
+        assert_eq!(config.seed, 11);
+        assert_eq!(config.stop_sequences, vec!["END".to_owned()]);
+    }
+
+    #[test]
+    fn completion_request_defaults_and_max_completion_tokens_precedence() {
+        let defaults = SamplingConfig::default();
+        let default_config = serde_json::from_str::<CompletionRequest>(r#"{"prompt": "hi"}"#)
+            .map(|req| req.to_sampling_config())
+            .expect("request payload deserializes");
+        assert_eq!(default_config.top_k, defaults.top_k);
+        assert_eq!(default_config.min_p, defaults.min_p);
+        assert_eq!(
+            default_config.repetition_penalty,
+            defaults.repetition_penalty
+        );
+        assert_eq!(default_config.max_new_tokens, defaults.max_new_tokens);
+
+        let only_max_completion = serde_json::from_str::<CompletionRequest>(
+            r#"{"prompt": "hi", "max_completion_tokens": 5}"#,
+        )
+        .map(|req| req.to_sampling_config())
+        .expect("request payload deserializes");
+        assert_eq!(only_max_completion.max_new_tokens, 5);
+
+        let both = serde_json::from_str::<CompletionRequest>(
+            r#"{"prompt": "hi", "max_tokens": 50, "max_completion_tokens": 6}"#,
+        )
+        .map(|req| req.to_sampling_config())
+        .expect("request payload deserializes");
+        assert_eq!(both.max_new_tokens, 6);
     }
 }

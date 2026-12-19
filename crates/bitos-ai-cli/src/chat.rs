@@ -12,7 +12,10 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
-use bitos_ai_infer::{Sampler, SamplingConfig, StandardSampler, Utf8StreamDecoder};
+use bitos_ai_infer::{
+    InferError, InferResult, Sampler, SamplingConfig, SpeculativeConfig, SpeculativeDecoder,
+    SpeculativeMetrics, StandardSampler, Utf8StreamDecoder,
+};
 use bitos_ai_net::nostr::{
     DvmClient, InMemoryRelayBus, NostrKeypair, RelayPool, RelayTransport, WebSocketRelayTransport,
 };
@@ -23,10 +26,13 @@ use rustls::pki_types::{CertificateDer, ServerName};
 use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 
 use crate::cli::{ChatArgs, RuntimeModeArg};
-use crate::model_io::{LoadedTokenizer, load_local_model};
+use crate::model_io::{LoadedLocalModel, LoadedTokenizer, load_local_model};
 
 const DEFAULT_SYSTEM_PROMPT: &str =
     "You are BitOS Intelligence, a helpful local-first AI assistant.";
+const DRAFT_K_MIN: usize = 1;
+const DRAFT_K_MAX: usize = 16;
+const DEFAULT_TOP_P: f32 = 0.9;
 
 /// Narrow port trait for interactive chat backends (ISP).
 pub trait ChatBackend {
@@ -175,6 +181,167 @@ impl ChatBackend for LocalChatBackend {
             full_reply.push_str(&tail);
         }
         Ok(full_reply)
+    }
+}
+
+/// Local speculative decoding chat backend pairing a draft model with a target model (`--mode local`).
+pub struct SpeculativeChatBackend {
+    target: LoadedLocalModel,
+    draft: LoadedLocalModel,
+    config: SpeculativeConfig,
+    last_metrics: Option<SpeculativeMetrics>,
+}
+
+impl SpeculativeChatBackend {
+    /// Initialize a local speculative chat backend from [`ChatArgs`].
+    pub fn from_args(args: &ChatArgs) -> Result<Self> {
+        validate_draft_args(args)?;
+        let draft_path = args
+            .draft_model
+            .as_deref()
+            .context("`--draft-model` is required for speculative chat")?;
+        let target = load_local_model(
+            args.model.as_deref(),
+            args.tokenizer.as_deref(),
+            "bitos-nano-local",
+        )
+        .context("failed to load target model for speculative chat")?;
+        let draft = load_local_model(
+            Some(draft_path),
+            args.tokenizer.as_deref(),
+            "bitos-nano-draft",
+        )
+        .with_context(|| format!("failed to load draft model {}", draft_path.display()))?;
+        let config = SpeculativeConfig {
+            draft_k: args.draft_k,
+            max_new_tokens: args.max_tokens,
+            temperature: args.temp,
+            seed: 42,
+        };
+        Self::new(target, draft, config)
+    }
+
+    /// Build a speculative chat backend from loaded target/draft models and config.
+    pub fn new(
+        target: LoadedLocalModel,
+        draft: LoadedLocalModel,
+        config: SpeculativeConfig,
+    ) -> Result<Self> {
+        config
+            .validate()
+            .context("invalid speculative decoding config")?;
+
+        let target_vocab = target.model.config().vocab_size;
+        let tokenizer_vocab = target.tokenizer.vocab_size();
+        if target_vocab != tokenizer_vocab {
+            bail!(
+                "target model vocab_size {target_vocab} does not match tokenizer vocab_size {tokenizer_vocab}"
+            );
+        }
+        let draft_vocab = draft.model.config().vocab_size;
+        if draft_vocab != target_vocab {
+            bail!(
+                "draft model vocab_size {draft_vocab} does not match target/tokenizer vocab_size {target_vocab}"
+            );
+        }
+        if draft.tokenizer.vocab_size() != tokenizer_vocab {
+            bail!(
+                "draft tokenizer vocab_size {} does not match target tokenizer vocab_size {tokenizer_vocab}",
+                draft.tokenizer.vocab_size()
+            );
+        }
+
+        // Reuse SpeculativeDecoder's compatibility guard (equal draft/target vocab).
+        SpeculativeDecoder::new(&draft.model, &target.model, &target.tokenizer)
+            .context("incompatible draft and target models")?;
+
+        Ok(Self {
+            target,
+            draft,
+            config,
+            last_metrics: None,
+        })
+    }
+
+    /// Telemetry from the most recent speculative reply, if any.
+    #[allow(dead_code)] // Exercised by unit tests; binary crate exposes no lib API.
+    #[must_use]
+    pub const fn last_metrics(&self) -> Option<SpeculativeMetrics> {
+        self.last_metrics
+    }
+}
+
+impl ChatBackend for SpeculativeChatBackend {
+    fn mode_name(&self) -> &'static str {
+        "local"
+    }
+
+    fn model_name(&self) -> &str {
+        &self.target.model_name
+    }
+
+    fn set_model(&mut self, model: String) {
+        self.target.model_name = model;
+    }
+
+    fn stream_reply(
+        &mut self,
+        messages: &[ChatMessage],
+        on_chunk: &mut dyn FnMut(&str) -> Result<()>,
+    ) -> Result<String> {
+        let encoded = ChatTemplate::new()
+            .encode_messages(&self.target.tokenizer, messages, true)
+            .context("failed to encode chat prompt")?;
+
+        let max_seq_len = self
+            .target
+            .model
+            .config()
+            .max_seq_len
+            .min(self.draft.model.config().max_seq_len);
+        let prompt_ids: Vec<usize> = if encoded.input_ids.len() >= max_seq_len {
+            let keep = max_seq_len
+                .saturating_sub(1)
+                .max(1)
+                .min(encoded.input_ids.len());
+            encoded.input_ids[encoded.input_ids.len() - keep..]
+                .iter()
+                .map(|&id| id as usize)
+                .collect()
+        } else {
+            encoded.input_ids.iter().map(|&id| id as usize).collect()
+        };
+
+        // An empty prompt is normalized to `[0]` by the decoder and still occupies one slot.
+        let prompt_len = prompt_ids.len().max(1);
+        let available = max_seq_len.saturating_sub(prompt_len);
+        let effective_max_new_tokens = self.config.max_new_tokens.min(available);
+        if effective_max_new_tokens == 0 {
+            self.last_metrics = None;
+            return Ok(String::new());
+        }
+
+        let config = SpeculativeConfig {
+            max_new_tokens: effective_max_new_tokens,
+            ..self.config
+        };
+        let decoder = SpeculativeDecoder::new(
+            &self.draft.model,
+            &self.target.model,
+            &self.target.tokenizer,
+        )
+        .context("failed to initialize speculative decoder")?;
+
+        let mut callback = |delta: &str| -> InferResult<()> {
+            on_chunk(delta)
+                .map_err(|err| InferError::Agent(format!("chat output callback failed: {err:#}")))
+        };
+        let output = decoder
+            .generate_from_ids_stream(&prompt_ids, config, &mut callback)
+            .context("speculative decoding failed")?;
+
+        self.last_metrics = Some(output.metrics);
+        Ok(output.text)
     }
 }
 
@@ -863,6 +1030,27 @@ fn parse_relay_csv(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+fn validate_draft_args(args: &ChatArgs) -> Result<()> {
+    if !(DRAFT_K_MIN..=DRAFT_K_MAX).contains(&args.draft_k) {
+        bail!(
+            "`--draft-k` must be between {DRAFT_K_MIN} and {DRAFT_K_MAX} (got {})",
+            args.draft_k
+        );
+    }
+    if args.draft_model.is_none() {
+        return Ok(());
+    }
+    if !matches!(args.mode, RuntimeModeArg::Local) {
+        bail!("`--draft-model` is only supported with `--mode local`");
+    }
+    if (args.top_p - DEFAULT_TOP_P).abs() > 1e-6 {
+        bail!(
+            "`--top-p` is not supported with `--draft-model` (speculative decoding uses temperature and seed only)"
+        );
+    }
+    Ok(())
+}
+
 fn nostr_keys_from_env() -> Result<NostrKeypair> {
     // Rule #13: never log the `nsec` private key read from the environment.
     if let Ok(nsec) = std::env::var("BITOS_AI_NOSTR_NSEC")
@@ -875,14 +1063,21 @@ fn nostr_keys_from_env() -> Result<NostrKeypair> {
 
 /// Entry point for `bitos-ai chat` wired from `main.rs`.
 pub fn run_chat(args: &ChatArgs) -> Result<()> {
+    validate_draft_args(args)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
 
     match args.mode {
         RuntimeModeArg::Local => {
-            let backend = LocalChatBackend::from_args(args)?;
-            let mut repl = ChatRepl::new(backend);
-            repl.run_io(stdin.lock(), &mut stdout)
+            if args.draft_model.is_some() {
+                let backend = SpeculativeChatBackend::from_args(args)?;
+                let mut repl = ChatRepl::new(backend);
+                repl.run_io(stdin.lock(), &mut stdout)
+            } else {
+                let backend = LocalChatBackend::from_args(args)?;
+                let mut repl = ChatRepl::new(backend);
+                repl.run_io(stdin.lock(), &mut stdout)
+            }
         }
         RuntimeModeArg::Remote => {
             let endpoint = args
@@ -940,13 +1135,20 @@ pub fn run_chat(args: &ChatArgs) -> Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::BTreeMap;
     use std::io::Cursor;
     use std::net::TcpListener;
+    use std::path::PathBuf;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
+    use bitos_ai_core::nn::Linear;
+    use bitos_ai_core::{DType, Device, Tensor, Var};
+    use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_net::nostr::DvmProvider;
+    use bitos_ai_tokenizer::ByteLevelTokenizer;
     use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
     use rustls::{ServerConfig, ServerConnection};
 
@@ -1185,6 +1387,8 @@ mod tests {
             temp: 0.0,
             top_p: 0.9,
             max_tokens: 6,
+            draft_model: None,
+            draft_k: 4,
         };
         let backend = LocalChatBackend::from_args(&args).unwrap();
         let mut repl = ChatRepl::new(backend);
@@ -1522,7 +1726,326 @@ mod tests {
             temp: 0.7,
             top_p: 0.9,
             max_tokens: 16,
+            draft_model: None,
+            draft_k: 4,
         };
         assert!(run_chat(&args).is_err());
+    }
+
+    fn temp_test_dir(tag: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let dir =
+            std::env::temp_dir().join(format!("bitos-chat-{tag}-{}-{nanos}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn test_model_config(max_seq_len: usize) -> ModelConfig {
+        ModelConfig {
+            vocab_size: ByteLevelTokenizer::new().vocab_size(),
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: false,
+        }
+    }
+
+    fn write_test_model(path: &Path, config: &ModelConfig, seed: u64) -> Result<()> {
+        let mut model = TransformerLM::new(config.clone(), seed)
+            .map_err(anyhow::Error::from)
+            .context("failed to build test model")?;
+        let weight = Tensor::zeros([config.vocab_size, config.d_model], DType::F32, Device::Cpu)
+            .map_err(anyhow::Error::from)
+            .context("failed to allocate zero logits")?;
+        model.lm_head = Some(Linear {
+            weight: Var::param(weight),
+            bias: None,
+        });
+        let mut metadata = BTreeMap::new();
+        config
+            .insert_safetensors_metadata(&mut metadata)
+            .map_err(anyhow::Error::from)
+            .context("failed to encode model config metadata")?;
+        model
+            .save_safetensors(path, &metadata)
+            .map_err(anyhow::Error::from)
+            .context("failed to save test model")
+    }
+
+    fn local_args(
+        model: Option<PathBuf>,
+        draft_model: Option<PathBuf>,
+        max_tokens: usize,
+        draft_k: usize,
+    ) -> ChatArgs {
+        ChatArgs {
+            mode: RuntimeModeArg::Local,
+            model,
+            endpoint: None,
+            npub: None,
+            relays: None,
+            tokenizer: None,
+            temp: 0.0,
+            top_p: 0.9,
+            max_tokens,
+            draft_model,
+            draft_k,
+        }
+    }
+
+    fn chat_messages(user: &str) -> Vec<ChatMessage> {
+        vec![
+            ChatMessage::system(DEFAULT_SYSTEM_PROMPT),
+            ChatMessage::user(user),
+        ]
+    }
+
+    #[test]
+    fn speculative_backend_streams_losslessly_and_matches_local_greedy() {
+        let dir = temp_test_dir("spec-greedy");
+        let config = test_model_config(256);
+        let target_path = dir.join("target.safetensors");
+        let draft_path = dir.join("draft.safetensors");
+        write_test_model(&target_path, &config, 11).unwrap();
+        write_test_model(&draft_path, &config, 22).unwrap();
+
+        let messages = chat_messages("Hello BitOS");
+
+        let mut local =
+            LocalChatBackend::from_args(&local_args(Some(target_path.clone()), None, 8, 4))
+                .unwrap();
+        let mut local_chunks = Vec::new();
+        let local_reply = local
+            .stream_reply(&messages, &mut |delta| {
+                local_chunks.push(delta.to_owned());
+                Ok(())
+            })
+            .unwrap();
+
+        let mut speculative = SpeculativeChatBackend::from_args(&local_args(
+            Some(target_path),
+            Some(draft_path),
+            8,
+            4,
+        ))
+        .unwrap();
+        let mut spec_chunks = Vec::new();
+        let spec_reply = speculative
+            .stream_reply(&messages, &mut |delta| {
+                spec_chunks.push(delta.to_owned());
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(spec_reply, local_reply);
+        assert_eq!(spec_reply, "\0".repeat(8));
+        assert_eq!(local_chunks.concat(), local_reply);
+        assert_eq!(spec_chunks.concat(), spec_reply);
+        assert_ne!(spec_chunks.len(), 0);
+
+        let metrics = speculative.last_metrics().unwrap();
+        assert_eq!(metrics.total_tokens, 8);
+        assert_eq!(metrics.draft_tokens_proposed, 7);
+        assert_eq!(metrics.draft_tokens_accepted, 7);
+        assert_eq!(metrics.target_forward_calls, 3);
+        assert!((metrics.acceptance_rate() - 1.0).abs() < 1e-6);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speculative_backend_propagates_stream_callback_errors() {
+        let dir = temp_test_dir("spec-callback");
+        let config = test_model_config(256);
+        let target_path = dir.join("target.safetensors");
+        let draft_path = dir.join("draft.safetensors");
+        write_test_model(&target_path, &config, 11).unwrap();
+        write_test_model(&draft_path, &config, 22).unwrap();
+
+        let mut backend = SpeculativeChatBackend::from_args(&local_args(
+            Some(target_path),
+            Some(draft_path),
+            4,
+            4,
+        ))
+        .unwrap();
+        let err = backend
+            .stream_reply(&chat_messages("Hi"), &mut |_| {
+                Err(anyhow::anyhow!("sink unavailable"))
+            })
+            .unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("sink unavailable"),
+            "unexpected error: {message}"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speculative_backend_trims_long_prompts_to_context_capacity() {
+        let dir = temp_test_dir("spec-capacity");
+        let config = test_model_config(64);
+        let target_path = dir.join("target.safetensors");
+        let draft_path = dir.join("draft.safetensors");
+        write_test_model(&target_path, &config, 11).unwrap();
+        write_test_model(&draft_path, &config, 22).unwrap();
+
+        let mut backend = SpeculativeChatBackend::from_args(&local_args(
+            Some(target_path),
+            Some(draft_path),
+            10,
+            4,
+        ))
+        .unwrap();
+        let long_prompt = "long prompt ".repeat(20);
+        let mut chunks = Vec::new();
+        let reply = backend
+            .stream_reply(&chat_messages(&long_prompt), &mut |delta| {
+                chunks.push(delta.to_owned());
+                Ok(())
+            })
+            .unwrap();
+
+        assert_eq!(reply, "\0");
+        assert_eq!(chunks.concat(), reply);
+        let metrics = backend.last_metrics().unwrap();
+        assert_eq!(metrics.total_tokens, 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speculative_backend_rejects_draft_vocab_mismatch() {
+        let dir = temp_test_dir("spec-vocab");
+        let config = test_model_config(64);
+        let target_path = dir.join("target.safetensors");
+        write_test_model(&target_path, &config, 11).unwrap();
+        let target = load_local_model(Some(&target_path), None, "target").unwrap();
+
+        let draft_config = ModelConfig {
+            vocab_size: 128,
+            ..config
+        };
+        let draft_model = TransformerLM::new(draft_config.clone(), 7).unwrap();
+        let draft = LoadedLocalModel {
+            config: draft_config,
+            model: draft_model,
+            tokenizer: LoadedTokenizer::byte(),
+            model_name: "draft".to_owned(),
+        };
+
+        let Err(err) = SpeculativeChatBackend::new(target, draft, SpeculativeConfig::default())
+        else {
+            panic!("expected vocab mismatch error");
+        };
+        let message = format!("{err:#}");
+        assert!(message.contains("vocab_size"), "{message}");
+        assert!(message.contains("128"), "{message}");
+        assert!(message.contains("263"), "{message}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speculative_backend_from_args_errors_for_missing_and_malformed_draft() {
+        let dir = temp_test_dir("spec-load");
+        let config = test_model_config(64);
+        let target_path = dir.join("target.safetensors");
+        write_test_model(&target_path, &config, 11).unwrap();
+
+        let missing = dir.join("missing.safetensors");
+        let err = SpeculativeChatBackend::from_args(&local_args(
+            Some(target_path.clone()),
+            Some(missing),
+            4,
+            4,
+        ))
+        .err()
+        .unwrap();
+        let message = format!("{err:#}");
+        assert!(message.contains("draft model"), "{message}");
+        assert!(message.contains("missing.safetensors"), "{message}");
+
+        let malformed = dir.join("malformed.safetensors");
+        std::fs::write(&malformed, b"not a safetensors file").unwrap();
+        let err = SpeculativeChatBackend::from_args(&local_args(
+            Some(target_path),
+            Some(malformed),
+            4,
+            4,
+        ))
+        .err()
+        .unwrap();
+        let message = format!("{err:#}");
+        assert!(message.contains("draft model"), "{message}");
+        assert!(message.contains("malformed.safetensors"), "{message}");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn speculative_draft_validation_rejects_invalid_flags() {
+        for bad_k in [0_usize, DRAFT_K_MAX + 1] {
+            let mut args = local_args(None, None, 8, bad_k);
+            let err = validate_draft_args(&args).unwrap_err();
+            assert!(
+                err.to_string().contains("--draft-k"),
+                "unexpected error: {err}"
+            );
+            args.draft_k = 4;
+            assert!(validate_draft_args(&args).is_ok());
+        }
+
+        for k in [DRAFT_K_MIN, DRAFT_K_MAX] {
+            let args = local_args(None, None, 8, k);
+            assert!(validate_draft_args(&args).is_ok());
+        }
+
+        for mode in [RuntimeModeArg::Remote, RuntimeModeArg::Nostr] {
+            let mut args = local_args(None, Some(PathBuf::from("draft.safetensors")), 8, 4);
+            args.mode = mode;
+            let err = validate_draft_args(&args).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("--draft-model"), "{message}");
+            assert!(message.contains("--mode local"), "{message}");
+        }
+
+        let mut args = local_args(None, Some(PathBuf::from("draft.safetensors")), 8, 4);
+        args.top_p = 0.8;
+        let err = validate_draft_args(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("--top-p"),
+            "unexpected error: {err}"
+        );
+
+        let mut args = local_args(None, None, 8, 4);
+        args.top_p = 0.8;
+        assert!(validate_draft_args(&args).is_ok());
+    }
+
+    #[test]
+    fn run_chat_rejects_invalid_draft_configuration_before_runtime_io() {
+        let mut remote = local_args(None, Some(PathBuf::from("draft.safetensors")), 8, 4);
+        remote.mode = RuntimeModeArg::Remote;
+        let err = run_chat(&remote).unwrap_err();
+        assert!(err.to_string().contains("--draft-model"));
+
+        let args = local_args(None, None, 8, 0);
+        let err = run_chat(&args).unwrap_err();
+        assert!(err.to_string().contains("--draft-k"));
+
+        let mut args = local_args(None, Some(PathBuf::from("draft.safetensors")), 8, 4);
+        args.top_p = 0.5;
+        let err = run_chat(&args).unwrap_err();
+        assert!(err.to_string().contains("--top-p"));
     }
 }

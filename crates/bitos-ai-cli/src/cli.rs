@@ -260,6 +260,12 @@ pub struct ChatArgs {
     pub top_p: f32,
     #[arg(long, env = "BITOS_AI_MAX_TOKENS", default_value_t = 256)]
     pub max_tokens: usize,
+    /// Optional draft model (`.safetensors`) for lossless speculative decoding in `--mode local`.
+    #[arg(long, env = "BITOS_AI_DRAFT_MODEL")]
+    pub draft_model: Option<PathBuf>,
+    /// Draft tokens proposed per target verification step (`1..=16`; default 4).
+    #[arg(long, env = "BITOS_AI_DRAFT_K", default_value_t = 4)]
+    pub draft_k: usize,
 }
 
 #[derive(Debug, Args)]
@@ -1786,5 +1792,32 @@ mod tests {
         };
         assert_eq!(args.adapter_out, Some(PathBuf::from("out/adapter.btla")));
         assert_eq!(args.adapter_id, "community-lora");
+    }
+
+    #[test]
+    fn parses_chat_speculative_draft_flags_and_defaults() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "chat"]).unwrap();
+        let Commands::Chat(args) = defaults.command else {
+            panic!("expected chat subcommand");
+        };
+        assert_eq!(args.draft_model, None);
+        assert_eq!(args.draft_k, 4);
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "chat",
+            "--mode",
+            "local",
+            "--draft-model",
+            "draft.safetensors",
+            "--draft-k",
+            "6",
+        ])
+        .unwrap();
+        let Commands::Chat(args) = parsed.command else {
+            panic!("expected chat subcommand");
+        };
+        assert_eq!(args.draft_model, Some(PathBuf::from("draft.safetensors")));
+        assert_eq!(args.draft_k, 6);
     }
 }
