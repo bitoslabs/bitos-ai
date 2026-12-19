@@ -364,7 +364,8 @@ impl AppConfig {
             | Commands::Hub { .. }
             | Commands::Eval(_)
             | Commands::Quantize(_)
-            | Commands::Data { .. } => Ok(()),
+            | Commands::Data { .. }
+            | Commands::Marketplace(_) => Ok(()),
         }
     }
 

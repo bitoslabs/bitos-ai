@@ -63,6 +63,8 @@ pub enum Commands {
     Worker(WorkerArgs),
     /// Run AI Agent runtime with tool/function calling and memory.
     Agent(AgentArgs),
+    /// Interact with the Compute Marketplace HTTP API (workers, jobs, escrow, tick).
+    Marketplace(MarketplaceArgs),
 }
 
 #[derive(Debug, Subcommand)]
@@ -468,6 +470,167 @@ pub struct AgentArgs {
     pub allowed_hosts: String,
 }
 
+/// Arguments shared by all `bitos-ai marketplace` subcommands.
+#[derive(Debug, Args)]
+pub struct MarketplaceArgs {
+    /// Base URL of the marketplace HTTP API server.
+    #[arg(
+        long,
+        global = true,
+        env = "BITOS_AI_ENDPOINT",
+        default_value = "http://127.0.0.1:8080"
+    )]
+    pub endpoint: String,
+    /// Bearer API key sent as `Authorization: Bearer <key>` (never printed).
+    #[arg(long, global = true, env = "BITOS_AI_API_KEY")]
+    pub api_key: Option<String>,
+    /// Print raw API responses as pretty JSON instead of summaries.
+    #[arg(long, global = true, default_value_t = false)]
+    pub json: bool,
+    /// Marketplace action to execute.
+    #[command(subcommand)]
+    pub action: MarketplaceAction,
+}
+
+/// Top-level marketplace API actions.
+#[derive(Debug, Subcommand)]
+pub enum MarketplaceAction {
+    /// List, register, or deregister marketplace workers.
+    Workers {
+        #[command(subcommand)]
+        action: MarketplaceWorkersAction,
+    },
+    /// List, submit, complete, fail, or cancel marketplace jobs.
+    Jobs {
+        #[command(subcommand)]
+        action: MarketplaceJobsAction,
+    },
+    /// Credit a requester's escrow balance on a Lightning or Cashu rail.
+    Deposit(MarketplaceDepositArgs),
+    /// Advance marketplace logical time and expire stale workers/escrows.
+    Tick(MarketplaceTickArgs),
+}
+
+/// Worker subcommands for the marketplace API.
+#[derive(Debug, Subcommand)]
+pub enum MarketplaceWorkersAction {
+    /// List all registered workers.
+    List,
+    /// Register or update a worker from a JSON profile file.
+    Register {
+        /// Path to a `WorkerProfile` JSON file.
+        #[arg(long, value_name = "PATH")]
+        profile: PathBuf,
+    },
+    /// Deregister a worker by ID.
+    Deregister {
+        /// Worker identifier to remove.
+        #[arg(long)]
+        worker_id: String,
+    },
+}
+
+/// Job subcommands for the marketplace API.
+#[derive(Debug, Subcommand)]
+pub enum MarketplaceJobsAction {
+    /// List active job assignments and settlement history.
+    List,
+    /// Submit a job from a JSON request file.
+    Submit {
+        /// Path to a `MarketplaceJobRequest` JSON file.
+        #[arg(long, value_name = "PATH")]
+        request: PathBuf,
+        /// Optional logical timestamp in milliseconds.
+        #[arg(long)]
+        now_ms: Option<u64>,
+    },
+    /// Complete an active job and settle its escrow.
+    Complete(MarketplaceCompleteArgs),
+    /// Fail an active job and refund its escrow.
+    Fail(MarketplaceFailArgs),
+    /// Cancel an active job and refund its escrow.
+    Cancel(MarketplaceCancelArgs),
+}
+
+/// Arguments for `bitos-ai marketplace jobs complete`.
+#[derive(Debug, Args)]
+pub struct MarketplaceCompleteArgs {
+    /// Identifier of the active job.
+    #[arg(long)]
+    pub job_id: String,
+    /// Actual settlement cost in millisatoshis.
+    #[arg(long)]
+    pub cost_msats: u64,
+    /// Actual execution latency in milliseconds.
+    #[arg(long)]
+    pub latency_ms: f64,
+    /// Settlement proof reference (for example a Zap receipt event ID).
+    #[arg(long)]
+    pub settlement_ref: String,
+    /// Optional logical timestamp in milliseconds.
+    #[arg(long)]
+    pub now_ms: Option<u64>,
+}
+
+/// Arguments for `bitos-ai marketplace jobs fail`.
+#[derive(Debug, Args)]
+pub struct MarketplaceFailArgs {
+    /// Identifier of the active job.
+    #[arg(long)]
+    pub job_id: String,
+    /// Failure reason recorded on the refund.
+    #[arg(long)]
+    pub reason: String,
+    /// Optional actual execution latency in milliseconds.
+    #[arg(long)]
+    pub latency_ms: Option<f64>,
+    /// Optional logical timestamp in milliseconds.
+    #[arg(long)]
+    pub now_ms: Option<u64>,
+}
+
+/// Arguments for `bitos-ai marketplace jobs cancel`.
+#[derive(Debug, Args)]
+pub struct MarketplaceCancelArgs {
+    /// Identifier of the active job.
+    #[arg(long)]
+    pub job_id: String,
+    /// Optional logical timestamp in milliseconds.
+    #[arg(long)]
+    pub now_ms: Option<u64>,
+}
+
+/// Arguments for `bitos-ai marketplace deposit`.
+#[derive(Debug, Args)]
+pub struct MarketplaceDepositArgs {
+    /// Requester identifier whose escrow balance is credited.
+    #[arg(long)]
+    pub owner_id: String,
+    /// Payment rail: `lightning` or `cashu:<mint_url>`.
+    #[arg(long)]
+    pub rail: String,
+    /// Deposit amount in millisatoshis.
+    #[arg(long)]
+    pub amount_msats: u64,
+    /// Optional logical timestamp in milliseconds.
+    #[arg(long)]
+    pub now_ms: Option<u64>,
+}
+
+/// Arguments for `bitos-ai marketplace tick`.
+#[derive(Debug, Args)]
+pub struct MarketplaceTickArgs {
+    /// Workers without a heartbeat within this window are marked offline.
+    #[arg(long = "heartbeat-timeout-ms")]
+    pub heartbeat_timeout: u64,
+    /// Escrows older than this window are refunded.
+    #[arg(long = "escrow-timeout-ms")]
+    pub escrow_timeout: u64,
+    /// Optional logical timestamp in milliseconds.
+    #[arg(long = "now-ms")]
+    pub now: Option<u64>,
+}
+
 #[cfg(test)]
 mod tests {
     use clap::CommandFactory;
@@ -652,5 +815,234 @@ mod tests {
                 action: HubAction::Verify(ref v)
             } if v.id_or_hash == "x" && v.manifest.is_none()
         ));
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_marketplace_workers_and_jobs_subcommands() {
+        let list = Cli::try_parse_from([
+            "bitos-ai",
+            "marketplace",
+            "workers",
+            "list",
+            "--endpoint",
+            "http://127.0.0.1:9",
+            "--api-key",
+            "test-key",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            list.command,
+            Commands::Marketplace(ref m)
+                if m.endpoint == "http://127.0.0.1:9"
+                    && m.api_key.as_deref() == Some("test-key")
+                    && m.json
+                    && matches!(m.action, MarketplaceAction::Workers { action: MarketplaceWorkersAction::List })
+        ));
+
+        // Global marketplace flags are accepted before nested subcommands too.
+        let register = Cli::try_parse_from([
+            "bitos-ai",
+            "marketplace",
+            "--endpoint",
+            "http://127.0.0.1:9",
+            "--json",
+            "workers",
+            "register",
+            "--profile",
+            "worker.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            register.command,
+            Commands::Marketplace(ref m)
+                if m.endpoint == "http://127.0.0.1:9"
+                    && m.json
+                    && matches!(
+                        m.action,
+                        MarketplaceAction::Workers {
+                            action: MarketplaceWorkersAction::Register { ref profile }
+                        } if profile == std::path::Path::new("worker.json")
+                    )
+        ));
+
+        let deregister = Cli::try_parse_from([
+            "bitos-ai",
+            "marketplace",
+            "workers",
+            "deregister",
+            "--worker-id",
+            "worker-1",
+        ])
+        .unwrap();
+        assert!(matches!(
+            deregister.command,
+            Commands::Marketplace(ref m)
+                if matches!(
+                    m.action,
+                    MarketplaceAction::Workers {
+                        action: MarketplaceWorkersAction::Deregister { ref worker_id }
+                    } if worker_id == "worker-1"
+                )
+        ));
+
+        let submit = Cli::try_parse_from([
+            "bitos-ai",
+            "marketplace",
+            "jobs",
+            "submit",
+            "--request",
+            "job.json",
+            "--now-ms",
+            "1000",
+        ])
+        .unwrap();
+        assert!(matches!(
+            submit.command,
+            Commands::Marketplace(ref m)
+                if matches!(
+                    m.action,
+                    MarketplaceAction::Jobs {
+                        action: MarketplaceJobsAction::Submit { ref request, now_ms: Some(1000) }
+                    } if request == std::path::Path::new("job.json")
+                )
+        ));
+
+        let complete = Cli::try_parse_from([
+            "bitos-ai",
+            "marketplace",
+            "jobs",
+            "complete",
+            "--job-id",
+            "job-1",
+            "--cost-msats",
+            "200",
+            "--latency-ms",
+            "150.5",
+            "--settlement-ref",
+            "zap-1",
+            "--now-ms",
+            "1500",
+        ])
+        .unwrap();
+        assert!(matches!(
+            complete.command,
+            Commands::Marketplace(ref m)
+                if matches!(
+                    m.action,
+                    MarketplaceAction::Jobs {
+                        action: MarketplaceJobsAction::Complete(ref c)
+                    } if c.job_id == "job-1"
+                        && c.cost_msats == 200
+                        && (c.latency_ms - 150.5).abs() < 1e-9
+                        && c.settlement_ref == "zap-1"
+                        && c.now_ms == Some(1500)
+                )
+        ));
+
+        let fail = Cli::try_parse_from([
+            "bitos-ai",
+            "marketplace",
+            "jobs",
+            "fail",
+            "--job-id",
+            "job-2",
+            "--reason",
+            "worker timeout",
+        ])
+        .unwrap();
+        assert!(matches!(
+            fail.command,
+            Commands::Marketplace(ref m)
+                if matches!(
+                    m.action,
+                    MarketplaceAction::Jobs {
+                        action: MarketplaceJobsAction::Fail(ref f)
+                    } if f.job_id == "job-2"
+                        && f.reason == "worker timeout"
+                        && f.latency_ms.is_none()
+                        && f.now_ms.is_none()
+                )
+        ));
+
+        let cancel = Cli::try_parse_from([
+            "bitos-ai",
+            "marketplace",
+            "jobs",
+            "cancel",
+            "--job-id",
+            "job-3",
+            "--now-ms",
+            "600",
+        ])
+        .unwrap();
+        assert!(matches!(
+            cancel.command,
+            Commands::Marketplace(ref m)
+                if matches!(
+                    m.action,
+                    MarketplaceAction::Jobs {
+                        action: MarketplaceJobsAction::Cancel(ref c)
+                    } if c.job_id == "job-3" && c.now_ms == Some(600)
+                )
+        ));
+    }
+
+    #[test]
+    fn parses_marketplace_deposit_tick_and_rejects_unknown_subcommands() {
+        let deposit = Cli::try_parse_from([
+            "bitos-ai",
+            "marketplace",
+            "deposit",
+            "--owner-id",
+            "requester",
+            "--rail",
+            "cashu:https://mint.example",
+            "--amount-msats",
+            "10000",
+            "--now-ms",
+            "900",
+        ])
+        .unwrap();
+        assert!(matches!(
+            deposit.command,
+            Commands::Marketplace(MarketplaceArgs {
+                action: MarketplaceAction::Deposit(ref d),
+                ..
+            }) if d.owner_id == "requester"
+                && d.rail == "cashu:https://mint.example"
+                && d.amount_msats == 10_000
+                && d.now_ms == Some(900)
+        ));
+
+        let tick = Cli::try_parse_from([
+            "bitos-ai",
+            "marketplace",
+            "tick",
+            "--heartbeat-timeout-ms",
+            "1000",
+            "--escrow-timeout-ms",
+            "2000",
+        ])
+        .unwrap();
+        assert!(matches!(
+            tick.command,
+            Commands::Marketplace(MarketplaceArgs {
+                action: MarketplaceAction::Tick(ref t),
+                ..
+            }) if t.heartbeat_timeout == 1_000
+                && t.escrow_timeout == 2_000
+                && t.now.is_none()
+        ));
+
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "marketplace", "bogus"]).is_err(),
+            "unknown marketplace subcommand must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "marketplace", "workers"]).is_err(),
+            "missing nested workers subcommand must be rejected"
+        );
     }
 }

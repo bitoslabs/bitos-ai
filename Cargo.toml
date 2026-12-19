@@ -33,6 +33,7 @@ bitos-ai-infer = { path = "crates/bitos-ai-infer" }
 bitos-ai-quant = { path = "crates/bitos-ai-quant" }
 bitos-ai-net = { path = "crates/bitos-ai-net" }
 bitos-ai-api = { path = "crates/bitos-ai-api" }
+bitos-ai-sdk = { path = "crates/bitos-ai-sdk" }
 
 # Core external dependencies
 thiserror = "2"

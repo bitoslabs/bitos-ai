@@ -5,6 +5,7 @@ mod chat;
 mod cli;
 mod cmd_data;
 mod cmd_hub;
+mod cmd_marketplace;
 mod cmd_nostr;
 mod cmd_quantize;
 mod cmd_train;
@@ -443,6 +444,7 @@ fn main() -> Result<()> {
         },
         Commands::Worker(args) => cmd_worker::run_worker(args)?,
         Commands::Agent(args) => agent::run_agent(args)?,
+        Commands::Marketplace(args) => cmd_marketplace::run_marketplace(args)?,
     }
 
     Ok(())

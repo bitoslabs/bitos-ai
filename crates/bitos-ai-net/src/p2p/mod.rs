@@ -5,8 +5,13 @@ pub mod diloco;
 pub mod fault_tolerance;
 pub mod lora_swarm;
 pub mod pipeline;
+#[cfg(feature = "p2p-quic")]
+pub mod quic_transport;
 pub mod tensor_wire;
 pub mod transport;
+
+#[cfg(feature = "p2p-quic")]
+pub use quic_transport::{QuicP2pTransport, QuicTransportConfig};
 
 pub use diloco::{
     DilocoConfig, DilocoCoordinator, LocalRoundOutcome, P2pGradientSync, PseudoGradient,

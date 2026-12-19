@@ -50,6 +50,7 @@ bitos-ai-infer.workspace = true
 bitos-ai-quant.workspace = true
 bitos-ai-net.workspace = true
 bitos-ai-api.workspace = true
+bitos-ai-sdk.workspace = true
 
 [dev-dependencies]
 tungstenite = { version = "0.29", features = ["handshake"] }
