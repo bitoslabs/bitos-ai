@@ -129,7 +129,7 @@ impl Iterator for JsonlStream {
 pub const DEFAULT_CODE_AND_DOC_EXTENSIONS: &[&str] =
     &["txt", "md", "rs", "py", "ts", "js", "toml", "json"];
 
-const SKIPPED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv"];
+pub(crate) const SKIPPED_DIRS: &[&str] = &[".git", "target", "node_modules", ".venv"];
 
 /// Streaming directory walker for Markdown, plain text, and code repositories.
 ///

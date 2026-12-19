@@ -1,22 +1,38 @@
-//! `bitos-ai lora` — LoRA Swarm adapter merge CLI (Linear / TIES / DARE).
+//! `bitos-ai lora` — LoRA Swarm adapter publish/list/pull/fetch and merge CLI
+//! (Linear / TIES / DARE).
 //!
 //! Reads `.btla` adapters produced by `bitos-ai train --lora-rank --adapter-out`,
-//! merges them into dense weight deltas keyed by model weight names, and either
-//! writes the dense delta map (`.safetensors`) or applies it to a base model.
+//! publishes/fetches them over the Nostr + Blossom Hub protocol, merges them into
+//! dense weight deltas keyed by model weight names, and either writes the dense
+//! delta map (`.safetensors`) or applies it to a base model.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, anyhow, bail};
 use bitos_ai_core::{Tensor, Var};
 use bitos_ai_model::{TransformerLM, load_safetensors_auto, save_safetensors};
+use bitos_ai_net::nostr::{
+    BlossomClient, HttpBlossomTransport, HubArtifactManifest, HubClient, NostrKeypair, RelayPool,
+    WebSocketRelayTransport,
+};
 use bitos_ai_net::p2p::{
-    DareConfig, LinearMergeConfig, LoraAdapter, LoraMergeMethod, MergedLoraDelta, TiesConfig,
-    merge_lora_adapters,
+    ActivationCodec, DareConfig, LinearMergeConfig, LoraAdapter, LoraHubMetadata, LoraMergeMethod,
+    LoraSwarmClient, MergedLoraDelta, TiesConfig, merge_lora_adapters,
 };
 use serde::Serialize;
 
-use crate::cli::{LoraAction, LoraMergeArgs, LoraMergeMethodArg};
+use crate::cli::{
+    LoraAction, LoraFetchArgs, LoraListArgs, LoraMergeArgs, LoraMergeCliArgs, LoraMergeMethodArg,
+    LoraPublishArgs, LoraPullArgs,
+};
+
+type SwarmClient = LoraSwarmClient<WebSocketRelayTransport, HttpBlossomTransport>;
+
+/// Relay-only operations never touch Blossom; an inert placeholder endpoint
+/// satisfies the generic [`HubClient`] type without opening any network connection.
+const LIST_PLACEHOLDER_BLOSSOM: &str = "http://127.0.0.1:1";
 
 const DELTA_FORMAT_VERSION: &str = "1";
 
@@ -41,21 +57,184 @@ pub struct LoraMergeSummary {
     pub delta_out: Option<String>,
 }
 
+/// One adapter file written by `bitos-ai lora fetch`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoraFetchedFile {
+    pub id: String,
+    pub path: String,
+    pub bytes: usize,
+}
+
+/// Machine-readable summary emitted by `bitos-ai lora fetch` (and `--json`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LoraFetchSummary {
+    pub count: usize,
+    pub output_dir: String,
+    pub files: Vec<LoraFetchedFile>,
+}
+
 /// Execute `bitos-ai lora ...`.
 pub fn run_lora_action(action: &LoraAction) -> Result<()> {
     match action {
         LoraAction::Merge(args) => {
-            let summary = run_lora_merge(args)?;
+            let summary = run_lora_merge_cli(args)?;
             print_lora_merge_summary(&summary, args.json)?;
         }
+        LoraAction::Publish(args) => run_lora_publish(args)?,
+        LoraAction::List(args) => run_lora_list(args)?,
+        LoraAction::Pull(args) => run_lora_pull(args)?,
+        LoraAction::Fetch(args) => run_lora_fetch(args)?,
     }
     Ok(())
 }
 
-/// Validate inputs, merge adapters, and write the requested output file(s).
+/// Validate inputs, merge local `.btla` adapters, and write the requested output file(s).
+#[allow(dead_code)]
 pub fn run_lora_merge(args: &LoraMergeArgs) -> Result<LoraMergeSummary> {
-    let weights = validate_merge_args(args)?;
-    let adapters = load_adapters(&args.input)?;
+    run_lora_merge_request(&MergeRequest::from(args))
+}
+
+/// Merge adapters from local `--input` files or directly from the remote LoRA Swarm.
+pub fn run_lora_merge_cli(args: &LoraMergeCliArgs) -> Result<LoraMergeSummary> {
+    run_lora_merge_request(&MergeRequest::from(args))
+}
+
+struct MergeRequest {
+    input: Vec<PathBuf>,
+    method: LoraMergeMethodArg,
+    weights: Option<String>,
+    no_normalize: bool,
+    density: f32,
+    dropout: f32,
+    seed: u64,
+    base_model: Option<PathBuf>,
+    output: PathBuf,
+    delta_out: Option<PathBuf>,
+    relays: Option<String>,
+    blossom: Option<String>,
+}
+
+impl From<&LoraMergeArgs> for MergeRequest {
+    fn from(args: &LoraMergeArgs) -> Self {
+        Self {
+            input: args.input.clone(),
+            method: args.method,
+            weights: args.weights.clone(),
+            no_normalize: args.no_normalize,
+            density: args.density,
+            dropout: args.dropout,
+            seed: args.seed,
+            base_model: args.base_model.clone(),
+            output: args.output.clone(),
+            delta_out: args.delta_out.clone(),
+            relays: None,
+            blossom: None,
+        }
+    }
+}
+
+impl From<&LoraMergeCliArgs> for MergeRequest {
+    fn from(args: &LoraMergeCliArgs) -> Self {
+        Self {
+            input: args.input.clone(),
+            method: args.method,
+            weights: args.weights.clone(),
+            no_normalize: args.no_normalize,
+            density: args.density,
+            dropout: args.dropout,
+            seed: args.seed,
+            base_model: args.base_model.clone(),
+            output: args.output.clone(),
+            delta_out: args.delta_out.clone(),
+            relays: args.relays.clone(),
+            blossom: args.blossom.clone(),
+        }
+    }
+}
+
+enum MergeSource {
+    Local(Vec<PathBuf>),
+    Swarm { relays: String, blossom: String },
+}
+
+fn resolve_merge_source(args: &MergeRequest) -> Result<MergeSource> {
+    let relays = non_empty_option(args.relays.as_deref());
+    let blossom = non_empty_option(args.blossom.as_deref());
+    if !args.input.is_empty() {
+        if relays.is_some() || blossom.is_some() {
+            bail!("--input cannot be combined with swarm --relays/--blossom; use one source");
+        }
+        return Ok(MergeSource::Local(args.input.clone()));
+    }
+    match (relays, blossom) {
+        (Some(relays), Some(blossom)) => Ok(MergeSource::Swarm { relays, blossom }),
+        _ => bail!("provide --input .btla files or --relays with --blossom"),
+    }
+}
+
+fn validate_merge_common(args: &MergeRequest) -> Result<()> {
+    if !args.density.is_finite() || args.density <= 0.0 || args.density > 1.0 {
+        bail!(
+            "--density must be finite and in (0, 1], got {}",
+            args.density
+        );
+    }
+    if !args.dropout.is_finite() || !(0.0..1.0).contains(&args.dropout) {
+        bail!(
+            "--dropout must be finite and in [0, 1), got {}",
+            args.dropout
+        );
+    }
+    if args
+        .delta_out
+        .as_ref()
+        .is_some_and(|delta_out| delta_out == &args.output)
+    {
+        bail!("--delta-out must differ from --output");
+    }
+    Ok(())
+}
+
+fn validate_merge_weights(
+    args: &MergeRequest,
+    weights: Option<&[f32]>,
+) -> Result<Option<Vec<f32>>> {
+    if matches!(
+        args.method,
+        LoraMergeMethodArg::Ties | LoraMergeMethodArg::Dare
+    ) && let Some(weights) = weights
+        && let Some(&bad) = weights.iter().find(|weight| **weight < 0.0)
+    {
+        bail!(
+            "--weights must be non-negative for {} merge, got {bad}",
+            args.method.as_str()
+        );
+    }
+    Ok(weights.map(ToOwned::to_owned))
+}
+
+fn load_merge_adapters(source: MergeSource) -> Result<Vec<LoraAdapter>> {
+    match source {
+        MergeSource::Local(paths) => load_adapters(&paths),
+        MergeSource::Swarm { relays, blossom } => {
+            let client = connect_swarm(&relays, &blossom)?;
+            let adapters = client
+                .fetch_swarm()
+                .context("failed to fetch LoRA adapters from swarm")?;
+            if adapters.is_empty() {
+                bail!("no LoRA adapters found on relays");
+            }
+            Ok(adapters)
+        }
+    }
+}
+
+fn run_lora_merge_request(args: &MergeRequest) -> Result<LoraMergeSummary> {
+    let source = resolve_merge_source(args)?;
+    validate_merge_common(args)?;
+    let adapters = load_merge_adapters(source)?;
+    let weights = parse_weights(args.weights.as_deref(), adapters.len())?;
+    let weights = validate_merge_weights(args, weights.as_deref())?;
     let method = build_merge_method(args, weights);
     let merged = merge_lora_adapters(&adapters, &method).with_context(|| {
         format!(
@@ -109,44 +288,6 @@ pub fn run_lora_merge(args: &LoraMergeArgs) -> Result<LoraMergeSummary> {
     })
 }
 
-fn validate_merge_args(args: &LoraMergeArgs) -> Result<Option<Vec<f32>>> {
-    if args.input.is_empty() {
-        bail!("at least one --input LoRA adapter is required");
-    }
-    if !args.density.is_finite() || args.density <= 0.0 || args.density > 1.0 {
-        bail!(
-            "--density must be finite and in (0, 1], got {}",
-            args.density
-        );
-    }
-    if !args.dropout.is_finite() || !(0.0..1.0).contains(&args.dropout) {
-        bail!(
-            "--dropout must be finite and in [0, 1), got {}",
-            args.dropout
-        );
-    }
-    if args
-        .delta_out
-        .as_ref()
-        .is_some_and(|delta_out| delta_out == &args.output)
-    {
-        bail!("--delta-out must differ from --output");
-    }
-    let weights = parse_weights(args.weights.as_deref(), args.input.len())?;
-    if matches!(
-        args.method,
-        LoraMergeMethodArg::Ties | LoraMergeMethodArg::Dare
-    ) && let Some(weights) = &weights
-        && let Some(&bad) = weights.iter().find(|weight| **weight < 0.0)
-    {
-        bail!(
-            "--weights must be non-negative for {} merge, got {bad}",
-            args.method.as_str()
-        );
-    }
-    Ok(weights)
-}
-
 fn parse_weights(raw: Option<&str>, expected_count: usize) -> Result<Option<Vec<f32>>> {
     let Some(raw) = raw else {
         return Ok(None);
@@ -175,21 +316,20 @@ fn parse_weights(raw: Option<&str>, expected_count: usize) -> Result<Option<Vec<
 }
 
 fn load_adapters(paths: &[PathBuf]) -> Result<Vec<LoraAdapter>> {
-    let mut adapters = Vec::with_capacity(paths.len());
-    for path in paths {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("failed to read LoRA adapter {}", path.display()))?;
-        if bytes.is_empty() {
-            bail!("LoRA adapter file {} is empty", path.display());
-        }
-        let adapter = LoraAdapter::decode(&bytes)
-            .with_context(|| format!("failed to decode LoRA adapter {}", path.display()))?;
-        adapters.push(adapter);
-    }
-    Ok(adapters)
+    paths.iter().map(|path| load_adapter_file(path)).collect()
 }
 
-fn build_merge_method(args: &LoraMergeArgs, weights: Option<Vec<f32>>) -> LoraMergeMethod {
+fn load_adapter_file(path: &Path) -> Result<LoraAdapter> {
+    let bytes = fs::read(path)
+        .with_context(|| format!("failed to read LoRA adapter {}", path.display()))?;
+    if bytes.is_empty() {
+        bail!("LoRA adapter file {} is empty", path.display());
+    }
+    LoraAdapter::decode(&bytes)
+        .with_context(|| format!("failed to decode LoRA adapter {}", path.display()))
+}
+
+fn build_merge_method(args: &MergeRequest, weights: Option<Vec<f32>>) -> LoraMergeMethod {
     let normalize = !args.no_normalize;
     match args.method {
         LoraMergeMethodArg::Linear => {
@@ -211,7 +351,7 @@ fn build_merge_method(args: &LoraMergeArgs, weights: Option<Vec<f32>>) -> LoraMe
 }
 
 fn merge_metadata(
-    args: &LoraMergeArgs,
+    args: &MergeRequest,
     merged: &MergedLoraDelta,
     l2_norm: f32,
 ) -> BTreeMap<String, String> {
@@ -354,16 +494,359 @@ fn print_lora_merge_summary(summary: &LoraMergeSummary, json: bool) -> Result<()
     Ok(())
 }
 
+fn non_empty_option(value: Option<&str>) -> Option<String> {
+    value
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+}
+
+fn parse_relays(relays: &str) -> Result<Vec<String>> {
+    let urls: Vec<String> = relays
+        .split(',')
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+        .map(ToOwned::to_owned)
+        .collect();
+    if urls.is_empty() {
+        bail!("at least one Nostr relay URL is required (comma-separated)");
+    }
+    Ok(urls)
+}
+
+fn parse_blossom(blossom: &str) -> Result<String> {
+    let trimmed = blossom.trim();
+    if trimmed.is_empty() {
+        bail!("a Blossom server URL is required");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn parse_csv_list(raw: &str) -> Vec<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|item| !item.is_empty())
+        .map(ToOwned::to_owned)
+        .collect()
+}
+
+fn parse_nsec_secret(raw: &str) -> Result<NostrKeypair> {
+    NostrKeypair::from_nsec(raw).map_err(|_| {
+        anyhow!("failed to parse publisher Nostr key: expected a valid NIP-19 nsec1... secret key")
+    })
+}
+
+fn resolve_publisher_keys(nsec: Option<&str>) -> Result<NostrKeypair> {
+    if let Some(raw) = nsec.map(str::trim).filter(|s| !s.is_empty()) {
+        return parse_nsec_secret(raw);
+    }
+    if let Some(raw) = std::env::var("BITOS_AI_NOSTR_NSEC")
+        .ok()
+        .map(|value| value.trim().to_owned())
+        .filter(|value| !value.is_empty())
+    {
+        return parse_nsec_secret(&raw);
+    }
+    Ok(NostrKeypair::generate_seeded(77))
+}
+
+fn connect_swarm(relays: &str, blossom: &str) -> Result<SwarmClient> {
+    let relay_urls = parse_relays(relays)?;
+    let blossom_url = parse_blossom(blossom)?;
+    let transport = WebSocketRelayTransport::new(relay_urls.clone())
+        .context("failed to initialize Nostr WebSocket relay transport")?;
+    let pool =
+        RelayPool::new(relay_urls, transport).context("failed to initialize Nostr relay pool")?;
+    let blossom_transport = HttpBlossomTransport::new(blossom_url)
+        .context("failed to initialize Blossom HTTP transport")?;
+    Ok(LoraSwarmClient::new(HubClient::new(
+        pool,
+        BlossomClient::new(blossom_transport),
+    )))
+}
+
+fn require_non_empty(field: &str, value: &str) -> Result<String> {
+    let trimmed = value.trim();
+    if trimmed.is_empty() {
+        bail!("--{field} must not be empty");
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn write_json_pretty<T: Serialize>(path: &Path, value: &T) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create directory {}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(value)
+        .with_context(|| format!("failed to serialize JSON for {}", path.display()))?;
+    fs::write(path, format!("{json}\n"))
+        .with_context(|| format!("failed to write {}", path.display()))?;
+    Ok(())
+}
+
+fn publish_lora_adapter(args: &LoraPublishArgs) -> Result<HubArtifactManifest> {
+    let version = require_non_empty("version", &args.version)?;
+    let license = require_non_empty("license", &args.license)?;
+    let provenance = require_non_empty("provenance", &args.provenance)?;
+    let adapter = load_adapter_file(&args.input)?;
+    let keys = resolve_publisher_keys(args.nsec.as_deref())?;
+    let mut metadata = LoraHubMetadata::new(version, license, provenance);
+    metadata.languages = parse_csv_list(&args.languages);
+    metadata.tags = parse_csv_list(&args.tags);
+    let client = connect_swarm(&args.relays, &args.blossom)?;
+    let published = client
+        .publish_adapter(&keys, &adapter, &metadata)
+        .with_context(|| {
+            format!(
+                "failed to publish LoRA adapter `{}` to the swarm",
+                adapter.id
+            )
+        })?;
+    published
+        .validate()
+        .context("published LoRA manifest failed validation")?;
+    Ok(published)
+}
+
+/// Publish a `.btla` LoRA adapter to Blossom and advertise its manifest on Nostr relays.
+pub fn run_lora_publish(args: &LoraPublishArgs) -> Result<()> {
+    let published = publish_lora_adapter(args)?;
+    if let Some(path) = &args.manifest {
+        write_json_pretty(path, &published)?;
+    }
+    println!(
+        "Published LoRA adapter: {}@{}",
+        published.id, published.version
+    );
+    println!("  license: {}", published.license);
+    println!("  provenance: {}", published.provenance);
+    println!("  publisher: {}", published.publisher_pubkey);
+    println!("  files: {}", published.files.len());
+    for file in &published.files {
+        println!(
+            "  - {} sha256={} size={} bytes",
+            file.filename, file.sha256, file.size_bytes
+        );
+    }
+    if let Some(path) = &args.manifest {
+        println!("  manifest: {}", path.display());
+    }
+    Ok(())
+}
+
+fn list_lora_adapters(args: &LoraListArgs) -> Result<Vec<HubArtifactManifest>> {
+    let client = if let Some(blossom) = non_empty_option(args.blossom.as_deref()) {
+        connect_swarm(&args.relays, &blossom)?
+    } else {
+        connect_swarm(&args.relays, LIST_PLACEHOLDER_BLOSSOM)?
+    };
+    client
+        .list_adapters()
+        .context("failed to list LoRA adapters from relays")
+}
+
+/// List LoRA adapter manifests discovered on Nostr relays as JSON or summary lines.
+pub fn run_lora_list(args: &LoraListArgs) -> Result<()> {
+    let manifests = list_lora_adapters(args)?;
+    if args.json {
+        let json = serde_json::to_string_pretty(&manifests)
+            .context("failed to serialize LoRA adapter manifests as JSON")?;
+        println!("{json}");
+        return Ok(());
+    }
+    println!("{} LoRA adapter(s)", manifests.len());
+    for manifest in &manifests {
+        println!(
+            "{}@{} license={} provenance={} files={}",
+            manifest.id,
+            manifest.version,
+            manifest.license,
+            manifest.provenance,
+            manifest.files.len()
+        );
+    }
+    Ok(())
+}
+
+fn matches_lora_target(manifest: &HubArtifactManifest, target: &str) -> bool {
+    manifest.id == target
+        || format!("{}@{}", manifest.id, manifest.version) == target
+        || manifest.files.iter().any(|file| file.sha256 == target)
+}
+
+fn pull_lora_adapter(args: &LoraPullArgs) -> Result<(LoraAdapter, Option<HubArtifactManifest>)> {
+    let target = args.id_or_hash.trim();
+    if target.is_empty() {
+        bail!("--id-or-hash must not be empty");
+    }
+    let client = connect_swarm(&args.relays, &args.blossom)?;
+    let adapter = client
+        .pull_adapter(target)
+        .with_context(|| format!("failed to pull LoRA adapter `{target}` from the swarm"))?;
+    let manifest = if args.manifest.is_some() {
+        // `RelayPool::poll_unique` deduplicates per client, so resolve the manifest with a
+        // fresh client rather than polling the same pool a second time.
+        let listing_client = connect_swarm(&args.relays, &args.blossom)?;
+        let manifests = listing_client
+            .list_adapters()
+            .context("failed to list LoRA adapters from relays")?;
+        let manifest = manifests
+            .into_iter()
+            .find(|manifest| matches_lora_target(manifest, target))
+            .ok_or_else(|| anyhow!("LoRA adapter `{target}` manifest not found on relays"))?;
+        Some(manifest)
+    } else {
+        None
+    };
+    Ok((adapter, manifest))
+}
+
+/// Pull one LoRA adapter from the Swarm and write it as an F32 `.btla` file.
+pub fn run_lora_pull(args: &LoraPullArgs) -> Result<()> {
+    let (adapter, manifest) = pull_lora_adapter(args)?;
+    let bytes = adapter
+        .encode(ActivationCodec::F32)
+        .context("failed to encode pulled LoRA adapter")?;
+    ensure_parent_dir(&args.output)?;
+    fs::write(&args.output, &bytes)
+        .with_context(|| format!("failed to write LoRA adapter {}", args.output.display()))?;
+    if let Some(path) = &args.manifest {
+        let manifest = manifest
+            .as_ref()
+            .ok_or_else(|| anyhow!("LoRA adapter `{}` manifest not found on relays", adapter.id))?;
+        write_json_pretty(path, manifest)?;
+    }
+    println!("Pulled LoRA adapter: {}", adapter.id);
+    println!("  rank: {}", adapter.rank);
+    println!("  alpha: {}", adapter.alpha);
+    println!("  modules: {}", adapter.modules().len());
+    println!("  bytes: {}", bytes.len());
+    println!("  output: {}", args.output.display());
+    if let Some(path) = &args.manifest {
+        println!("  manifest: {}", path.display());
+    }
+    Ok(())
+}
+
+/// Convert an adapter ID into a safe single-component `.btla` filename.
+///
+/// Every character outside ASCII alphanumeric, `-`, `_`, and `.` is replaced with `_`.
+/// Empty results and the special components `.` and `..` are rejected.
+fn safe_lora_filename(id: &str) -> Result<String> {
+    let sanitized: String = id
+        .chars()
+        .map(|ch| {
+            if ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.') {
+                ch
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if sanitized.is_empty() || sanitized == "." || sanitized == ".." {
+        bail!("LoRA adapter id `{id}` cannot be converted into a safe filename");
+    }
+    Ok(format!("{sanitized}.btla"))
+}
+
+fn plan_lora_filenames(adapters: &[LoraAdapter]) -> Result<Vec<String>> {
+    let mut used = HashSet::new();
+    let mut names = Vec::with_capacity(adapters.len());
+    for adapter in adapters {
+        let base = safe_lora_filename(&adapter.id)?;
+        let stem = base.strip_suffix(".btla").unwrap_or(base.as_str());
+        let mut candidate = base.clone();
+        let mut suffix = 1usize;
+        while !used.insert(candidate.clone()) {
+            candidate = format!("{stem}_{suffix}.btla");
+            suffix += 1;
+        }
+        names.push(candidate);
+    }
+    Ok(names)
+}
+
+fn fetch_lora_adapters(args: &LoraFetchArgs) -> Result<LoraFetchSummary> {
+    let client = connect_swarm(&args.relays, &args.blossom)?;
+    let adapters = client
+        .fetch_swarm()
+        .context("failed to fetch LoRA adapters from swarm")?;
+    let names = plan_lora_filenames(&adapters)?;
+    let mut encoded = Vec::with_capacity(adapters.len());
+    for (adapter, name) in adapters.iter().zip(&names) {
+        let bytes = adapter
+            .encode(ActivationCodec::F32)
+            .with_context(|| format!("failed to encode LoRA adapter `{}`", adapter.id))?;
+        encoded.push((adapter, name, bytes));
+    }
+    fs::create_dir_all(&args.output).with_context(|| {
+        format!(
+            "failed to create output directory {}",
+            args.output.display()
+        )
+    })?;
+    let mut files = Vec::with_capacity(encoded.len());
+    for (adapter, name, bytes) in encoded {
+        let path = args.output.join(name);
+        fs::write(&path, &bytes)
+            .with_context(|| format!("failed to write LoRA adapter {}", path.display()))?;
+        files.push(LoraFetchedFile {
+            id: adapter.id.clone(),
+            path: path.display().to_string(),
+            bytes: bytes.len(),
+        });
+    }
+    let count = files.len();
+    Ok(LoraFetchSummary {
+        count,
+        output_dir: args.output.display().to_string(),
+        files,
+    })
+}
+
+/// Fetch every LoRA adapter from the Swarm into `--output` using safe filenames.
+pub fn run_lora_fetch(args: &LoraFetchArgs) -> Result<()> {
+    let summary = fetch_lora_adapters(args)?;
+    if args.json {
+        let json = serde_json::to_string_pretty(&summary)
+            .context("failed to serialize LoRA fetch summary as JSON")?;
+        println!("{json}");
+        return Ok(());
+    }
+    println!(
+        "Fetched {} LoRA adapter(s) to {}",
+        summary.count, summary.output_dir
+    );
+    for file in &summary.files {
+        println!("  {} -> {} ({} bytes)", file.id, file.path, file.bytes);
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    use std::collections::HashMap;
     use std::fs;
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::net::{SocketAddr, TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread::JoinHandle;
+    use std::time::Duration;
 
     use bitos_ai_model::{MmapSafetensors, ModelConfig, TransformerLM, load_safetensors_auto};
+    use bitos_ai_net::nostr::{KIND_HUB_MANIFEST, NostrEvent, NostrFilter};
     use bitos_ai_net::p2p::ActivationCodec;
+    use tungstenite::Message;
 
     use super::*;
-    use crate::cli::{LoraAction, LoraMergeArgs, LoraMergeMethodArg};
+    use crate::cli::{
+        LoraAction, LoraFetchArgs, LoraListArgs, LoraMergeArgs, LoraMergeCliArgs,
+        LoraMergeMethodArg, LoraPublishArgs, LoraPullArgs,
+    };
 
     const Q_MODULE: &str = "model.layers.0.self_attn.q_proj.weight";
 
@@ -892,10 +1375,862 @@ mod tests {
         let path = dir.join("ok.btla");
         write_adapter(&path, &adapter);
         let out = dir.join("out.safetensors");
-        let mut args = merge_args(&[path], &out);
+        let mut args = swarm_merge_args("ws://127.0.0.1:1", "http://127.0.0.1:1", &out);
+        args.input = vec![path];
+        // Keep the CLI merge action path exercised with a local input only.
+        args.relays = None;
+        args.blossom = None;
         args.json = true;
         run_lora_action(&LoraAction::Merge(args)).unwrap();
         assert!(out.exists());
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    struct MockWsRelay {
+        addr: SocketAddr,
+        events: Arc<Mutex<Vec<NostrEvent>>>,
+        stop: Arc<AtomicBool>,
+        accept_handle: Option<JoinHandle<()>>,
+        conn_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    }
+
+    impl MockWsRelay {
+        fn start(initial: Vec<NostrEvent>) -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let events = Arc::new(Mutex::new(initial));
+            let stop = Arc::new(AtomicBool::new(false));
+            let conn_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+            let store = Arc::clone(&events);
+            let stop_flag = Arc::clone(&stop);
+            let handles = Arc::clone(&conn_handles);
+            let accept_handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let store = Arc::clone(&store);
+                            let stop = Arc::clone(&stop_flag);
+                            let handle = std::thread::spawn(move || {
+                                handle_ws_connection(stream, &store, &stop);
+                            });
+                            if let Ok(mut conns) = handles.lock() {
+                                conns.push(handle);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                events,
+                stop,
+                accept_handle: Some(accept_handle),
+                conn_handles,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("ws://{}", self.addr)
+        }
+
+        fn events(&self) -> Vec<NostrEvent> {
+            self.events.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockWsRelay {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.accept_handle.take() {
+                let _ = handle.join();
+            }
+            if let Ok(mut handles) = self.conn_handles.lock() {
+                for handle in handles.drain(..) {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+
+    fn handle_ws_connection(
+        stream: TcpStream,
+        events: &Arc<Mutex<Vec<NostrEvent>>>,
+        stop: &Arc<AtomicBool>,
+    ) {
+        let Ok(mut ws) = tungstenite::accept(stream) else {
+            return;
+        };
+        let _ = ws
+            .get_mut()
+            .set_read_timeout(Some(Duration::from_millis(100)));
+        let _ = ws.get_mut().set_write_timeout(Some(Duration::from_secs(1)));
+
+        while !stop.load(Ordering::SeqCst) {
+            match ws.read() {
+                Ok(Message::Text(text)) => {
+                    handle_client_frame(text.as_str(), &mut ws, events);
+                }
+                Ok(Message::Close(_)) => {
+                    let _ = ws.close(None);
+                    let _ = ws.flush();
+                    break;
+                }
+                Ok(
+                    Message::Ping(_) | Message::Pong(_) | Message::Binary(_) | Message::Frame(_),
+                ) => {}
+                Err(tungstenite::Error::Io(err))
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) => {}
+                Err(_) => break,
+            }
+        }
+    }
+
+    fn handle_client_frame(
+        text: &str,
+        ws: &mut tungstenite::WebSocket<TcpStream>,
+        events: &Arc<Mutex<Vec<NostrEvent>>>,
+    ) {
+        let Ok(frame) = serde_json::from_str::<serde_json::Value>(text) else {
+            return;
+        };
+        let Some(items) = frame.as_array() else {
+            return;
+        };
+        match items.first().and_then(serde_json::Value::as_str) {
+            Some("EVENT") => {
+                let Some(event_value) = items.get(1) else {
+                    return;
+                };
+                let Ok(event) = serde_json::from_value::<NostrEvent>(event_value.clone()) else {
+                    return;
+                };
+                let event_id = event.id.clone();
+                if let Ok(mut store) = events.lock() {
+                    store.push(event);
+                }
+                let ok_frame = serde_json::json!(["OK", event_id, true, ""]);
+                let _ = ws.send(Message::Text(ok_frame.to_string().into()));
+            }
+            Some("REQ") => {
+                let sub_id = items
+                    .get(1)
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("sub")
+                    .to_owned();
+                let filter = items
+                    .get(2)
+                    .and_then(|value| serde_json::from_value::<NostrFilter>(value.clone()).ok())
+                    .unwrap_or_default();
+                let matched = {
+                    match events.lock() {
+                        Ok(store) => {
+                            let mut list: Vec<NostrEvent> = store
+                                .iter()
+                                .filter(|event| filter.matches(event))
+                                .cloned()
+                                .collect();
+                            if let Some(limit) = filter.limit {
+                                list.truncate(limit);
+                            }
+                            list
+                        }
+                        Err(_) => Vec::new(),
+                    }
+                };
+                for event in matched {
+                    let frame_value = serde_json::json!(["EVENT", sub_id, event]);
+                    if ws
+                        .send(Message::Text(frame_value.to_string().into()))
+                        .is_err()
+                    {
+                        return;
+                    }
+                }
+                let eose = serde_json::json!(["EOSE", sub_id]);
+                let _ = ws.send(Message::Text(eose.to_string().into()));
+            }
+            Some(_) | None => {}
+        }
+    }
+
+    struct MockBlossomServer {
+        addr: SocketAddr,
+        blobs: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+        stop: Arc<AtomicBool>,
+        accept_handle: Option<JoinHandle<()>>,
+        conn_handles: Arc<Mutex<Vec<JoinHandle<()>>>>,
+    }
+
+    impl MockBlossomServer {
+        fn start() -> Self {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let addr = listener.local_addr().unwrap();
+            let blobs = Arc::new(Mutex::new(HashMap::new()));
+            let stop = Arc::new(AtomicBool::new(false));
+            let conn_handles: Arc<Mutex<Vec<JoinHandle<()>>>> = Arc::new(Mutex::new(Vec::new()));
+
+            let store = Arc::clone(&blobs);
+            let stop_flag = Arc::clone(&stop);
+            let handles = Arc::clone(&conn_handles);
+            let accept_handle = std::thread::spawn(move || {
+                while !stop_flag.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _peer)) => {
+                            let _ = stream.set_nonblocking(false);
+                            let store = Arc::clone(&store);
+                            let handle = std::thread::spawn(move || {
+                                handle_blossom_connection(stream, &store);
+                            });
+                            if let Ok(mut conns) = handles.lock() {
+                                conns.push(handle);
+                            }
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(2));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                blobs,
+                stop,
+                accept_handle: Some(accept_handle),
+                conn_handles,
+            }
+        }
+
+        fn url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn blobs(&self) -> HashMap<String, Vec<u8>> {
+            self.blobs.lock().unwrap().clone()
+        }
+    }
+
+    impl Drop for MockBlossomServer {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.accept_handle.take() {
+                let _ = handle.join();
+            }
+            if let Ok(mut handles) = self.conn_handles.lock() {
+                for handle in handles.drain(..) {
+                    let _ = handle.join();
+                }
+            }
+        }
+    }
+
+    fn handle_blossom_connection(stream: TcpStream, blobs: &Arc<Mutex<HashMap<String, Vec<u8>>>>) {
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+        let mut reader = BufReader::new(stream);
+        let mut request_line = String::new();
+        if reader.read_line(&mut request_line).unwrap_or(0) == 0 {
+            return;
+        }
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or("").to_owned();
+        let path = parts.next().unwrap_or("").to_owned();
+
+        let mut content_length = 0usize;
+        let mut sha_header: Option<String> = None;
+        loop {
+            let mut line = String::new();
+            let n = reader.read_line(&mut line).unwrap_or(0);
+            if n == 0 || line == "\r\n" || line == "\n" {
+                break;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let value = value.trim();
+                if name.trim().eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse().unwrap_or(0);
+                } else if name.trim().eq_ignore_ascii_case("x-sha-256") {
+                    sha_header = Some(value.to_owned());
+                }
+            }
+        }
+
+        let (status, response_body) = if method == "PUT" && path == "/upload" {
+            let mut body = vec![0u8; content_length];
+            if reader.read_exact(&mut body).is_err() {
+                return;
+            }
+            if let Some(sha) = sha_header {
+                if let Ok(mut store) = blobs.lock() {
+                    store.insert(sha, body);
+                }
+                ("HTTP/1.1 200 OK", Vec::new())
+            } else {
+                ("HTTP/1.1 400 Bad Request", Vec::new())
+            }
+        } else if method == "GET" && path.len() > 1 {
+            let stored = {
+                let Ok(store) = blobs.lock() else {
+                    return;
+                };
+                store.get(path.trim_start_matches('/')).cloned()
+            };
+            match stored {
+                Some(bytes) => ("HTTP/1.1 200 OK", bytes),
+                None => ("HTTP/1.1 404 Not Found", Vec::new()),
+            }
+        } else {
+            ("HTTP/1.1 404 Not Found", Vec::new())
+        };
+
+        let head = format!(
+            "{status}\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            response_body.len()
+        );
+        let stream = reader.get_mut();
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(&response_body);
+        let _ = stream.flush();
+    }
+
+    fn publish_args(
+        input: PathBuf,
+        relays: String,
+        blossom: String,
+        nsec: Option<String>,
+        manifest: Option<PathBuf>,
+    ) -> LoraPublishArgs {
+        LoraPublishArgs {
+            input,
+            relays,
+            blossom,
+            nsec,
+            version: "1.0.0".to_owned(),
+            license: "Apache-2.0".to_owned(),
+            provenance: "community corpus".to_owned(),
+            languages: "en,th".to_owned(),
+            tags: "lang".to_owned(),
+            manifest,
+        }
+    }
+
+    fn swarm_merge_args(relays: &str, blossom: &str, output: &Path) -> LoraMergeCliArgs {
+        LoraMergeCliArgs {
+            input: Vec::new(),
+            method: LoraMergeMethodArg::Linear,
+            weights: None,
+            no_normalize: false,
+            density: 0.2,
+            dropout: 0.9,
+            seed: 42,
+            base_model: None,
+            output: output.to_path_buf(),
+            delta_out: None,
+            json: false,
+            relays: Some(relays.to_owned()),
+            blossom: Some(blossom.to_owned()),
+        }
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lora_swarm_publish_list_pull_fetch_and_merge_e2e() {
+        let dir = temp_dir("swarm_e2e");
+        let relay = MockWsRelay::start(Vec::new());
+        let blossom = MockBlossomServer::start();
+        let relay_url = relay.url();
+        let blossom_url = blossom.url();
+
+        let first = linear_adapter(
+            "team/adapter",
+            Q_MODULE,
+            3,
+            3,
+            &[1.0, 0.0, 0.0, 1.0, 1.0, 0.0],
+        );
+        let second = linear_adapter("second", Q_MODULE, 3, 3, &[3.0, 0.0, 0.0, 1.0, 0.0, 1.0]);
+        let first_path = dir.join("first.btla");
+        let second_path = dir.join("second.btla");
+        write_adapter(&first_path, &first);
+        write_adapter(&second_path, &second);
+
+        let keys = NostrKeypair::generate_seeded(7788);
+        let nsec = keys.nsec().unwrap();
+        let published_manifest_path = dir.join("published/first.json");
+        run_lora_publish(&publish_args(
+            first_path,
+            relay_url.clone(),
+            blossom_url.clone(),
+            Some(nsec.clone()),
+            Some(published_manifest_path.clone()),
+        ))
+        .unwrap();
+
+        let mut second_publish = publish_args(
+            second_path,
+            relay_url.clone(),
+            blossom_url.clone(),
+            Some(nsec.clone()),
+            None,
+        );
+        second_publish.version = "2.0.0".to_owned();
+        second_publish.license = "MIT".to_owned();
+        second_publish.provenance = "community Rust corpus".to_owned();
+        second_publish.languages = "code".to_owned();
+        second_publish.tags = "code".to_owned();
+        run_lora_publish(&second_publish).unwrap();
+
+        let published_json = fs::read_to_string(&published_manifest_path).unwrap();
+        let published: HubArtifactManifest = serde_json::from_str(&published_json).unwrap();
+        assert_eq!(published.id, "team/adapter");
+        assert_eq!(published.version, "1.0.0");
+        assert_eq!(published.license, "Apache-2.0");
+        assert_eq!(published.provenance, "community corpus");
+        assert_eq!(published.languages, vec!["en", "th"]);
+        assert_eq!(published.tags, vec!["lang"]);
+        assert_eq!(published.publisher_pubkey, keys.pubkey_hex());
+        assert_eq!(published.files.len(), 1);
+        assert_eq!(published.files[0].filename, "team_adapter.lora.bin");
+        let stored = blossom.blobs();
+        let blob = stored
+            .get(&published.files[0].sha256)
+            .expect("published adapter blob missing from mock blossom")
+            .clone();
+        assert_eq!(blob, first.encode(ActivationCodec::F16).unwrap());
+
+        let hub_events: Vec<NostrEvent> = relay
+            .events()
+            .into_iter()
+            .filter(|event| event.kind == KIND_HUB_MANIFEST)
+            .collect();
+        assert_eq!(hub_events.len(), 2);
+        assert!(hub_events.iter().all(|event| event.verify_id().unwrap()));
+
+        let listed = list_lora_adapters(&LoraListArgs {
+            relays: relay_url.clone(),
+            blossom: None,
+            json: false,
+        })
+        .unwrap();
+        assert_eq!(listed.len(), 2);
+        let listed_first = listed
+            .iter()
+            .find(|manifest| manifest.id == "team/adapter")
+            .unwrap();
+        assert_eq!(listed_first.version, "1.0.0");
+        assert_eq!(listed_first.license, "Apache-2.0");
+        assert_eq!(listed_first.provenance, "community corpus");
+        assert_eq!(listed_first.files.len(), 1);
+        run_lora_list(&LoraListArgs {
+            relays: relay_url.clone(),
+            blossom: None,
+            json: true,
+        })
+        .unwrap();
+
+        let pulled_path = dir.join("pulled/nested/team.btla");
+        let pull_manifest_path = dir.join("pulled/meta/manifest.json");
+        run_lora_pull(&LoraPullArgs {
+            relays: relay_url.clone(),
+            blossom: blossom_url.clone(),
+            id_or_hash: "team/adapter".to_owned(),
+            output: pulled_path.clone(),
+            manifest: Some(pull_manifest_path.clone()),
+        })
+        .unwrap();
+        let pulled_bytes = fs::read(&pulled_path).unwrap();
+        let pulled = LoraAdapter::decode(&pulled_bytes).unwrap();
+        assert_eq!(pulled.id, "team/adapter");
+        assert_eq!(pulled.rank, 2);
+        assert!((pulled.alpha - 4.0).abs() < 1e-6);
+        assert_eq!(pulled.modules(), vec![Q_MODULE.to_owned()]);
+        assert_eq!(pulled_bytes, pulled.encode(ActivationCodec::F32).unwrap());
+        let key_b = format!("{Q_MODULE}.lora_b");
+        let original_b = first.tensors.get(&key_b).unwrap().to_vec_f32().unwrap();
+        let pulled_b = pulled.tensors.get(&key_b).unwrap().to_vec_f32().unwrap();
+        assert_close(&pulled_b, &original_b, 5e-3);
+        let pulled_manifest: HubArtifactManifest =
+            serde_json::from_str(&fs::read_to_string(&pull_manifest_path).unwrap()).unwrap();
+        assert_eq!(pulled_manifest.id, "team/adapter");
+        assert_eq!(pulled_manifest.version, "1.0.0");
+
+        let pulled_at = dir.join("pulled/by_at.btla");
+        run_lora_pull(&LoraPullArgs {
+            relays: relay_url.clone(),
+            blossom: blossom_url.clone(),
+            id_or_hash: "team/adapter@1.0.0".to_owned(),
+            output: pulled_at.clone(),
+            manifest: None,
+        })
+        .unwrap();
+        assert!(pulled_at.exists());
+
+        let pulled_hash = dir.join("pulled/by_hash.btla");
+        run_lora_pull(&LoraPullArgs {
+            relays: relay_url.clone(),
+            blossom: blossom_url.clone(),
+            id_or_hash: listed_first.files[0].sha256.clone(),
+            output: pulled_hash.clone(),
+            manifest: None,
+        })
+        .unwrap();
+        assert_eq!(fs::read(&pulled_hash).unwrap(), pulled_bytes);
+
+        let fetch_dir = dir.join("fetched/swarm");
+        let fetch_summary = fetch_lora_adapters(&LoraFetchArgs {
+            relays: relay_url.clone(),
+            blossom: blossom_url.clone(),
+            output: fetch_dir.clone(),
+            json: false,
+        })
+        .unwrap();
+        assert_eq!(fetch_summary.count, 2);
+        assert_eq!(fetch_summary.files.len(), 2);
+        let mut names: Vec<String> = fetch_summary
+            .files
+            .iter()
+            .map(|file| {
+                Path::new(&file.path)
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned()
+            })
+            .collect();
+        names.sort();
+        assert_eq!(
+            names,
+            vec!["second.btla".to_owned(), "team_adapter.btla".to_owned()]
+        );
+        let fetched_path = fetch_dir.join("team_adapter.btla");
+        let fetched = LoraAdapter::decode(&fs::read(&fetched_path).unwrap()).unwrap();
+        assert_eq!(fetched.id, "team/adapter");
+        let fetched_b = fetched.tensors.get(&key_b).unwrap().to_vec_f32().unwrap();
+        assert_close(&fetched_b, &original_b, 5e-3);
+        run_lora_fetch(&LoraFetchArgs {
+            relays: relay_url.clone(),
+            blossom: blossom_url.clone(),
+            output: fetch_dir,
+            json: true,
+        })
+        .unwrap();
+
+        let merged_path = dir.join("merged/swarm_delta.safetensors");
+        let mut merge_cli = swarm_merge_args(&relay_url, &blossom_url, &merged_path);
+        merge_cli.no_normalize = true;
+        let merge_summary = run_lora_merge_cli(&merge_cli).unwrap();
+        assert_eq!(merge_summary.method, "linear");
+        assert_eq!(merge_summary.modules, 1);
+        let mut sources = merge_summary.source_adapters.clone();
+        sources.sort();
+        assert_eq!(
+            sources,
+            vec!["second".to_owned(), "team/adapter".to_owned()]
+        );
+        let (values, dims) = tensor_values(&merged_path, Q_MODULE);
+        assert_eq!(dims, vec![3, 3]);
+        assert_close(
+            &values,
+            &[8.0, 0.0, 0.0, 0.0, 4.0, 0.0, 2.0, 2.0, 0.0],
+            1e-3,
+        );
+
+        // Writing the pulled manifest JSON under an existing directory path fails cleanly.
+        let err = run_lora_pull(&LoraPullArgs {
+            relays: relay_url,
+            blossom: blossom_url,
+            id_or_hash: "team/adapter".to_owned(),
+            output: dir.join("pulled/bad_manifest.btla"),
+            manifest: Some(dir.join("pulled")),
+        })
+        .unwrap_err();
+        assert!(format!("{err:#}").contains("failed to write"), "{err:#}");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_err_contains<T: std::fmt::Debug>(result: Result<T>, needle: &str) {
+        let err = result.unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains(needle),
+            "expected `{needle}` in `{rendered}`"
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lora_swarm_validates_sources_inputs_and_metadata() {
+        let dir = temp_dir("swarm_errors");
+        let adapter = linear_adapter("ok", Q_MODULE, 3, 3, &[1.0, 0.0, 0.0, 1.0, 1.0, 0.0]);
+        let adapter_path = dir.join("ok.btla");
+        write_adapter(&adapter_path, &adapter);
+        let keys = NostrKeypair::generate_seeded(9901);
+        let nsec = keys.nsec().unwrap();
+        let dummy_relays = "ws://127.0.0.1:1".to_owned();
+        let dummy_blossom = "http://127.0.0.1:1".to_owned();
+        let out = dir.join("out.safetensors");
+
+        let mut merge_args_cli = LoraMergeCliArgs {
+            input: Vec::new(),
+            method: LoraMergeMethodArg::Linear,
+            weights: None,
+            no_normalize: false,
+            density: 0.2,
+            dropout: 0.9,
+            seed: 42,
+            base_model: None,
+            output: out.clone(),
+            delta_out: None,
+            json: false,
+            relays: None,
+            blossom: None,
+        };
+        assert_err_contains(
+            run_lora_merge_cli(&merge_args_cli),
+            "provide --input .btla files or --relays with --blossom",
+        );
+        merge_args_cli.input = vec![adapter_path.clone()];
+        merge_args_cli.relays = Some(dummy_relays.clone());
+        merge_args_cli.blossom = Some(dummy_blossom.clone());
+        assert_err_contains(
+            run_lora_merge_cli(&merge_args_cli),
+            "--input cannot be combined with swarm --relays/--blossom; use one source",
+        );
+        merge_args_cli.blossom = None;
+        assert_err_contains(
+            run_lora_merge_cli(&merge_args_cli),
+            "--input cannot be combined with swarm --relays/--blossom; use one source",
+        );
+        merge_args_cli.input.clear();
+        merge_args_cli.relays = Some(dummy_relays.clone());
+        assert_err_contains(
+            run_lora_merge_cli(&merge_args_cli),
+            "provide --input .btla files or --relays with --blossom",
+        );
+        merge_args_cli.blossom = Some(dummy_blossom.clone());
+        merge_args_cli.delta_out = Some(out.clone());
+        assert_err_contains(
+            run_lora_merge_cli(&merge_args_cli),
+            "--delta-out must differ",
+        );
+        merge_args_cli.delta_out = None;
+        merge_args_cli.density = 0.0;
+        assert_err_contains(run_lora_merge_cli(&merge_args_cli), "--density");
+        merge_args_cli.density = 0.2;
+
+        let pub_args = publish_args(
+            adapter_path.clone(),
+            " , ".to_owned(),
+            dummy_blossom.clone(),
+            Some(nsec.clone()),
+            None,
+        );
+        assert_err_contains(
+            publish_lora_adapter(&pub_args),
+            "at least one Nostr relay URL",
+        );
+        let pub_args = publish_args(
+            adapter_path.clone(),
+            dummy_relays.clone(),
+            "   ".to_owned(),
+            Some(nsec.clone()),
+            None,
+        );
+        assert_err_contains(
+            publish_lora_adapter(&pub_args),
+            "a Blossom server URL is required",
+        );
+        assert_err_contains(
+            list_lora_adapters(&LoraListArgs {
+                relays: " , ".to_owned(),
+                blossom: None,
+                json: false,
+            }),
+            "at least one Nostr relay URL",
+        );
+        assert_err_contains(
+            run_lora_pull(&LoraPullArgs {
+                relays: dummy_relays.clone(),
+                blossom: dummy_blossom.clone(),
+                id_or_hash: "   ".to_owned(),
+                output: dir.join("never.btla"),
+                manifest: None,
+            }),
+            "--id-or-hash must not be empty",
+        );
+        assert_err_contains(
+            fetch_lora_adapters(&LoraFetchArgs {
+                relays: "  ".to_owned(),
+                blossom: dummy_blossom.clone(),
+                output: dir.join("fetch_a"),
+                json: false,
+            }),
+            "at least one Nostr relay URL",
+        );
+        assert_err_contains(
+            fetch_lora_adapters(&LoraFetchArgs {
+                relays: dummy_relays.clone(),
+                blossom: "   ".to_owned(),
+                output: dir.join("fetch_b"),
+                json: false,
+            }),
+            "a Blossom server URL is required",
+        );
+
+        let missing = dir.join("missing.btla");
+        let pub_args = publish_args(
+            missing,
+            dummy_relays.clone(),
+            dummy_blossom.clone(),
+            Some(nsec.clone()),
+            None,
+        );
+        assert_err_contains(
+            publish_lora_adapter(&pub_args),
+            "failed to read LoRA adapter",
+        );
+        let empty = dir.join("empty.btla");
+        fs::write(&empty, []).unwrap();
+        let pub_args = publish_args(
+            empty,
+            dummy_relays.clone(),
+            dummy_blossom.clone(),
+            Some(nsec.clone()),
+            None,
+        );
+        assert_err_contains(publish_lora_adapter(&pub_args), "is empty");
+        let bad = dir.join("bad.btla");
+        fs::write(&bad, b"NOPE-not-an-adapter").unwrap();
+        let pub_args = publish_args(
+            bad,
+            dummy_relays.clone(),
+            dummy_blossom.clone(),
+            Some(nsec.clone()),
+            None,
+        );
+        assert_err_contains(
+            publish_lora_adapter(&pub_args),
+            "failed to decode LoRA adapter",
+        );
+
+        for (field, needle) in [
+            ("version", "--version"),
+            ("license", "--license"),
+            ("provenance", "--provenance"),
+        ] {
+            let mut pub_args = publish_args(
+                adapter_path.clone(),
+                dummy_relays.clone(),
+                dummy_blossom.clone(),
+                Some(nsec.clone()),
+                None,
+            );
+            match field {
+                "version" => pub_args.version = "  ".to_owned(),
+                "license" => pub_args.license = String::new(),
+                _ => pub_args.provenance = " ".to_owned(),
+            }
+            assert_err_contains(publish_lora_adapter(&pub_args), needle);
+        }
+
+        let raw_nsec = "nsec1invalid";
+        let pub_args = publish_args(
+            adapter_path,
+            dummy_relays,
+            dummy_blossom,
+            Some(raw_nsec.to_owned()),
+            None,
+        );
+        let err = publish_lora_adapter(&pub_args).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("failed to parse publisher Nostr key"));
+        assert!(!rendered.contains(raw_nsec));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lora_swarm_unknown_adapter_and_empty_swarm_errors() {
+        let dir = temp_dir("swarm_empty");
+        let relay = MockWsRelay::start(Vec::new());
+        let blossom = MockBlossomServer::start();
+        let relay_url = relay.url();
+        let blossom_url = blossom.url();
+
+        assert_err_contains(
+            run_lora_pull(&LoraPullArgs {
+                relays: relay_url.clone(),
+                blossom: blossom_url.clone(),
+                id_or_hash: "missing/adapter".to_owned(),
+                output: dir.join("missing.btla"),
+                manifest: None,
+            }),
+            "not found",
+        );
+        assert_err_contains(
+            run_lora_pull(&LoraPullArgs {
+                relays: relay_url.clone(),
+                blossom: blossom_url.clone(),
+                id_or_hash: String::new(),
+                output: dir.join("empty_target.btla"),
+                manifest: None,
+            }),
+            "--id-or-hash must not be empty",
+        );
+        assert_err_contains(
+            run_lora_merge_cli(&swarm_merge_args(
+                &relay_url,
+                &blossom_url,
+                &dir.join("empty_merge.safetensors"),
+            )),
+            "no LoRA adapters found on relays",
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn lora_safe_filenames_and_collision_planning() {
+        assert_eq!(
+            safe_lora_filename("team/adapter").unwrap(),
+            "team_adapter.btla"
+        );
+        assert_eq!(
+            safe_lora_filename("café/lora:v1").unwrap(),
+            "caf__lora_v1.btla"
+        );
+        assert_eq!(safe_lora_filename("a-b_c.d").unwrap(), "a-b_c.d.btla");
+        for bad in ["", ".", ".."] {
+            assert!(
+                safe_lora_filename(bad).is_err(),
+                "id {bad:?} must be rejected"
+            );
+        }
+
+        let adapters = vec![
+            LoraAdapter::new("a/b", None, 2, 4.0).unwrap(),
+            LoraAdapter::new("a_b", None, 2, 4.0).unwrap(),
+            LoraAdapter::new("a:b", None, 2, 4.0).unwrap(),
+        ];
+        assert_eq!(
+            plan_lora_filenames(&adapters).unwrap(),
+            vec![
+                "a_b.btla".to_owned(),
+                "a_b_1.btla".to_owned(),
+                "a_b_2.btla".to_owned()
+            ]
+        );
     }
 }

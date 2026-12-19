@@ -321,8 +321,17 @@ pub enum NostrAction {
 /// LoRA adapter Swarm subcommands.
 #[derive(Debug, Subcommand)]
 pub enum LoraAction {
-    /// Merge two or more `.btla` LoRA adapters with Linear, TIES, or DARE.
-    Merge(LoraMergeArgs),
+    /// Merge `.btla` LoRA adapters (local files or remote Swarm) with Linear, TIES, or DARE.
+    Merge(LoraMergeCliArgs),
+    /// Publish a `.btla` LoRA adapter to the Hub (Nostr manifest + Blossom blob).
+    #[command(disable_version_flag = true)]
+    Publish(LoraPublishArgs),
+    /// List LoRA adapter manifests discovered on Nostr relays.
+    List(LoraListArgs),
+    /// Pull one LoRA adapter from the Swarm and write a `.btla` file.
+    Pull(LoraPullArgs),
+    /// Fetch every LoRA adapter from the Swarm into a directory of `.btla` files.
+    Fetch(LoraFetchArgs),
 }
 
 /// LoRA swarm merge algorithms.
@@ -348,12 +357,12 @@ impl LoraMergeMethodArg {
     }
 }
 
-/// Arguments for `bitos-ai lora merge`.
+/// Programmatic arguments for local `bitos-ai lora merge` (kept for backward compatibility).
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct LoraMergeArgs {
     /// Input `.btla` adapter files (repeatable or comma-separated).
-    #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
+    #[arg(long, value_delimiter = ',', value_name = "PATH")]
     pub input: Vec<PathBuf>,
     /// Merge algorithm to use.
     #[arg(long, value_enum, default_value_t = LoraMergeMethodArg::Linear)]
@@ -382,6 +391,137 @@ pub struct LoraMergeArgs {
     /// Optional additional path to write the merged dense delta `.safetensors` map.
     #[arg(long, value_name = "PATH")]
     pub delta_out: Option<PathBuf>,
+    /// Print a pretty JSON summary instead of human-readable output.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai lora merge` (local `.btla` files or remote Swarm).
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct LoraMergeCliArgs {
+    /// Input `.btla` adapter files (repeatable or comma-separated; omit for Swarm merge).
+    #[arg(long, value_delimiter = ',', value_name = "PATH")]
+    pub input: Vec<PathBuf>,
+    /// Merge algorithm to use.
+    #[arg(long, value_enum, default_value_t = LoraMergeMethodArg::Linear)]
+    pub method: LoraMergeMethodArg,
+    /// Comma-separated per-adapter merge weights (defaults to uniform `1.0`).
+    #[arg(long, value_name = "CSV", allow_hyphen_values = true)]
+    pub weights: Option<String>,
+    /// Do not normalize weights (use a weighted sum instead of a weighted average).
+    #[arg(long, default_value_t = false)]
+    pub no_normalize: bool,
+    /// TIES density: fraction of largest-magnitude entries kept per tensor in `(0, 1]`.
+    #[arg(long, default_value_t = 0.2, allow_hyphen_values = true)]
+    pub density: f32,
+    /// DARE drop probability in `[0, 1)`.
+    #[arg(long, default_value_t = 0.9, allow_hyphen_values = true)]
+    pub dropout: f32,
+    /// Deterministic seed for DARE drop masks.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Optional base `.safetensors` model; when provided, applies the merged delta to it.
+    #[arg(long, value_name = "PATH")]
+    pub base_model: Option<PathBuf>,
+    /// Output path: merged `.safetensors` model with `--base-model`, otherwise dense delta map.
+    #[arg(long, value_name = "PATH")]
+    pub output: PathBuf,
+    /// Optional additional path to write the merged dense delta `.safetensors` map.
+    #[arg(long, value_name = "PATH")]
+    pub delta_out: Option<PathBuf>,
+    /// Print a pretty JSON summary instead of human-readable output.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+    /// Comma-separated Nostr relay URLs to fetch community adapters from (requires `--blossom`).
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: Option<String>,
+    /// Blossom HTTP blob server URL used to download swarm adapters (requires `--relays`).
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    pub blossom: Option<String>,
+}
+
+/// Arguments for `bitos-ai lora publish`.
+#[derive(Debug, Args)]
+pub struct LoraPublishArgs {
+    /// Input `.btla` LoRA adapter file.
+    #[arg(long, value_name = "PATH")]
+    pub input: PathBuf,
+    /// Comma-separated Nostr relay URLs used to publish the manifest.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Blossom HTTP blob server URL (for example `http://127.0.0.1:3000`).
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    pub blossom: String,
+    /// NIP-19 `nsec1...` publisher secret key (never logged).
+    #[arg(long, env = "BITOS_AI_NOSTR_NSEC")]
+    pub nsec: Option<String>,
+    /// Adapter version string (for example `1.0.0`).
+    #[arg(long = "version", value_name = "VERSION")]
+    pub version: String,
+    /// License identifier or statement (ADR-006).
+    #[arg(long)]
+    pub license: String,
+    /// Provenance or source description (ADR-006).
+    #[arg(long)]
+    pub provenance: String,
+    /// Comma-separated language codes (for example `en,th`).
+    #[arg(long, default_value = "")]
+    pub languages: String,
+    /// Comma-separated tags (for example `lang,swarm`).
+    #[arg(long, default_value = "")]
+    pub tags: String,
+    /// Optional path to write the published Hub manifest JSON.
+    #[arg(long, value_name = "PATH")]
+    pub manifest: Option<PathBuf>,
+}
+
+/// Arguments for `bitos-ai lora list`.
+#[derive(Debug, Args)]
+pub struct LoraListArgs {
+    /// Comma-separated Nostr relay URLs to query for LoRA manifests.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Optional Blossom HTTP blob server URL (listing only reads relays).
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    pub blossom: Option<String>,
+    /// Print matching manifests as a pretty JSON array.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai lora pull`.
+#[derive(Debug, Args)]
+pub struct LoraPullArgs {
+    /// Comma-separated Nostr relay URLs to query for LoRA manifests.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Blossom HTTP blob server URL used to download the adapter blob.
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    pub blossom: String,
+    /// Adapter ID, `id@version`, or any file SHA-256 hash.
+    #[arg(long = "id-or-hash", value_name = "TARGET")]
+    pub id_or_hash: String,
+    /// Output `.btla` adapter file path (parent directories are created).
+    #[arg(long, value_name = "PATH")]
+    pub output: PathBuf,
+    /// Optional path to write the pulled Hub manifest JSON.
+    #[arg(long, value_name = "PATH")]
+    pub manifest: Option<PathBuf>,
+}
+
+/// Arguments for `bitos-ai lora fetch`.
+#[derive(Debug, Args)]
+pub struct LoraFetchArgs {
+    /// Comma-separated Nostr relay URLs to query for LoRA manifests.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Blossom HTTP blob server URL used to download adapter blobs.
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    pub blossom: String,
+    /// Output directory for fetched `.btla` adapter files (created if missing).
+    #[arg(long, value_name = "DIR")]
+    pub output: PathBuf,
     /// Print a pretty JSON summary instead of human-readable output.
     #[arg(long, default_value_t = false)]
     pub json: bool,
@@ -1339,7 +1479,9 @@ mod tests {
         let Commands::Lora { action } = defaults.command else {
             panic!("expected lora subcommand");
         };
-        let LoraAction::Merge(args) = action;
+        let LoraAction::Merge(args) = action else {
+            panic!("expected lora merge subcommand");
+        };
         assert_eq!(args.input, vec![PathBuf::from("a.btla")]);
         assert_eq!(args.method, LoraMergeMethodArg::Linear);
         assert!(args.weights.is_none());
@@ -1351,6 +1493,8 @@ mod tests {
         assert_eq!(args.output, PathBuf::from("merged.safetensors"));
         assert!(args.delta_out.is_none());
         assert!(!args.json);
+        assert!(args.relays.is_none());
+        assert!(args.blossom.is_none());
 
         let parsed = Cli::try_parse_from([
             "bitos-ai",
@@ -1429,14 +1573,25 @@ mod tests {
         assert!(matches!(
             dare.command,
             Commands::Lora {
-                action: LoraAction::Merge(LoraMergeArgs {
+                action: LoraAction::Merge(LoraMergeCliArgs {
                     method: LoraMergeMethodArg::Dare,
                     ..
                 })
             }
         ));
 
-        assert!(Cli::try_parse_from(["bitos-ai", "lora", "merge", "--output", "x"]).is_err());
+        // `--input` is now optional at parse time; source validation happens at runtime.
+        let no_input = Cli::try_parse_from(["bitos-ai", "lora", "merge", "--output", "x"]).unwrap();
+        assert!(matches!(
+            no_input.command,
+            Commands::Lora {
+                action: LoraAction::Merge(LoraMergeCliArgs {
+                    ref input,
+                    method: LoraMergeMethodArg::Linear,
+                    ..
+                })
+            } if input.is_empty()
+        ));
         assert!(
             Cli::try_parse_from([
                 "bitos-ai", "lora", "merge", "--input", "a.btla", "--method", "bogus", "--output",
@@ -1445,6 +1600,165 @@ mod tests {
             .is_err()
         );
         assert!(Cli::try_parse_from(["bitos-ai", "lora"]).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_lora_remote_subcommands_and_swarm_merge_flags() {
+        let publish = Cli::try_parse_from([
+            "bitos-ai",
+            "lora",
+            "publish",
+            "--input",
+            "adapter.btla",
+            "--relays",
+            "ws://127.0.0.1:7000",
+            "--blossom",
+            "http://127.0.0.1:3000",
+            "--nsec",
+            "nsec1example",
+            "--version",
+            "1.2.3",
+            "--license",
+            "Apache-2.0",
+            "--provenance",
+            "community corpus",
+            "--languages",
+            "en,th",
+            "--tags",
+            "lang,swarm",
+            "--manifest",
+            "published.json",
+        ])
+        .unwrap();
+        let Commands::Lora {
+            action: LoraAction::Publish(args),
+        } = publish.command
+        else {
+            panic!("expected lora publish subcommand");
+        };
+        assert_eq!(args.input, PathBuf::from("adapter.btla"));
+        assert_eq!(args.relays, "ws://127.0.0.1:7000");
+        assert_eq!(args.blossom, "http://127.0.0.1:3000");
+        assert_eq!(args.nsec.as_deref(), Some("nsec1example"));
+        assert_eq!(args.version, "1.2.3");
+        assert_eq!(args.license, "Apache-2.0");
+        assert_eq!(args.provenance, "community corpus");
+        assert_eq!(args.languages, "en,th");
+        assert_eq!(args.tags, "lang,swarm");
+        assert_eq!(args.manifest, Some(PathBuf::from("published.json")));
+
+        let list = Cli::try_parse_from([
+            "bitos-ai",
+            "lora",
+            "list",
+            "--relays",
+            "ws://relay.example",
+            "--json",
+        ])
+        .unwrap();
+        let Commands::Lora {
+            action: LoraAction::List(args),
+        } = list.command
+        else {
+            panic!("expected lora list subcommand");
+        };
+        assert_eq!(args.relays, "ws://relay.example");
+        assert!(args.blossom.is_none());
+        assert!(args.json);
+
+        let pull = Cli::try_parse_from([
+            "bitos-ai",
+            "lora",
+            "pull",
+            "--relays",
+            "ws://relay.example",
+            "--blossom",
+            "http://blossom.example",
+            "--id-or-hash",
+            "team/adapter",
+            "--output",
+            "out/adapter.btla",
+            "--manifest",
+            "out/manifest.json",
+        ])
+        .unwrap();
+        let Commands::Lora {
+            action: LoraAction::Pull(args),
+        } = pull.command
+        else {
+            panic!("expected lora pull subcommand");
+        };
+        assert_eq!(args.id_or_hash, "team/adapter");
+        assert_eq!(args.output, PathBuf::from("out/adapter.btla"));
+        assert_eq!(args.manifest, Some(PathBuf::from("out/manifest.json")));
+
+        let fetch = Cli::try_parse_from([
+            "bitos-ai",
+            "lora",
+            "fetch",
+            "--relays",
+            "ws://relay.example",
+            "--blossom",
+            "http://blossom.example",
+            "--output",
+            "out/adapters",
+            "--json",
+        ])
+        .unwrap();
+        let Commands::Lora {
+            action: LoraAction::Fetch(args),
+        } = fetch.command
+        else {
+            panic!("expected lora fetch subcommand");
+        };
+        assert_eq!(args.output, PathBuf::from("out/adapters"));
+        assert!(args.json);
+
+        let merge_swarm = Cli::try_parse_from([
+            "bitos-ai",
+            "lora",
+            "merge",
+            "--relays",
+            "ws://relay.example",
+            "--blossom",
+            "http://blossom.example",
+            "--method",
+            "linear",
+            "--no-normalize",
+            "--output",
+            "swarm_delta.safetensors",
+        ])
+        .unwrap();
+        let Commands::Lora {
+            action: LoraAction::Merge(args),
+        } = merge_swarm.command
+        else {
+            panic!("expected lora merge subcommand");
+        };
+        assert_eq!(args.input, Vec::<PathBuf>::new());
+        assert_eq!(args.relays.as_deref(), Some("ws://relay.example"));
+        assert_eq!(args.blossom.as_deref(), Some("http://blossom.example"));
+        assert!(args.no_normalize);
+        assert_eq!(args.output, PathBuf::from("swarm_delta.safetensors"));
+
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "lora", "publish", "--relays", "ws://r"]).is_err(),
+            "publish requires --input"
+        );
+        assert!(
+            Cli::try_parse_from([
+                "bitos-ai",
+                "lora",
+                "pull",
+                "--relays",
+                "ws://r",
+                "--blossom",
+                "http://b"
+            ])
+            .is_err(),
+            "pull requires --id-or-hash and --output"
+        );
     }
 
     #[test]

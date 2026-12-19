@@ -25,7 +25,9 @@ pub use nostr_corpus::{
     KIND_ZAP_RECEIPT, NostrCorpusCollector, NostrNoteRecord, WebOfTrustGraph, WotConfig,
 };
 #[cfg(feature = "parquet")]
-pub use parquet::{ParquetStream, write_uncompressed_text_parquet};
+pub use parquet::{
+    ParquetStream, parquet_files_in_dir, read_parquet_documents, write_uncompressed_text_parquet,
+};
 pub use shard::{MmapShard, ShardMeta, ShardWriter};
 
 /// Source of raw text corpora for pre-training or SFT.

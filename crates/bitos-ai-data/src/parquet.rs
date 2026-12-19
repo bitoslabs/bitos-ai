@@ -5,12 +5,12 @@
 //! `PageHeader`) with zero heavy external dependencies, streaming `PLAIN`-encoded
 //! `BYTE_ARRAY` UTF-8 text rows into unified [`TextRecord`]s.
 
-use std::fs::File;
+use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::error::{DataError, DataResult};
-use crate::ingest::TextRecord;
+use crate::ingest::{SKIPPED_DIRS, TextRecord};
 
 const PARQUET_MAGIC: &[u8; 4] = b"PAR1";
 
@@ -194,6 +194,18 @@ impl<'a> CompactReader<'a> {
 }
 
 #[derive(Debug, Default)]
+struct SchemaElement {
+    physical_type: Option<i32>,
+    name: String,
+}
+
+#[derive(Debug, Default)]
+struct FileMetadata {
+    schema: Vec<SchemaElement>,
+    row_groups: Vec<Vec<ColumnChunkMeta>>,
+}
+
+#[derive(Debug, Default)]
 struct ColumnChunkMeta {
     path_in_schema: Vec<String>,
     physical_type: i32,
@@ -210,6 +222,19 @@ struct DataPageMeta {
     compressed_size: i32,
     num_values: i32,
     encoding: i32,
+}
+
+fn parse_schema_element(r: &mut CompactReader<'_>) -> DataResult<SchemaElement> {
+    let mut elem = SchemaElement::default();
+    let mut last_id = 0i16;
+    while let Some((fid, ft)) = r.read_field_header(&mut last_id)? {
+        match (fid, ft) {
+            (1, CT_I32) => elem.physical_type = Some(r.read_i32()?),
+            (4, CT_BINARY) => elem.name = r.read_string()?,
+            _ => r.skip_value(ft)?,
+        }
+    }
+    Ok(elem)
 }
 
 fn parse_column_metadata(r: &mut CompactReader<'_>) -> DataResult<ColumnChunkMeta> {
@@ -265,21 +290,27 @@ fn parse_row_group(r: &mut CompactReader<'_>) -> DataResult<Vec<ColumnChunkMeta>
     Ok(cols)
 }
 
-fn parse_file_metadata(r: &mut CompactReader<'_>) -> DataResult<Vec<Vec<ColumnChunkMeta>>> {
-    let mut row_groups = Vec::new();
+fn parse_file_metadata(r: &mut CompactReader<'_>) -> DataResult<FileMetadata> {
+    let mut metadata = FileMetadata::default();
     let mut last_id = 0i16;
     while let Some((fid, ft)) = r.read_field_header(&mut last_id)? {
         match (fid, ft) {
+            (2, CT_LIST) => {
+                let (_, count) = r.read_list_header()?;
+                for _ in 0..count {
+                    metadata.schema.push(parse_schema_element(r)?);
+                }
+            }
             (4, CT_LIST) => {
                 let (_, count) = r.read_list_header()?;
                 for _ in 0..count {
-                    row_groups.push(parse_row_group(r)?);
+                    metadata.row_groups.push(parse_row_group(r)?);
                 }
             }
             _ => r.skip_value(ft)?,
         }
     }
-    Ok(row_groups)
+    Ok(metadata)
 }
 
 fn parse_data_page_header(r: &mut CompactReader<'_>) -> DataResult<(i32, i32)> {
@@ -315,6 +346,131 @@ fn parse_page_header(r: &mut CompactReader<'_>) -> DataResult<DataPageMeta> {
     Ok(page)
 }
 
+struct FooterInfo {
+    file: File,
+    source: String,
+    metadata: FileMetadata,
+}
+
+fn read_parquet_footer(path: &Path) -> DataResult<FooterInfo> {
+    let source = path.display().to_string();
+    let mut file = File::open(path)?;
+    let file_len = file.metadata()?.len();
+    if file_len < 12 {
+        return Err(DataError::Source {
+            source_name: source,
+            reason: "file too small to be a valid Parquet archive".into(),
+        });
+    }
+
+    let mut head = [0u8; 4];
+    file.read_exact(&mut head)?;
+    if &head != PARQUET_MAGIC {
+        return Err(DataError::Source {
+            source_name: source,
+            reason: "missing leading PAR1 magic header".into(),
+        });
+    }
+
+    file.seek(SeekFrom::End(-8))?;
+    let mut tail = [0u8; 8];
+    file.read_exact(&mut tail)?;
+    if &tail[4..8] != PARQUET_MAGIC {
+        return Err(DataError::Source {
+            source_name: source,
+            reason: "missing trailing PAR1 magic footer".into(),
+        });
+    }
+
+    let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
+    if footer_len + 12 > file_len {
+        return Err(DataError::Source {
+            source_name: source,
+            reason: format!("invalid Parquet footer length {footer_len}"),
+        });
+    }
+
+    file.seek(SeekFrom::End(-(footer_len.cast_signed() + 8)))?;
+    let mut footer = vec![0u8; footer_len as usize];
+    file.read_exact(&mut footer)?;
+
+    let mut reader = CompactReader::new(&footer, &source);
+    let metadata = parse_file_metadata(&mut reader)?;
+    Ok(FooterInfo {
+        file,
+        source,
+        metadata,
+    })
+}
+
+/// Preferred column names (case-insensitive) for automatic Parquet text-column selection.
+const PREFERRED_TEXT_COLUMNS: &[&str] = &[
+    "text",
+    "content",
+    "document",
+    "body",
+    "prompt",
+    "completion",
+];
+
+fn format_column_list(columns: &[&str]) -> String {
+    if columns.is_empty() {
+        return "(none)".to_owned();
+    }
+    columns
+        .iter()
+        .map(|name| format!("`{name}`"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn select_text_column(path: &Path) -> DataResult<String> {
+    let footer = read_parquet_footer(path)?;
+    let schema_columns: Vec<(&str, i32)> = footer
+        .metadata
+        .schema
+        .iter()
+        .filter_map(|elem| elem.physical_type.map(|ty| (elem.name.as_str(), ty)))
+        .collect();
+    let string_columns: Vec<&str> = schema_columns
+        .iter()
+        .filter(|(_, physical_type)| *physical_type == PARQUET_TYPE_BYTE_ARRAY)
+        .map(|(name, _)| *name)
+        .collect();
+
+    if string_columns.is_empty() {
+        let available: Vec<&str> = schema_columns.iter().map(|(name, _)| *name).collect();
+        return Err(DataError::Source {
+            source_name: footer.source,
+            reason: format!(
+                "no UTF-8 BYTE_ARRAY text column found in Parquet schema (available columns: {})",
+                format_column_list(&available)
+            ),
+        });
+    }
+
+    for preferred in PREFERRED_TEXT_COLUMNS {
+        if let Some(name) = string_columns
+            .iter()
+            .find(|name| name.eq_ignore_ascii_case(preferred))
+        {
+            return Ok((*name).to_owned());
+        }
+    }
+
+    if let [only] = string_columns.as_slice() {
+        return Ok((*only).to_owned());
+    }
+
+    Err(DataError::Source {
+        source_name: footer.source,
+        reason: format!(
+            "could not auto-select Parquet text column; string columns: {}; set BITOS_AI_PARQUET_COLUMN to choose one",
+            format_column_list(&string_columns)
+        ),
+    })
+}
+
 /// Streaming reader for Apache Parquet (`PAR1`) files extracting a UTF-8 `BYTE_ARRAY` text column.
 pub struct ParquetStream {
     file: File,
@@ -326,54 +482,28 @@ pub struct ParquetStream {
 }
 
 impl ParquetStream {
+    /// List leaf column names declared in the Parquet schema, in schema order.
+    pub fn column_names(path: &Path) -> DataResult<Vec<String>> {
+        let footer = read_parquet_footer(path)?;
+        Ok(footer
+            .metadata
+            .schema
+            .into_iter()
+            .filter(|elem| elem.physical_type.is_some())
+            .map(|elem| elem.name)
+            .collect())
+    }
+
     /// Open a Parquet file and stream all non-empty UTF-8 rows from `text_column`.
     pub fn open(path: &Path, text_column: &str) -> DataResult<Self> {
-        let source = path.display().to_string();
-        let mut file = File::open(path)?;
-        let file_len = file.metadata()?.len();
-        if file_len < 12 {
-            return Err(DataError::Source {
-                source_name: source,
-                reason: "file too small to be a valid Parquet archive".into(),
-            });
-        }
-
-        let mut head = [0u8; 4];
-        file.read_exact(&mut head)?;
-        if &head != PARQUET_MAGIC {
-            return Err(DataError::Source {
-                source_name: source,
-                reason: "missing leading PAR1 magic header".into(),
-            });
-        }
-
-        file.seek(SeekFrom::End(-8))?;
-        let mut tail = [0u8; 8];
-        file.read_exact(&mut tail)?;
-        if &tail[4..8] != PARQUET_MAGIC {
-            return Err(DataError::Source {
-                source_name: source,
-                reason: "missing trailing PAR1 magic footer".into(),
-            });
-        }
-
-        let footer_len = u64::from(u32::from_le_bytes([tail[0], tail[1], tail[2], tail[3]]));
-        if footer_len + 12 > file_len {
-            return Err(DataError::Source {
-                source_name: source,
-                reason: format!("invalid Parquet footer length {footer_len}"),
-            });
-        }
-
-        file.seek(SeekFrom::End(-(footer_len.cast_signed() + 8)))?;
-        let mut footer = vec![0u8; footer_len as usize];
-        file.read_exact(&mut footer)?;
-
-        let mut reader = CompactReader::new(&footer, &source);
-        let row_groups = parse_file_metadata(&mut reader)?;
+        let FooterInfo {
+            file,
+            source,
+            metadata,
+        } = read_parquet_footer(path)?;
 
         let mut chunks = Vec::new();
-        for rg in row_groups {
+        for rg in metadata.row_groups {
             for col in rg {
                 if col.path_in_schema.last().is_some_and(|n| n == text_column) {
                     if col.physical_type != PARQUET_TYPE_BYTE_ARRAY {
@@ -509,6 +639,67 @@ impl Iterator for ParquetStream {
     }
 }
 
+/// Read all non-empty UTF-8 rows from a Parquet file's text column.
+///
+/// When `column` is `Some`, that column name is used directly (preserving
+/// [`ParquetStream::open`] not-found behavior). When `None`, the column is
+/// auto-selected: among UTF-8 `BYTE_ARRAY` columns, prefer case-insensitive names
+/// `text`, `content`, `document`, `body`, `prompt`, or `completion` in that order;
+/// otherwise use the sole `BYTE_ARRAY` column. Ambiguous or missing text columns
+/// return an error listing the available string columns.
+pub fn read_parquet_documents(path: &Path, column: Option<&str>) -> DataResult<Vec<String>> {
+    let selected = match column {
+        Some(name) => name.to_owned(),
+        None => select_text_column(path)?,
+    };
+    let mut docs = Vec::new();
+    for record in ParquetStream::open(path, &selected)? {
+        docs.push(record?.text);
+    }
+    Ok(docs)
+}
+
+/// Recursively collect `.parquet` files under `root` in deterministic sorted order,
+/// using the same skipped-directory semantics as [`crate::DirStream`].
+pub fn parquet_files_in_dir(root: &Path) -> DataResult<Vec<PathBuf>> {
+    if !root.is_dir() {
+        return Err(DataError::Source {
+            source_name: root.display().to_string(),
+            reason: "path is not a directory".into(),
+        });
+    }
+
+    let mut files = Vec::new();
+    let mut pending_dirs = vec![root.to_path_buf()];
+    while let Some(dir) = pending_dirs.pop() {
+        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)?
+            .filter_map(Result::ok)
+            .map(|entry| entry.path())
+            .collect();
+        entries.sort();
+        for path in entries {
+            if path.is_dir() {
+                let skip = path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| SKIPPED_DIRS.contains(&name));
+                if !skip {
+                    pending_dirs.push(path);
+                }
+            } else if path.is_file()
+                && path
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .is_some_and(|ext| ext.eq_ignore_ascii_case("parquet"))
+            {
+                files.push(path);
+            }
+        }
+    }
+    files.sort();
+    Ok(files)
+}
+
 // ---------------------------------------------------------------------------
 // Compact Parquet Writer (spec-compliant PAR1 uncompressed UTF-8 text column)
 // ---------------------------------------------------------------------------
@@ -600,32 +791,34 @@ fn encode_data_page_header(payload_len: i32, num_rows: i32) -> Vec<u8> {
     page_hdr.buf
 }
 
-fn encode_file_metadata(
-    column_name: &str,
-    num_rows: i64,
+struct EncodedColumn<'a> {
+    name: &'a str,
     data_page_offset: i64,
     total_chunk_size: i64,
-) -> Vec<u8> {
+    num_values: i64,
+}
+
+fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8> {
     let mut meta = CompactWriter::new();
     let mut m_last = 0i16;
     meta.write_field_header(1, &mut m_last, CT_I32);
     meta.write_i32(1);
     meta.write_field_header(2, &mut m_last, CT_LIST);
-    meta.write_list_header(CT_STRUCT, 2);
+    meta.write_list_header(CT_STRUCT, 1 + columns.len());
     {
         let mut s_last = 0i16;
         meta.write_field_header(4, &mut s_last, CT_BINARY);
         meta.write_string("schema");
         meta.write_field_header(5, &mut s_last, CT_I32);
-        meta.write_i32(1);
+        meta.write_i32(i32::try_from(columns.len()).unwrap_or(i32::MAX));
         meta.write_stop();
     }
-    {
+    for column in columns {
         let mut s_last = 0i16;
         meta.write_field_header(1, &mut s_last, CT_I32);
         meta.write_i32(PARQUET_TYPE_BYTE_ARRAY);
         meta.write_field_header(4, &mut s_last, CT_BINARY);
-        meta.write_string(column_name);
+        meta.write_string(column.name);
         meta.write_stop();
     }
     meta.write_field_header(3, &mut m_last, CT_I64);
@@ -635,11 +828,13 @@ fn encode_file_metadata(
     {
         let mut rg_last = 0i16;
         meta.write_field_header(1, &mut rg_last, CT_LIST);
-        meta.write_list_header(CT_STRUCT, 1);
-        {
+        meta.write_list_header(CT_STRUCT, columns.len());
+        let mut total_bytes = 0i64;
+        for column in columns {
+            total_bytes = total_bytes.saturating_add(column.total_chunk_size);
             let mut chunk_last = 0i16;
             meta.write_field_header(2, &mut chunk_last, CT_I64);
-            meta.write_i64(data_page_offset);
+            meta.write_i64(column.data_page_offset);
             meta.write_field_header(3, &mut chunk_last, CT_STRUCT);
             {
                 let mut col_meta_last = 0i16;
@@ -650,23 +845,23 @@ fn encode_file_metadata(
                 meta.write_i32(ENCODING_PLAIN);
                 meta.write_field_header(3, &mut col_meta_last, CT_LIST);
                 meta.write_list_header(CT_BINARY, 1);
-                meta.write_string(column_name);
+                meta.write_string(column.name);
                 meta.write_field_header(4, &mut col_meta_last, CT_I32);
                 meta.write_i32(CODEC_UNCOMPRESSED);
                 meta.write_field_header(5, &mut col_meta_last, CT_I64);
-                meta.write_i64(num_rows);
+                meta.write_i64(column.num_values);
                 meta.write_field_header(6, &mut col_meta_last, CT_I64);
-                meta.write_i64(total_chunk_size);
+                meta.write_i64(column.total_chunk_size);
                 meta.write_field_header(7, &mut col_meta_last, CT_I64);
-                meta.write_i64(total_chunk_size);
+                meta.write_i64(column.total_chunk_size);
                 meta.write_field_header(9, &mut col_meta_last, CT_I64);
-                meta.write_i64(data_page_offset);
+                meta.write_i64(column.data_page_offset);
                 meta.write_stop();
             }
             meta.write_stop();
         }
         meta.write_field_header(2, &mut rg_last, CT_I64);
-        meta.write_i64(total_chunk_size);
+        meta.write_i64(total_bytes);
         meta.write_field_header(3, &mut rg_last, CT_I64);
         meta.write_i64(num_rows);
         meta.write_stop();
@@ -706,12 +901,13 @@ pub fn write_uncompressed_text_parquet(
             source_name: path.display().to_string(),
             reason: "Parquet chunk size exceeds i64::MAX".into(),
         })?;
-    let meta = encode_file_metadata(
-        column_name,
-        num_rows_i64,
+    let columns = [EncodedColumn {
+        name: column_name,
         data_page_offset,
         total_chunk_size,
-    );
+        num_values: num_rows_i64,
+    }];
+    let meta = encode_file_metadata(&columns, num_rows_i64);
 
     let mut file = File::create(path)?;
     file.write_all(PARQUET_MAGIC)?;
@@ -727,8 +923,70 @@ pub fn write_uncompressed_text_parquet(
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
+
+    fn temp_parquet_path(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "bitos_ai_test_{label}_{}_{nanos}.parquet",
+            std::process::id()
+        ))
+    }
+
+    /// Test-only multi-column writer for exercising auto-selection (single row group).
+    fn write_test_parquet_columns(path: &Path, columns: &[(&str, &[&str])]) {
+        let num_rows = columns.first().map_or(0, |(_, rows)| rows.len());
+        assert!(columns.iter().all(|(_, rows)| rows.len() == num_rows));
+
+        let mut body = Vec::new();
+        let mut offsets: Vec<(String, i64, i64, i64)> = Vec::new();
+        for (name, rows) in columns {
+            let data_page_offset = 4i64 + i64::try_from(body.len()).unwrap();
+            let mut payload = Vec::new();
+            for row in *rows {
+                let bytes = row.as_bytes();
+                payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                payload.extend_from_slice(bytes);
+            }
+            let payload_len = i32::try_from(payload.len()).unwrap();
+            let rows_i32 = i32::try_from(rows.len()).unwrap();
+            let page_hdr = encode_data_page_header(payload_len, rows_i32);
+            let total = i64::try_from(page_hdr.len() + payload.len()).unwrap();
+            body.extend_from_slice(&page_hdr);
+            body.extend_from_slice(&payload);
+            offsets.push((
+                (*name).to_owned(),
+                data_page_offset,
+                total,
+                i64::from(rows_i32),
+            ));
+        }
+
+        let encoded: Vec<EncodedColumn<'_>> = offsets
+            .iter()
+            .map(|(name, offset, total, num_values)| EncodedColumn {
+                name: name.as_str(),
+                data_page_offset: *offset,
+                total_chunk_size: *total,
+                num_values: *num_values,
+            })
+            .collect();
+        let meta = encode_file_metadata(&encoded, i64::try_from(num_rows).unwrap());
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(PARQUET_MAGIC);
+        raw.extend_from_slice(&body);
+        raw.extend_from_slice(&meta);
+        raw.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        raw.extend_from_slice(PARQUET_MAGIC);
+        fs::write(path, raw).unwrap();
+    }
 
     #[test]
     fn parquet_stream_reads_multilingual_en_th_lao_and_code_rows() {
@@ -755,5 +1013,119 @@ mod tests {
         assert!(ParquetStream::open(&path, "nonexistent").is_err());
 
         let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_parquet_documents_explicit_and_auto_single_custom_column() {
+        let path = temp_parquet_path("custom");
+        write_uncompressed_text_parquet(&path, "body", &["alpha row", "beta row"]).unwrap();
+
+        assert_eq!(
+            ParquetStream::column_names(&path).unwrap(),
+            vec!["body".to_owned()]
+        );
+        let explicit = read_parquet_documents(&path, Some("body")).unwrap();
+        assert_eq!(
+            explicit,
+            vec!["alpha row".to_owned(), "beta row".to_owned()]
+        );
+        let auto = read_parquet_documents(&path, None).unwrap();
+        assert_eq!(auto, explicit);
+
+        let err = read_parquet_documents(&path, Some("missing")).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("missing"), "{message}");
+        assert!(message.contains("not found"), "{message}");
+
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn read_parquet_documents_auto_prefers_named_text_columns() {
+        let path = temp_parquet_path("prefer");
+        write_test_parquet_columns(
+            &path,
+            &[
+                ("notes", &["n1", "n2"]),
+                ("CONTENT", &["c1", "c2"]),
+                ("text", &["t1", "t2"]),
+            ],
+        );
+        assert_eq!(
+            ParquetStream::column_names(&path).unwrap(),
+            vec!["notes".to_owned(), "CONTENT".to_owned(), "text".to_owned()]
+        );
+        assert_eq!(
+            read_parquet_documents(&path, None).unwrap(),
+            vec!["t1".to_owned(), "t2".to_owned()]
+        );
+        assert_eq!(
+            read_parquet_documents(&path, Some("notes")).unwrap(),
+            vec!["n1".to_owned(), "n2".to_owned()]
+        );
+        let _ = fs::remove_file(&path);
+
+        let content_path = temp_parquet_path("content");
+        write_test_parquet_columns(
+            &content_path,
+            &[("document", &["d1"]), ("content", &["c1"])],
+        );
+        assert_eq!(
+            read_parquet_documents(&content_path, None).unwrap(),
+            vec!["c1".to_owned()]
+        );
+        let _ = fs::remove_file(&content_path);
+    }
+
+    #[test]
+    fn read_parquet_documents_ambiguous_and_malformed_inputs_error() {
+        let path = temp_parquet_path("ambiguous");
+        write_test_parquet_columns(&path, &[("alpha", &["a1"]), ("beta", &["b1"])]);
+        let err = read_parquet_documents(&path, None).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("could not auto-select"), "{message}");
+        assert!(message.contains("`alpha`"), "{message}");
+        assert!(message.contains("`beta`"), "{message}");
+        assert!(message.contains("BITOS_AI_PARQUET_COLUMN"), "{message}");
+        let _ = fs::remove_file(&path);
+
+        let bad = temp_parquet_path("malformed");
+        fs::write(&bad, b"PAR1broken").unwrap();
+        assert!(read_parquet_documents(&bad, None).is_err());
+        assert!(read_parquet_documents(&bad, Some("text")).is_err());
+        let _ = fs::remove_file(&bad);
+
+        let missing = temp_parquet_path("missing");
+        assert!(read_parquet_documents(&missing, None).is_err());
+    }
+
+    #[test]
+    fn parquet_files_in_dir_walks_recursively_sorted_and_skips_vendor_dirs() {
+        let root = std::env::temp_dir().join(format!(
+            "bitos_ai_test_parquet_dir_{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(root.join(".git")).unwrap();
+        fs::create_dir_all(root.join("nested")).unwrap();
+        fs::write(root.join(".git").join("ignored.parquet"), b"x").unwrap();
+        fs::write(root.join("b.parquet"), b"x").unwrap();
+        fs::write(root.join("a.parquet"), b"x").unwrap();
+        fs::write(root.join("notes.txt"), b"x").unwrap();
+        fs::write(root.join("nested").join("c.parquet"), b"x").unwrap();
+
+        let files = parquet_files_in_dir(&root).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                root.join("a.parquet"),
+                root.join("b.parquet"),
+                root.join("nested").join("c.parquet"),
+            ]
+        );
+
+        let _ = fs::remove_dir_all(&root);
     }
 }
