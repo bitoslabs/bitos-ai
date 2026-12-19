@@ -132,6 +132,9 @@ pub struct TrainArgs {
     pub max_steps: usize,
     #[arg(long, env = "BITOS_AI_LR", default_value_t = 3e-4)]
     pub lr: f32,
+    /// Optional output `.safetensors` path for the trained model weights.
+    #[arg(long, env = "BITOS_AI_TRAIN_OUTPUT")]
+    pub output: Option<PathBuf>,
 }
 
 #[derive(Debug, Args)]

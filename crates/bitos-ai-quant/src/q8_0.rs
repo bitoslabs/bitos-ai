@@ -99,6 +99,33 @@ impl Q8_0Tensor {
         self.blocks.len() * BlockQ8_0::BYTE_SIZE
     }
 
+    /// Borrow the underlying `Q8_0` block sequence.
+    #[must_use]
+    pub fn blocks(&self) -> &[BlockQ8_0] {
+        &self.blocks
+    }
+
+    /// Reconstruct a [`Q8_0Tensor`] from a validated shape and block sequence.
+    pub fn from_blocks(shape: Shape, blocks: Vec<BlockQ8_0>) -> QuantResult<Self> {
+        let dims = shape.dims();
+        let last_dim = dims.last().copied().unwrap_or(0);
+        if last_dim == 0 || !last_dim.is_multiple_of(Q8_0_BLOCK_SIZE) {
+            return Err(QuantError::InvalidBlockAlignment {
+                len: last_dim,
+                block_size: Q8_0_BLOCK_SIZE,
+            });
+        }
+        let expected_blocks = shape.numel()? / Q8_0_BLOCK_SIZE;
+        if blocks.len() != expected_blocks {
+            return Err(QuantError::CorruptedBuffer(format!(
+                "Q8_0 block count {} does not match shape {:?} ({expected_blocks} blocks)",
+                blocks.len(),
+                shape.dims()
+            )));
+        }
+        Ok(Self { shape, blocks })
+    }
+
     /// Dequantize back to a CPU `F32` [`Tensor`].
     pub fn dequantize(&self) -> QuantResult<Tensor> {
         let mut out = Vec::with_capacity(self.blocks.len() * Q8_0_BLOCK_SIZE);

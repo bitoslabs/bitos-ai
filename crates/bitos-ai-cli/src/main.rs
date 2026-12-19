@@ -3,6 +3,9 @@
 mod agent;
 mod chat;
 mod cli;
+mod cmd_data;
+mod cmd_quantize;
+mod cmd_train;
 
 use anyhow::{Context, Result};
 use bitos_ai_backend::{Backend, CpuBackend};
@@ -278,16 +281,10 @@ fn main() -> Result<()> {
             DataAction::Prepare {
                 input,
                 output,
+                tokenizer,
                 lang,
                 dedup,
-                ..
-            } => {
-                println!(
-                    "Data prepare configured (input={}, output={}, lang={lang}, dedup={dedup}). Pipeline wiring: EPIC-05.",
-                    input.display(),
-                    output.display()
-                );
-            }
+            } => cmd_data::run_data_prepare(input, output, tokenizer.as_deref(), lang, dedup)?,
             DataAction::NostrSync { relays, output, .. } => {
                 println!(
                     "Nostr corpus sync configured (relays={relays}, output={}). Pipeline wiring: EPIC-05.",
@@ -295,21 +292,9 @@ fn main() -> Result<()> {
                 );
             }
         },
-        Commands::Train(args) => {
-            println!(
-                "Train configured (stage={:?}, preset={:?}, max_steps={}, lr={}, diloco={}). Dataset loader wiring: EPIC-05/06.",
-                args.stage, args.preset, args.max_steps, args.lr, args.diloco
-            );
-        }
+        Commands::Train(args) => cmd_train::run_train(args)?,
         Commands::Eval(args) => run_eval(args)?,
-        Commands::Quantize(args) => {
-            println!(
-                "Quantize configured (input={}, output={}, method={:?}). Checkpoint loader: T-04.6.",
-                args.input.display(),
-                args.output.display(),
-                args.method
-            );
-        }
+        Commands::Quantize(args) => cmd_quantize::run_quantize(args)?,
         Commands::Chat(args) => chat::run_chat(args)?,
         Commands::Nostr { action } => match action {
             NostrAction::Dvm {
