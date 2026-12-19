@@ -304,6 +304,7 @@ dependencies = [
  "clap",
  "data-encoding",
  "futures-util",
+ "libc",
  "rayon",
  "rustls",
  "rustls-pemfile",

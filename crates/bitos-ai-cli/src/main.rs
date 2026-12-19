@@ -18,6 +18,7 @@ mod model_io;
 mod pem_io;
 #[cfg(feature = "http")]
 mod spec_service;
+mod tty;
 
 use anyhow::{Context, Result, bail};
 use bitos_ai_backend::{Backend, CpuBackend};

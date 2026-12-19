@@ -71,9 +71,34 @@ Outputs under `data/corpus/` (all gitignored):
 | `lao_hvulao.txt` | 9,743 HVULao_NLP training sentences |
 | `lao_yunshan.txt` | 7,918 Yunshan Cup train+dev sentences reconstructed from POS tags |
 | `lao_chat.txt` | 31 starter assistant samples flattened from `lao_chat.jsonl` |
+| `lao_domains.txt` | 56 topic chat samples flattened from `lao_domains.jsonl` |
 
 `data/corpus/lao_provenance.json` records source URLs, licenses, counts, held-out
 splits, and SHA-256 hashes; `datasets/lao/sha256sums.txt` lists raw source hashes.
+
+### Domain chat data
+
+`scripts/build_lao_domain_chat.py` generates `data/corpus/lao_domains.jsonl` in
+standard chat `messages` format, with 56 Lao Q&A samples (8 each) across:
+
+`garden`, `farmer`, `farm`, `frame`, `live`, `market`, `pharmacy`
+
+Each row also carries a `topic` field. The samples include English–Lao vocabulary
+mappings and practical Q&A. `scripts/build_lao_corpus.py` flattens the JSONL into
+`data/corpus/lao_domains.txt` for pretraining corpora.
+
+```bash
+python3 scripts/build_lao_domain_chat.py
+python3 scripts/build_lao_corpus.py
+
+# Focused domain shard
+./target/release/bitos-ai data prepare \
+  --input data/corpus/lao_domains.txt \
+  --output data/shards/lao_domains_32k.bin \
+  --tokenizer data/tokenizer_lao.json \
+  --lang en,th,lo,mixed \
+  --dedup off
+```
 
 ### Prepare tokenized shards
 
@@ -92,6 +117,38 @@ splits, and SHA-256 hashes; `datasets/lao/sha256sums.txt` lists raw source hashe
   --output data/shards/lao_full_32k.bin \
   --tokenizer data/tokenizer_lao.json \
   --lang en,th,lo \
+  --dedup off
+```
+
+### Topic full-text corpora
+
+`scripts/filter_lao_topics.py` scans `lao_wiki.txt`, `lao_mot.txt`, and
+`lao_fineweb2.txt` and writes real full-text documents per topic under
+`data/corpus/topics/`:
+
+| File | Documents | Size |
+| :--- | ---: | ---: |
+| `garden.txt` | 34,384 | 350 MB |
+| `farmer.txt` | 21,934 | 223 MB |
+| `frame.txt` | 2,876 | 46 MB |
+| `live.txt` | 22,864 | 332 MB |
+| `market.txt` | 48,080 | 500 MB |
+| `pharmacy.txt` | 4,465 | 63 MB |
+
+Counts can overlap across topics because one document may mention multiple
+keywords. `data/corpus/topics/manifest.json` records per-source counts,
+keywords, sizes, and SHA-256 hashes. These are real downloaded full-text
+documents, separate from the generated Q&A in `lao_domains.jsonl`.
+
+```bash
+python3 scripts/filter_lao_topics.py
+
+# Build a tokenized shard for one topic, e.g. garden
+./target/release/bitos-ai data prepare \
+  --input data/corpus/topics/garden.txt \
+  --output data/shards/lao_garden_32k.bin \
+  --tokenizer data/tokenizer_lao.json \
+  --lang en,th,lo,mixed \
   --dedup off
 ```
 

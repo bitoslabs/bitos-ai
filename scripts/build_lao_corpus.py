@@ -9,11 +9,13 @@ Inputs (all under datasets/lao/, gitignored):
   - hvulao/10korinsentecces.txt             HaHVU/HVULao_NLP (CC-BY-4.0)
   - yunshan/{train,dev,test}.txt            GKLMIP/Yunshan-Cup-2020 (license unspecified)
   - data/corpus/lao_chat.jsonl              starter instruction data (messages format)
+  - data/corpus/lao_domains.jsonl           domain chat data (garden, farmer, farm, frame, live, market, pharmacy)
 
 Outputs (data/corpus/, gitignored):
   - lao_wiki.txt       one Wikipedia article per line
   - lao_parallel.txt   Lao sentences from the Thai-Lao parallel corpus
   - lao_chat.txt       starter chat samples flattened to one line each
+  - lao_domains.txt    domain chat samples flattened to one line each
   - lao_mot.txt        MOT news articles (articles only; no audio/video/photo captions)
   - lao_fineweb2.txt   FineWeb-2 Lao web documents (one document per line)
   - lao_hvulao.txt     HVULao_NLP training sentences (test 1k held out)
@@ -281,6 +283,11 @@ def main() -> None:
         default=DEFAULT_OUT_DIR / "lao_chat.jsonl",
     )
     parser.add_argument(
+        "--domain-chat-jsonl",
+        type=Path,
+        default=DEFAULT_OUT_DIR / "lao_domains.jsonl",
+    )
+    parser.add_argument(
         "--skip-full",
         action="store_true",
         help="Do not write lao_full.txt (train.txt + lao_fineweb2.txt)",
@@ -308,6 +315,7 @@ def main() -> None:
         )
     )
     chat_docs = dedup(parse_chat_jsonl(args.chat_jsonl))
+    domain_docs = dedup(parse_chat_jsonl(args.domain_chat_jsonl))
 
     fineweb_parquet = data_dir / "fineweb2" / "lao_Laoo_train.parquet"
     mot_root = data_dir / "mot" / "extracted" / "lao_lao_voanews"
@@ -324,6 +332,7 @@ def main() -> None:
     )
     write_lines(out_dir / "lao_parallel.txt", parallel_docs)
     write_lines(out_dir / "lao_chat.txt", chat_docs)
+    write_lines(out_dir / "lao_domains.txt", domain_docs)
 
     mot_docs = dedup(extract_mot(mot_root))
     write_lines(out_dir / "lao_mot.txt", mot_docs)
@@ -348,6 +357,7 @@ def main() -> None:
         + wiki_docs
         + parallel_docs
         + chat_docs
+        + domain_docs
         + mot_docs
         + hvulao_docs
         + yunshan_docs
@@ -363,11 +373,19 @@ def main() -> None:
         "generated_by": "scripts/build_lao_corpus.py",
         "combined_corpus": "data/corpus/train.txt",
         "full_corpus": "data/corpus/lao_full.txt" if full_path.exists() else None,
+        "generated_domain_chat": {
+            "file": "data/corpus/lao_domains.jsonl",
+            "generator": "scripts/build_lao_domain_chat.py",
+            "topics": ["garden", "farmer", "farm", "frame", "live", "market", "pharmacy"],
+            "documents": len(domain_docs),
+            "license": "repository-generated (Apache-2.0); no third-party text copied",
+        },
         "counts": {
             "base": len(base_docs),
             "wiki": len(wiki_docs),
             "parallel": len(parallel_docs),
             "chat": len(chat_docs),
+            "domain_chat": len(domain_docs),
             "mot_articles": len(mot_docs),
             "hvulao_train": len(hvulao_docs),
             "yunshan_train_dev": len(yunshan_docs),
@@ -498,6 +516,7 @@ def main() -> None:
     print(f"Wrote {out_dir / 'lao_wiki.txt'} ({len(wiki_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_parallel.txt'} ({len(parallel_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_chat.txt'} ({len(chat_docs)} docs)")
+    print(f"Wrote {out_dir / 'lao_domains.txt'} ({len(domain_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_mot.txt'} ({len(mot_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_hvulao.txt'} ({len(hvulao_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_yunshan.txt'} ({len(yunshan_docs)} docs)")
@@ -519,6 +538,8 @@ def main() -> None:
             yunshan_train,
             yunshan_dev,
             yunshan_test,
+            args.domain_chat_jsonl,
+            out_dir / "lao_domains.txt",
             out_dir / "train.txt",
             full_path,
         ]

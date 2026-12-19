@@ -5,7 +5,7 @@
 //! interactive slash commands (`/clear`, `/model`, `/save`, `/help`, `/exit`).
 
 use std::fmt::Write as _;
-use std::io::{self, BufRead, BufReader, Read, Write};
+use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::Path;
 use std::sync::Arc;
@@ -920,6 +920,28 @@ impl<B: ChatBackend> ChatRepl<B> {
 
     /// Run the interactive REPL loop over arbitrary `BufRead` and `Write` streams.
     pub fn run_io<R: BufRead, W: Write>(&mut self, mut reader: R, writer: &mut W) -> Result<()> {
+        self.run_loop(writer, |_writer| {
+            let mut raw_line = Vec::new();
+            let bytes_read = reader.read_until(b'\n', &mut raw_line)?;
+            if bytes_read == 0 {
+                Ok(None)
+            } else {
+                Ok(Some(raw_line))
+            }
+        })
+    }
+
+    /// Run the REPL against an interactive terminal with UTF-8-aware line editing.
+    pub fn run_interactive<W: Write>(&mut self, writer: &mut W) -> Result<()> {
+        let mut editor = crate::tty::LineEditor::new()?;
+        self.run_loop(writer, |writer| editor.read_line(writer))
+    }
+
+    fn run_loop<W, F>(&mut self, writer: &mut W, mut next_line: F) -> Result<()>
+    where
+        W: Write,
+        F: FnMut(&mut W) -> Result<Option<Vec<u8>>>,
+    {
         writeln!(
             writer,
             "BitOS Intelligence Chat [mode={}, model={}]",
@@ -931,24 +953,27 @@ impl<B: ChatBackend> ChatRepl<B> {
             "Commands: /clear | /model [name] | /save <path> | /help | /exit"
         )?;
 
-        let mut raw_line = Vec::new();
         loop {
             write!(writer, "\n> ")?;
             writer.flush()?;
 
-            raw_line.clear();
-            let bytes_read = reader.read_until(b'\n', &mut raw_line)?;
-            if bytes_read == 0 {
+            let Some(raw_line) = next_line(writer)? else {
                 writeln!(writer, "\nGoodbye.")?;
                 break;
-            }
+            };
 
             let line = if let Ok(line) = std::str::from_utf8(&raw_line) {
                 line.strip_prefix('\u{feff}').unwrap_or(line)
             } else {
+                let hex = raw_line
+                    .iter()
+                    .take(64)
+                    .map(|byte| format!("{byte:02x}"))
+                    .collect::<Vec<_>>()
+                    .join(" ");
                 writeln!(
                     writer,
-                    "\n[error] input is not valid UTF-8; please check the terminal encoding"
+                    "\n[error] input is not valid UTF-8 (bytes: {hex}); please check the terminal encoding"
                 )?;
                 continue;
             };
@@ -1152,6 +1177,19 @@ fn nostr_keys_from_env() -> Result<NostrKeypair> {
     Ok(NostrKeypair::generate_seeded(77))
 }
 
+/// Run a chat REPL on the terminal (UTF-8-aware line editing) or on piped input.
+fn run_repl<B: ChatBackend>(
+    mut repl: ChatRepl<B>,
+    stdin: &io::Stdin,
+    stdout: &mut io::Stdout,
+) -> Result<()> {
+    if stdin.is_terminal() {
+        repl.run_interactive(stdout)
+    } else {
+        repl.run_io(stdin.lock(), stdout)
+    }
+}
+
 /// Entry point for `bitos-ai chat` wired from `main.rs`.
 pub fn run_chat(args: &ChatArgs) -> Result<()> {
     validate_sampling_args(args.min_p, args.repetition_penalty)?;
@@ -1163,12 +1201,10 @@ pub fn run_chat(args: &ChatArgs) -> Result<()> {
         RuntimeModeArg::Local => {
             if args.draft_model.is_some() {
                 let backend = SpeculativeChatBackend::from_args(args)?;
-                let mut repl = ChatRepl::new(backend);
-                repl.run_io(stdin.lock(), &mut stdout)
+                run_repl(ChatRepl::new(backend), &stdin, &mut stdout)
             } else {
                 let backend = LocalChatBackend::from_args(args)?;
-                let mut repl = ChatRepl::new(backend);
-                repl.run_io(stdin.lock(), &mut stdout)
+                run_repl(ChatRepl::new(backend), &stdin, &mut stdout)
             }
         }
         RuntimeModeArg::Remote => {
@@ -1192,8 +1228,7 @@ pub fn run_chat(args: &ChatArgs) -> Result<()> {
                 args.max_tokens,
                 api_key,
             );
-            let mut repl = ChatRepl::new(backend);
-            repl.run_io(stdin.lock(), &mut stdout)
+            run_repl(ChatRepl::new(backend), &stdin, &mut stdout)
         }
         RuntimeModeArg::Nostr => {
             let model_name = args
@@ -1211,8 +1246,7 @@ pub fn run_chat(args: &ChatArgs) -> Result<()> {
                 let client = DvmClient::new(keys, pool);
                 let backend =
                     NostrChatBackend::new(client, model_name, args.npub.clone(), args.max_tokens);
-                let mut repl = ChatRepl::new(backend);
-                repl.run_io(stdin.lock(), &mut stdout)
+                run_repl(ChatRepl::new(backend), &stdin, &mut stdout)
             } else {
                 let transport = WebSocketRelayTransport::new(relay_urls.clone())
                     .context("failed to configure Nostr WebSocket transport")?;
@@ -1221,8 +1255,7 @@ pub fn run_chat(args: &ChatArgs) -> Result<()> {
                 let client = DvmClient::new(keys, pool);
                 let backend =
                     NostrChatBackend::new(client, model_name, args.npub.clone(), args.max_tokens);
-                let mut repl = ChatRepl::new(backend);
-                repl.run_io(stdin.lock(), &mut stdout)
+                run_repl(ChatRepl::new(backend), &stdin, &mut stdout)
             }
         }
     }
@@ -1558,6 +1591,7 @@ mod tests {
 
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("[error] input is not valid UTF-8"));
+        assert!(rendered.contains("ff fe"));
         assert!(rendered.contains("Goodbye."));
     }
 
