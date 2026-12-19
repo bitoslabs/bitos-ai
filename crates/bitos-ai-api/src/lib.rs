@@ -16,6 +16,8 @@ pub mod security;
 pub mod service;
 #[cfg(feature = "http")]
 pub mod tls;
+#[cfg(feature = "http")]
+pub mod ui;
 #[cfg(feature = "ws")]
 pub mod ws;
 

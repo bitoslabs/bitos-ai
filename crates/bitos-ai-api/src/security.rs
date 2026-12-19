@@ -11,7 +11,7 @@ use axum::Json;
 use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
-use axum::http::{HeaderValue, StatusCode};
+use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
 use futures_util::StreamExt;
@@ -247,6 +247,12 @@ fn json_error_response(status: StatusCode, error_type: &str, message: String) ->
     (status, Json(body)).into_response()
 }
 
+/// The embedded chat UI (`GET /` / `HEAD /`) is public static content shared by
+/// every browser session, so it bypasses auth, rate limits, and concurrency caps.
+fn is_public_ui_request(req: &Request) -> bool {
+    matches!(*req.method(), Method::GET | Method::HEAD) && req.uri().path() == "/"
+}
+
 /// Axum middleware enforcing the server-side in-flight request cap (`T-08.3`).
 ///
 /// Excess requests are rejected with `429 Too Many Requests` and
@@ -261,7 +267,7 @@ pub(crate) async fn concurrency_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if req.uri().path() == "/health" {
+    if req.uri().path() == "/health" || is_public_ui_request(&req) {
         return next.run(req).await;
     }
 
@@ -291,8 +297,8 @@ pub async fn security_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    // Always allow unauthenticated health probes.
-    if req.uri().path() == "/health" {
+    // Always allow unauthenticated health probes and the embedded chat UI page.
+    if req.uri().path() == "/health" || is_public_ui_request(&req) {
         return next.run(req).await;
     }
 

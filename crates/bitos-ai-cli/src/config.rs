@@ -252,6 +252,8 @@ pub struct NostrConfig {
     pub min_pow_bits: u32,
     pub blossom_servers: Vec<String>,
     pub wot_enabled: bool,
+    pub reconnect_initial_ms: u64,
+    pub reconnect_max_ms: u64,
 }
 
 impl Default for NostrConfig {
@@ -271,6 +273,8 @@ impl Default for NostrConfig {
             min_pow_bits: 0,
             blossom_servers: Vec::new(),
             wot_enabled: true,
+            reconnect_initial_ms: 500,
+            reconnect_max_ms: 30_000,
         }
     }
 }
@@ -366,6 +370,8 @@ impl AppConfig {
                         kind_request,
                         kind_result,
                         kind_feedback,
+                        reconnect_initial_ms,
+                        reconnect_max_ms,
                         ..
                     },
             } => self.apply_nostr_dvm(
@@ -376,6 +382,8 @@ impl AppConfig {
                 kind_request,
                 kind_result,
                 kind_feedback,
+                reconnect_initial_ms,
+                reconnect_max_ms,
                 matches,
             ),
             Commands::Hub { action } => self.apply_hub(action, matches),
@@ -584,6 +592,8 @@ impl AppConfig {
         kind_request: &mut Option<u16>,
         kind_result: &mut Option<u16>,
         kind_feedback: &mut Option<u16>,
+        reconnect_initial_ms: &mut Option<u64>,
+        reconnect_max_ms: &mut Option<u64>,
         matches: &ArgMatches,
     ) -> Result<()> {
         let nostr = subcommand(matches, "nostr")?;
@@ -614,6 +624,12 @@ impl AppConfig {
                 u16::try_from(self.network.nostr.dvm_kind_feedback)
                     .context("config: [network.nostr].dvm_kind_feedback must fit in u16")?,
             );
+        }
+        if !is_explicit(dvm, "reconnect_initial_ms") {
+            *reconnect_initial_ms = Some(self.network.nostr.reconnect_initial_ms);
+        }
+        if !is_explicit(dvm, "reconnect_max_ms") {
+            *reconnect_max_ms = Some(self.network.nostr.reconnect_max_ms);
         }
         Ok(())
     }
@@ -782,6 +798,12 @@ impl AppConfig {
         {
             args.p2p_bootstrap
                 .clone_from(&self.network.p2p.bootstrap_peers);
+        }
+        if !is_explicit(sub, "reconnect_initial_ms") {
+            args.reconnect_initial_ms = Some(self.network.nostr.reconnect_initial_ms);
+        }
+        if !is_explicit(sub, "reconnect_max_ms") {
+            args.reconnect_max_ms = Some(self.network.nostr.reconnect_max_ms);
         }
         Ok(())
     }
@@ -1080,6 +1102,14 @@ impl NostrConfig {
                 "config: [network.nostr].blossom_servers entries must not be empty"
             );
         }
+        ensure!(
+            self.reconnect_initial_ms > 0,
+            "config: [network.nostr].reconnect_initial_ms must be > 0"
+        );
+        ensure!(
+            self.reconnect_max_ms >= self.reconnect_initial_ms,
+            "config: [network.nostr].reconnect_max_ms must be >= reconnect_initial_ms"
+        );
         Ok(())
     }
 }
@@ -1362,6 +1392,14 @@ mod tests {
             (
                 "[network.nostr]\nrelays = [\"http://relay.example\"]\n",
                 "relays",
+            ),
+            (
+                "[network.nostr]\nreconnect_initial_ms = 0\n",
+                "reconnect_initial_ms",
+            ),
+            (
+                "[network.nostr]\nreconnect_max_ms = 100\n",
+                "reconnect_max_ms",
             ),
             ("[network.p2p]\nquic_port = 0\n", "quic_port"),
             (
@@ -2327,6 +2365,8 @@ mod tests {
                     kind_request,
                     kind_result,
                     kind_feedback,
+                    reconnect_initial_ms,
+                    reconnect_max_ms,
                     ..
                 },
         } = &cli.command
@@ -2339,6 +2379,8 @@ mod tests {
         assert_eq!(*kind_request, Some(5100));
         assert_eq!(*kind_result, Some(6100));
         assert_eq!(*kind_feedback, Some(7100));
+        assert_eq!(*reconnect_initial_ms, Some(500));
+        assert_eq!(*reconnect_max_ms, Some(30_000));
 
         let (mut cli, matches) =
             parse_cli(&["bitos-ai", "data", "nostr-sync", "--output", "out.bin"]);
@@ -2369,6 +2411,8 @@ mod tests {
             panic!("expected worker");
         };
         assert_eq!(args.layers, "2");
+        assert_eq!(args.reconnect_initial_ms, Some(500));
+        assert_eq!(args.reconnect_max_ms, Some(30_000));
     }
 
     #[test]

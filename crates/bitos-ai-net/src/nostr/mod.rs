@@ -32,8 +32,8 @@ pub use agent_model::{DEFAULT_NOSTR_AGENT_MAX_POLLS, NostrAgentModel};
 pub use agent_tool::NostrTool;
 #[cfg(feature = "nostr")]
 pub use blossom::{
-    BlobDescriptor, BlossomClient, BlossomTransport, HttpBlossomTransport, InMemoryBlossomStore,
-    KIND_BLOSSOM_BLOB_REF, sha256_hex,
+    BlobDescriptor, BlossomClient, BlossomRetryPolicy, BlossomTransport, HttpBlossomTransport,
+    InMemoryBlossomStore, KIND_BLOSSOM_BLOB_REF, sha256_hex,
 };
 #[cfg(feature = "nostr")]
 pub use discovery::{
@@ -66,7 +66,8 @@ pub use nip44::{
 };
 #[cfg(feature = "nostr")]
 pub use relay_pool::{
-    EventDeduplicator, InMemoryRelayBus, ReconnectPolicy, RelayPool, RelayStatus, RelayTransport,
+    EventDeduplicator, InMemoryRelayBus, ReconnectPolicy, RelayHealth, RelayPool, RelayStatus,
+    RelayTransport,
 };
 #[cfg(feature = "nostr-ws")]
 pub use ws_transport::WebSocketRelayTransport;
@@ -124,8 +125,15 @@ mod tests {
         let d1 = pool.record_disconnect("wss://relay.damus.io").unwrap();
         assert_eq!(d0, 500);
         assert_eq!(d1, 1000);
+        let health = pool.relay_health();
+        assert_eq!(health.len(), 2);
+        assert!(health[0].is_backoff(), "health={health:?}");
+        assert_eq!(health[0].consecutive_failures, 1);
+        assert!(health[1].is_connected(), "health={health:?}");
+        assert_eq!(pool.connected_relay_count(), 1);
         pool.mark_connected("wss://relay.damus.io");
         assert_eq!(pool.relays()[0].1, RelayStatus::Connected);
+        assert_eq!(pool.connected_relay_count(), 2);
 
         let keys = NostrKeypair::generate_seeded(7);
         let ev = NostrEvent::new_signed(&keys, 1, Vec::new(), "hello nostr").unwrap();
@@ -136,6 +144,38 @@ mod tests {
         let second = pool.poll_unique(&NostrFilter::default()).unwrap();
         assert_eq!(first.len(), 1);
         assert_eq!(second.len(), 0);
+    }
+
+    #[test]
+    fn relay_pool_surfaces_transport_relay_health() {
+        struct HealthTransport;
+
+        impl RelayTransport for HealthTransport {
+            fn publish(&self, _event: NostrEvent) -> crate::error::NetResult<()> {
+                Ok(())
+            }
+
+            fn query(&self, _filter: &NostrFilter) -> crate::error::NetResult<Vec<NostrEvent>> {
+                Ok(Vec::new())
+            }
+
+            fn relay_health(&self) -> Vec<RelayHealth> {
+                vec![RelayHealth {
+                    url: "wss://tracked.example".to_owned(),
+                    status: RelayStatus::Backoff { attempt: 2 },
+                    consecutive_failures: 3,
+                    last_error: Some("connect refused".to_owned()),
+                }]
+            }
+        }
+
+        let pool =
+            RelayPool::new(vec!["wss://tracked.example".to_owned()], HealthTransport).unwrap();
+        let health = pool.relay_health();
+        assert_eq!(health.len(), 1);
+        assert_eq!(health[0].consecutive_failures, 3);
+        assert_eq!(health[0].last_error.as_deref(), Some("connect refused"));
+        assert_eq!(pool.connected_relay_count(), 0);
     }
 
     #[test]

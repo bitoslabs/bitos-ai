@@ -1,0 +1,573 @@
+# Run, Test & Chat Guide — BitOS Intelligence (`bitos-ai`)
+
+Complete local workflow reference: verification tests, training-data pipeline,
+training, evaluation, quantization, and CLI chat modes. Every command can be run
+manually or through the root `Makefile` (`make help`).
+
+---
+
+## 1. Prerequisites
+
+- Rust stable toolchain (`rustc`, `cargo`, `rustfmt`, `clippy`)
+- Run all commands from the repository root (`bitos-ai/`)
+- Optional features (Parquet, Metal, QUIC P2P, payments) are opt-in at build time
+
+Build the CLI once:
+
+```bash
+cargo build -p bitos-ai-cli
+# or
+make build
+```
+
+Binary path: `target/debug/bitos-ai`
+
+---
+
+## 2. Makefile Quick Reference
+
+Run `make help` to print all targets.
+
+| Target | What it does |
+| :--- | :--- |
+| `make build` | Build `bitos-ai-cli` (debug) |
+| `make build-release` | Release build |
+| `make build-metal` | Release build with `metal,http,ws,nostr` |
+| `make build-edge` | Raspberry Pi / edge feature-profile build |
+| `make build-full` | Full distributed cluster feature build |
+| `make info` | Print hardware/features/config summary |
+| `make fmt` / `make fmt-check` | Format / verify formatting |
+| `make clippy` | Clippy all targets + all features (`-D warnings`) |
+| `make test` | `cargo test --workspace` |
+| `make test-backend` | CPU + SIMD backend tests |
+| `make test-chat` | Run chat-related unit tests |
+| `make test-e2e` | Run CLI tests matching `e2e` |
+| `make all-features` | `cargo check --workspace --all-features` |
+| `make edge-check` | Raspberry Pi / edge feature-profile check |
+| `make check` | Full CI verification suite |
+| `make e2e` | Info + e2e tests + non-interactive chat smoke |
+| `make tokenizer` | Train BPE tokenizer from `CORPUS` |
+| `make data` | Clean/dedup/shard `CORPUS` into `.bin` shard |
+| `make data-nostr-sync` | Ingest public notes from Nostr relays (needs `RELAYS=`) |
+| `make train` | Pretrain `PRESET` on shard, save `MODEL` |
+| `make pipeline` | `tokenizer` → `data` → `train` |
+| `make e2e-local` | `pipeline` + non-interactive chat smoke |
+| `make eval` | Evaluate `MODEL` with `--suite` |
+| `make chat` / `make chat-demo` | Interactive local chat with built-in demo model |
+| `make chat-model` | Interactive local chat with `MODEL` + tokenizer |
+| `make serve` | Start HTTP API server with `MODEL` |
+| `make serve-demo` | Start HTTP API server with built-in demo model |
+| `make chat-remote` | Chat against local `serve` endpoint |
+| `make quantize` | Quantize `MODEL` to `.btq` |
+| `make blossom` | Start Blossom blob server (or pass `ARGS=...`) |
+| `make nostr-dvm` | Run Nostr DVM provider (needs `RELAYS=` and `MODEL`) |
+| `make hub ARGS=...` | `hub publish\|search\|pull\|verify` |
+| `make lora ARGS=...` | `lora publish\|list\|pull\|fetch\|merge` |
+| `make worker ARGS=...` | Join LAN/QUIC/Nostr compute cluster |
+| `make agent ARGS=...` | Run AI agent runtime |
+| `make marketplace ARGS=...` | Marketplace API client |
+| `make p2p ARGS=...` | `p2p keygen\|signal\|discover` |
+| `make cli ARGS=...` | Run any `bitos-ai` command directly |
+| `make clean` | `cargo clean` |
+| `make clean-artifacts` | Remove generated shard/tokenizer/model/quantized files |
+
+Override variables from the command line, e.g.:
+
+```bash
+make pipeline VOCAB_SIZE=32000 MAX_STEPS=5 MODEL=data/custom.safetensors
+make chat-demo CHAT_ARGS="--max-tokens 32"
+make eval SUITE=all
+make serve BIND=0.0.0.0:8080
+make data-nostr-sync RELAYS="wss://relay.example" WOT_SEED="npub1..." NOSTR_OUTPUT=data/nostr.bin
+make hub ARGS="search --relays wss://relay.example --kind dataset"
+make lora ARGS="list --relays wss://relay.example"
+make marketplace ARGS="workers list --endpoint http://127.0.0.1:8080"
+make p2p ARGS="keygen --output certs --nodes 2"
+make cli ARGS="info"
+```
+
+Default Makefile variables:
+
+```text
+CORPUS       = data/corpus/train.txt
+TOKENIZER    = data/tokenizer.json
+SHARDS       = data/shards
+SHARD        = data/shards/train.bin
+MODEL        = data/nano-lao.safetensors
+QUANTIZED    = data/nano-q4.btq
+ADAPTER      = data/adapter.btla
+PRESET       = nano
+VOCAB_SIZE   = 32000
+DATA_LANG    = en,th,lo
+DEDUP        = minhash
+MAX_STEPS    = 2
+BATCH_SIZE   = 1
+SUITE        = ppl
+BIND         = 127.0.0.1:8080
+BLOSSOM_BIND = 127.0.0.1:9095
+BLOSSOM_DIR  = data/blossom
+```
+
+> `data/` and `datasets/` are gitignored (except README/`.gitkeep`). Do not
+> commit large corpora, tokenizers, shards, or model weights.
+
+---
+
+## 3. Testing
+
+### 3.1 Full CI / pre-PR verification
+
+From `AGENTS.md`, `CONTRIBUTING.md`, and `.github/workflows/ci.yml`:
+
+```bash
+cargo fmt --all -- --check
+cargo clippy --workspace --all-targets --all-features -- -D warnings
+cargo test --workspace
+cargo test -p bitos-ai-backend --features "cpu,simd"
+cargo check --workspace --all-features
+cargo check -p bitos-ai-cli --no-default-features --features "cpu,simd,q8,q4,lan-mdns,nostr,idle-guard"
+```
+
+Or simply:
+
+```bash
+make check
+```
+
+### 3.2 E2E and feature-specific tests
+
+```bash
+# CLI end-to-end tests (hub, LoRA swarm, p2p, training)
+cargo test -p bitos-ai-cli e2e
+
+# Chat REPL, slash commands, remote HTTP/SSE, HTTPS, Nostr DVM
+cargo test -p bitos-ai-cli chat
+
+# Single REPL slash-command test
+cargo test -p bitos-ai-cli chat::tests::local_repl_streams_and_executes_slash_commands
+
+# List available chat tests
+cargo test -p bitos-ai-cli chat -- --list
+```
+
+Known e2e test names inside the CLI crate:
+
+- `hub_publish_search_pull_verify_e2e` (`cmd_hub.rs`)
+- `lora_swarm_publish_list_pull_fetch_and_merge_e2e` (`cmd_lora.rs`)
+- `parquet_e2e` and `run_train_accepts_parquet_data_for_pretrain_sft_and_dpo` (`cmd_train.rs`)
+
+### 3.3 CLI smoke tests
+
+```bash
+./target/debug/bitos-ai info
+./target/debug/bitos-ai --help
+./target/debug/bitos-ai chat --help
+
+# Non-interactive chat smoke (prints slash commands then exits)
+printf '/help\n/model\n/exit\n' | ./target/debug/bitos-ai chat --mode local
+
+# Single-prompt smoke using random demo model (gibberish output is expected)
+printf 'ສະບາຍດີ\n/exit\n' | ./target/debug/bitos-ai chat --mode local --max-tokens 4
+```
+
+---
+
+## 4. Training Data Pipeline (Step by Step)
+
+### Step 1 — Prepare corpus
+
+Supported inputs for `data prepare`:
+
+| Format | Notes |
+| :--- | :--- |
+| `.txt`, `.md`, code/docs | One document per line/record via `TxtStream`/`DirStream` |
+| `.jsonl` / `.json` | Auto-detects `text` field, falls back to `content` |
+| `.parquet` | Requires `--features parquet`; auto-column prefers `text`/`content`/`document`/`body`, override with `BITOS_AI_PARQUET_COLUMN` |
+| Directory | Includes supported code/doc extensions and Parquet files (when built) |
+
+Example corpus (`data/corpus/train.txt`) — each non-empty line is a document:
+
+```text
+BitOS Intelligence is a local-first Rust AI system.
+ສະບາຍດີ! ຍິນດີຕ້ອນຮັບສູ່ BitOS Intelligence ພາສາລາວ.
+Janjao, also known as Chanthavong Nounta, is a builder of BitOS Intelligence.
+Janjao ຫຼື Chanthavong Nounta ແມ່ນນັກສ້າງ ແລະ ຜູ້ພັດທະນາທີ່ສ້າງ BitOS.
+```
+
+### Step 2 — Train tokenizer
+
+```bash
+./target/debug/bitos-ai tokenizer train \
+  --input data/corpus/train.txt \
+  --vocab-size 32000 \
+  --output data/tokenizer.json
+```
+
+Or: `make tokenizer`
+
+Important details:
+
+- `--input` must be a **UTF-8 text file** (despite help text mentioning directory).
+- `--vocab-size` is a target; BPE stops when it runs out of learnable merges.
+  A tiny corpus will produce a small vocab (e.g. `435`), not 32,000.
+- **Model/tokenizer compatibility:** `train --tokenizer <file>` loads the same
+  native or HuggingFace tokenizer and sizes the model's `vocab_size` to match
+  it, so the saved checkpoint can be loaded directly by `eval`, `chat`, `serve`,
+  and `agent`. Without `--tokenizer`, `train` uses the built-in byte-level
+  tokenizer (`vocab_size = 263`).
+
+### Step 3 — Clean, deduplicate, and shard
+
+```bash
+./target/debug/bitos-ai data prepare \
+  --input data/corpus/train.txt \
+  --output data/shards \
+  --tokenizer data/tokenizer.json \
+  --lang en,th,lo \
+  --dedup minhash
+```
+
+Or: `make data`
+
+Output: `data/shards/train.bin` (mmap shard with header, provenance, SHA-256).
+
+Options:
+
+- `--output <dir>` writes `<dir>/train.bin`; `--output file.bin` writes exactly there
+- `--lang en,th,lo` filters languages; codes: `en`, `th`, `lo`
+- `--dedup minhash | off | minhash:<threshold>` (threshold in `(0, 1]`)
+- Without `--tokenizer`, `data prepare` uses `ByteLevelTokenizer`
+- Printed report includes:
+  - `Shard`, `Tokens`, `SHA-256`
+  - `Documents: raw=..., cleaned=...`
+  - `Cleaning: kept=..., dropped_length=..., dropped_low_alpha=..., dropped_language=...`
+  - `Dedup: exact_duplicates=..., near_duplicates=..., kept=...`
+
+Quality filter defaults: min 20 chars, max 100,000 chars, min alpha ratio 0.4,
+language classifier requires a script to be ≥60% dominant. Note that supplying
+`--lang en,th,lo` allows only English/Thai/Lao (not `Mixed`), so make sure
+mixed-script lines are clearly dominated by one allowed script.
+
+### Step 4 — Train
+
+Pretraining (from `.bin` shard, directory, `.txt`/`.jsonl`, or `.parquet`):
+
+```bash
+./target/debug/bitos-ai train \
+  --stage pretrain \
+  --preset nano \
+  --data data/shards/train.bin \
+  --tokenizer data/tokenizer.json \
+  --max-steps 10 \
+  --batch-size 1 \
+  --output data/nano-lao.safetensors
+```
+
+Or: `make train` (runs `tokenizer` + `data` first and passes `--tokenizer`)
+
+Other stages:
+
+```bash
+# SFT (assistant-only loss masking)
+./target/debug/bitos-ai train --stage sft --preset nano \
+  --data data/corpus/sft.jsonl --tokenizer data/tokenizer.json \
+  --max-steps 5 --output data/sft.safetensors
+
+# DPO on (prompt, chosen, rejected) tuples
+./target/debug/bitos-ai train --stage dpo --preset nano \
+  --data data/corpus/dpo.jsonl --tokenizer data/tokenizer.json \
+  --max-steps 5 --output data/dpo.safetensors
+
+# LoRA fine-tuning + adapter export
+./target/debug/bitos-ai train --stage sft --preset nano \
+  --data data/corpus/sft.jsonl --tokenizer data/tokenizer.json \
+  --lora-rank 8 --adapter-out data/adapter.btla
+
+# Local DiLoCo rounds
+./target/debug/bitos-ai train --stage pretrain --data data/shards/train.bin \
+  --diloco --diloco-inner-steps 4 --diloco-codec f16
+```
+
+Useful flags: `--tokenizer <file>` (required for BPE-encoded shards or SFT/DPO
+text to match the model vocabulary), `--resume <ckpt>`, `--lr`, `--grad-accum-steps`,
+`--weight-decay`, `--grad-clip`, `--warmup-steps`, `--lora-alpha`,
+`--adapter-id`. If `--data` is omitted, synthetic data is used.
+
+> `configs/default.toml` is loaded automatically at startup, so values there
+> (e.g. `grad_accum_steps`, `warmup_steps`, `max_steps`) act as defaults and can
+> override built-in CLI defaults. Explicit CLI flags and `BITOS_AI_*` env vars win.
+
+### Step 5 — Evaluate
+
+```bash
+./target/debug/bitos-ai eval \
+  --model data/nano.safetensors \
+  --tokenizer data/tokenizer.json \
+  --suite ppl
+```
+
+Suites: `all | ppl | en | th | lo | th-en | reasoning | hallucination`.
+
+`eval` loads a `.safetensors` or `.btq` model and requires a tokenizer whose
+`vocab_size` matches the model config. If no `--tokenizer` is given, it looks
+for sidecar files next to the model: `tokenizer.json` or
+`<model-stem>.tokenizer.json`.
+
+### Step 6 — Quantize (optional)
+
+```bash
+./target/debug/bitos-ai quantize \
+  --input data/nano.safetensors \
+  --output data/nano-q4.btq \
+  --method q4_0
+```
+
+Methods: `q8_0`, `q4_0`, `q4_k`. `.btq` artifacts embed model config metadata
+and can be passed to `--model` for `eval`, `chat`, `serve`, and `agent`.
+
+---
+
+## 5. Chat CLI
+
+### 5.1 Modes
+
+| Mode | Command | Behavior |
+| :--- | :--- | :--- |
+| Local demo | `./target/debug/bitos-ai chat --mode local` | Built-in random demo model; use for UI testing |
+| Local model | `./target/debug/bitos-ai chat --mode local --model <model> --tokenizer <tok.json>` | In-process streaming generation |
+| Remote | `./target/debug/bitos-ai chat --mode remote --endpoint http://127.0.0.1:8080` | OpenAI-compatible `/v1/chat/completions` SSE |
+| Nostr | `./target/debug/bitos-ai chat --mode nostr --relays wss://... --npub <npub>` | NIP-90 DVM streaming (use `BITOS_AI_NOSTR_NSEC` for key; never logged) |
+| Speculative | `./target/debug/bitos-ai chat --mode local --model <target> --draft-model <draft> --draft-k 4` | Lossless speculative decoding |
+
+### 5.2 Interactive slash commands
+
+| Command | Description |
+| :--- | :--- |
+| `/help` | Show available commands |
+| `/clear` | Clear history (keeps system prompt) |
+| `/model` | Show active model name |
+| `/model <name>` | Switch active model name |
+| `/save <path.md>` | Save transcript as Markdown |
+| `/save <path.json>` | Save transcript as JSON |
+| `/exit`, `/quit` | Exit chat |
+
+### 5.3 Sampling flags
+
+```bash
+./target/debug/bitos-ai chat --mode local \
+  --temp 0.7 --top-p 0.9 --top-k 40 --min-p 0.05 \
+  --repetition-penalty 1.1 --max-tokens 256
+```
+
+Validation rules:
+
+- `--min-p` must be finite and in `[0.0, 1.0)`
+- `--repetition-penalty` must be finite and `> 0.0`
+- `--draft-k` must be `1..=16`
+- Speculative mode requires default `--top-p 0.9`, `--top-k 40`, `--min-p 0.05`,
+  `--repetition-penalty 1.1` and only works with `--mode local`
+
+### 5.4 Chat with the HTTP server
+
+Terminal 1:
+
+```bash
+./target/debug/bitos-ai serve \
+  --bind 127.0.0.1:8080 \
+  --model data/nano.safetensors \
+  --tokenizer data/tokenizer.json
+```
+
+Terminal 2:
+
+```bash
+./target/debug/bitos-ai chat --mode remote \
+  --endpoint http://127.0.0.1:8080 \
+  --max-tokens 256
+```
+
+API key (when server uses `--api-key`) is read from `BITOS_AI_API_KEY`; it is
+never printed or logged.
+
+### 5.5 Web UI / Browser Chat
+
+`bitos-ai serve` includes a minimal built-in browser chat UI at `GET /`
+(single embedded HTML/JS page served by `bitos-ai-api`, no external assets or
+build step). It lists models from `GET /v1/models` and streams replies from
+`POST /v1/chat/completions` (SSE), with a Stop button to abort generation.
+`GET /` stays public even when `--api-key` / `--nip98-auth` is enabled; enter
+the key in the page header (kept in memory only, never logged or stored).
+
+For a richer experience, any OpenAI-compatible web UI (Open WebUI, Chatbox,
+LibreChat, etc.) can also be pointed at the same API.
+
+#### A. Open the built-in chat UI (quickest)
+
+```bash
+make serve-demo BIND=127.0.0.1:8080
+```
+
+Then open <http://127.0.0.1:8080/> in a browser. The demo model uses random
+weights (output is gibberish) — useful for verifying streaming end-to-end.
+For a real model (tokenizer vocab must match model vocab, e.g. 32,000):
+
+```bash
+make serve MODEL=data/your-model.safetensors TOKENIZER=data/your-tokenizer.json
+# with auth:
+./target/debug/bitos-ai serve --bind 127.0.0.1:8080 \
+  --model data/your-model.safetensors \
+  --tokenizer data/your-tokenizer.json \
+  --api-key secret
+```
+
+With `--api-key secret`, open the page, type `secret` in the **API key** field,
+and use the model id reported by `/v1/models`.
+
+#### B. Verify the API server directly
+
+Quick test with the built-in demo model (random weights, output is gibberish):
+
+```bash
+make serve-demo BIND=127.0.0.1:8080
+```
+
+In another terminal:
+
+```bash
+curl http://127.0.0.1:8080/health
+curl http://127.0.0.1:8080/v1/models
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H 'Content-Type: application/json' \
+  -d '{"model":"bitos-nano-demo","messages":[{"role":"user","content":"ສະບາຍດີ"}],"max_tokens":16,"stream":true}'
+```
+
+For a real model (requires tokenizer vocab to match model vocab, e.g. 32,000):
+
+```bash
+make serve MODEL=data/your-model.safetensors TOKENIZER=data/your-tokenizer.json
+# or:
+./target/debug/bitos-ai serve --bind 0.0.0.0:8080 \
+  --model data/your-model.safetensors \
+  --tokenizer data/your-tokenizer.json \
+  --api-key secret
+```
+
+Use the exact model id reported by `/v1/models` in requests.
+
+#### C. Connect Open WebUI (Docker example)
+
+1. Start `bitos-ai serve` (above). For Docker Desktop on macOS/Windows, binding
+   `127.0.0.1` is reachable from the container via `host.docker.internal`.
+   On Linux, add `--add-host=host.docker.internal:host-gateway` or use a
+   container-reachable bind address.
+2. Run Open WebUI:
+
+```bash
+docker run -d --name open-webui -p 3000:8080 \
+  -v open-webui:/app/backend/data \
+  ghcr.io/open-webui/open-webui:main
+```
+
+3. Open `http://localhost:3000`, create the admin account, then set:
+   - **OpenAI API Base URL:** `http://host.docker.internal:8080/v1`
+     (use `http://127.0.0.1:8080/v1` for a non-Docker/native UI)
+   - **API Key:** `secret` if you started `serve` with `--api-key secret`;
+     otherwise any non-empty placeholder (e.g. `sk-local`)
+   - **Model:** the id from `curl http://127.0.0.1:8080/v1/models`
+
+#### D. Security and browser/CORS notes
+
+- Binding `0.0.0.0` exposes the API on your network. Set `--api-key <key>`
+  for any non-localhost use; clients send `Authorization: Bearer <key>`. The
+  embedded UI at `GET /` is public static content, while all API calls it makes
+  still require the key.
+- The API has **no CORS middleware** and serves **no arbitrary static files**.
+  The only built-in asset is the embedded chat page at `GET /`. A separately
+  authored HTML page opened via `file://` or another origin cannot call the API
+  directly from the browser unless you add CORS or proxy both through the same
+  origin (e.g. nginx/Caddy). The built-in page is same-origin, so it needs
+  neither.
+- The WebSocket endpoint is `ws://127.0.0.1:8080/ws/chat` when the `ws` feature
+  is enabled (`--enable-ws true`, default).
+
+---
+
+## 6. Full CLI Command Coverage (Makefile)
+
+Every CLI command is available directly (`./target/debug/bitos-ai ...`) or via
+Make targets. For arbitrary flags, use the generic passthrough wrapper:
+`make cli ARGS="..."`.
+
+| CLI command | Make target | Example |
+| :--- | :--- | :--- |
+| `info` | `make info` | `make info` |
+| `tokenizer train` | `make tokenizer` | `make tokenizer VOCAB_SIZE=32000` |
+| `data prepare` | `make data` | `make data DEDUP=minhash:0.9` |
+| `data nostr-sync` | `make data-nostr-sync` | `make data-nostr-sync RELAYS=wss://relay.example WOT_SEED=npub1...` |
+| `train` | `make train` | `make train STAGE=sft PRESET=nano MAX_STEPS=5` |
+| `eval` | `make eval` | `make eval SUITE=all` |
+| `quantize` | `make quantize` | `make quantize METHOD=q4_k` |
+| `chat` | `make chat`, `make chat-model`, `make chat-remote` | `make chat-model CHAT_ARGS="--max-tokens 64"` |
+| `serve` | `make serve`, `make serve-demo` | `make serve BIND=0.0.0.0:8080 SERVE_ARGS="--api-key secret"` |
+| `blossom` | `make blossom` | `make blossom BLOSSOM_BIND=127.0.0.1:9095` or `make blossom ARGS="--help"` |
+| `nostr dvm` | `make nostr-dvm` | `make nostr-dvm RELAYS=wss://relay.example ARGS="--require-nip44"` |
+| `hub publish\|search\|pull\|verify` | `make hub ARGS=...` | `make hub ARGS="search --relays wss://relay.example --kind dataset"` |
+| `lora publish\|list\|pull\|fetch\|merge` | `make lora ARGS=...` | `make lora ARGS="merge --input a.btla,b.btla --output merged.safetensors"` |
+| `worker` | `make worker ARGS=...` | `make worker ARGS="--idle-only --max-cycles 1"` |
+| `agent` | `make agent ARGS=...` | `make agent ARGS="--task 'summarize README' --mode local"` |
+| `marketplace workers\|jobs\|deposit\|tick` | `make marketplace ARGS=...` | `make marketplace ARGS="workers list --json"` |
+| `p2p keygen\|signal\|discover` | `make p2p ARGS=...` | `make p2p ARGS="keygen --output certs --nodes 2"` |
+| Any command / exact flags | `make cli ARGS=...` | `make cli ARGS="data prepare --help"` |
+
+Notes:
+
+- `make data-nostr-sync` requires `RELAYS=`; `WOT_SEED=` is optional.
+- `make nostr-dvm` requires `RELAYS=` and uses `MODEL`.
+- `make hub`, `make lora`, `make marketplace`, `make agent`, `make p2p`, and
+  `make worker` pass `ARGS` straight through after the subcommand.
+- `make blossom` with empty `ARGS` uses `BLOSSOM_BIND` and `BLOSSOM_DIR`.
+- Never pass `nsec`/API secrets as Make arguments if shell history/logs are
+  shared; prefer environment variables such as `BITOS_AI_NOSTR_NSEC` and
+  `BITOS_AI_API_KEY`, which the CLI reads without printing.
+
+---
+
+## 7. Known Gotchas
+
+1. **Tokenizer/model vocab mismatch**
+   - Error example: `tokenizer vocab_size 435 (bpe) does not match model vocab_size 32000`
+   - All built-in presets use `vocab_size = 32000`.
+   - `train --stage pretrain` accepts the small shard because token IDs are in
+     range, but `eval`/`chat`/`serve` require exact vocab equality.
+   - Fix: train tokenizer on a corpus large enough to reach 32k vocab, or use a
+     model whose config matches the tokenizer vocab.
+2. **`tokenizer train --input`** expects a file, not a directory.
+3. **Tiny corpora** produce tiny vocabs and high perplexity; use them only as
+   smoke tests.
+4. **`data prepare` with `--lang en,th,lo`** excludes `Mixed`; heavily
+   code-switched lines can be dropped as `dropped_language`.
+5. **`configs/default.toml`** is auto-loaded and its values act as CLI defaults.
+6. **Demo model** (`chat` without `--model`) has random weights — output is not
+   meaningful.
+
+---
+
+## 8. Complete Local E2E Flow
+
+```bash
+make build
+make info
+make e2e          # automated checks + chat slash-command smoke
+make pipeline     # tokenizer -> data shard -> 2-step train
+make chat-demo    # interactive demo chat (type /help, then /exit)
+```
+
+Or manually:
+
+```bash
+./target/debug/bitos-ai info
+./target/debug/bitos-ai tokenizer train --input data/corpus/train.txt --vocab-size 32000 --output data/tokenizer.json
+./target/debug/bitos-ai data prepare --input data/corpus/train.txt --output data/shards --tokenizer data/tokenizer.json --lang en,th,lo --dedup minhash
+./target/debug/bitos-ai train --stage pretrain --preset nano --data data/shards/train.bin --max-steps 2 --output data/nano-lao.safetensors
+printf '/help\n/model\n/exit\n' | ./target/debug/bitos-ai chat --mode local
+```

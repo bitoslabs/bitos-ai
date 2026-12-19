@@ -318,6 +318,10 @@ pub struct TrainArgs {
     pub preset: PresetArg,
     #[arg(long, env = "BITOS_AI_DATA_DIR")]
     pub data: Option<PathBuf>,
+    /// Optional tokenizer JSON (`bitos-bpe-v1` or HuggingFace `tokenizer.json`);
+    /// its `vocab_size` defines the trained model's embedding vocabulary.
+    #[arg(long, env = "BITOS_AI_TOKENIZER")]
+    pub tokenizer: Option<PathBuf>,
     #[arg(long, env = "BITOS_AI_LORA_RANK")]
     pub lora_rank: Option<usize>,
     /// Optional LoRA scaling alpha (defaults to 2 * rank when omitted).
@@ -576,6 +580,12 @@ pub enum NostrAction {
         /// Relay poll interval in milliseconds.
         #[arg(long, env = "BITOS_AI_DVM_POLL_MS", default_value_t = 250)]
         poll_interval_ms: u64,
+        /// Initial reconnect backoff delay in milliseconds for relay connections.
+        #[arg(long, env = "BITOS_AI_NOSTR_RECONNECT_INITIAL_MS")]
+        reconnect_initial_ms: Option<u64>,
+        /// Maximum reconnect backoff delay in milliseconds for relay connections.
+        #[arg(long, env = "BITOS_AI_NOSTR_RECONNECT_MAX_MS")]
+        reconnect_max_ms: Option<u64>,
     },
 }
 
@@ -974,6 +984,12 @@ pub struct WorkerArgs {
     /// Bootstrap peer ticket(s) in `bitos-p2p://<node_id>?direct=<addr>` form (repeatable/comma-separated).
     #[arg(long, env = "BITOS_AI_P2P_BOOTSTRAP", value_delimiter = ',')]
     pub p2p_bootstrap: Vec<String>,
+    /// Initial reconnect backoff delay in milliseconds for relay connections.
+    #[arg(long, env = "BITOS_AI_NOSTR_RECONNECT_INITIAL_MS")]
+    pub reconnect_initial_ms: Option<u64>,
+    /// Maximum reconnect backoff delay in milliseconds for relay connections.
+    #[arg(long, env = "BITOS_AI_NOSTR_RECONNECT_MAX_MS")]
+    pub reconnect_max_ms: Option<u64>,
 }
 
 #[derive(Debug, Args)]
@@ -2152,6 +2168,23 @@ mod tests {
             .is_err(),
             "pull requires --id-or-hash and --output"
         );
+    }
+
+    #[test]
+    fn parses_train_tokenizer_flag_and_defaults() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "train"]).unwrap();
+        let Commands::Train(args) = defaults.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.tokenizer, None);
+
+        let parsed =
+            Cli::try_parse_from(["bitos-ai", "train", "--tokenizer", "data/tokenizer.json"])
+                .unwrap();
+        let Commands::Train(args) = parsed.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.tokenizer, Some(PathBuf::from("data/tokenizer.json")));
     }
 
     #[test]

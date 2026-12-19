@@ -78,6 +78,8 @@ require_nip44_encryption = true
 min_pow_bits = 0
 blossom_servers = []
 wot_enabled = true
+reconnect_initial_ms = 500
+reconnect_max_ms = 30000
 
 [network.p2p]
 enabled = false

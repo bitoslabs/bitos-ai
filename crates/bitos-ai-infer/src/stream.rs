@@ -206,9 +206,13 @@ where
         emitted += 1;
         history.push(next_tok);
 
-        let delta = match tokenizer.token_raw_bytes(next_tok) {
-            Some(bytes) => utf8.push_bytes(&bytes),
-            None => tokenizer.decode(&[next_tok])?,
+        let delta = if let Some(bytes) = tokenizer.token_raw_bytes(next_tok) {
+            utf8.push_bytes(&bytes)
+        } else {
+            // Special/control token: flush pending raw bytes before emitting its text form.
+            let mut piece = utf8.flush();
+            piece.push_str(&tokenizer.decode(&[next_tok])?);
+            piece
         };
 
         let is_last = emitted >= config.max_new_tokens || cache.seq_len() >= max_seq_len;

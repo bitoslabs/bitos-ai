@@ -60,6 +60,30 @@ impl Default for ReconnectPolicy {
 }
 
 impl ReconnectPolicy {
+    /// Construct a reconnect policy with explicit initial/maximum backoff delays.
+    #[must_use]
+    pub const fn new(initial_delay_ms: u64, max_delay_ms: u64) -> Self {
+        Self {
+            initial_delay_ms,
+            max_delay_ms,
+        }
+    }
+
+    /// Validate that the initial delay is non-zero and does not exceed the maximum.
+    pub fn validate(&self) -> NetResult<()> {
+        if self.initial_delay_ms == 0 {
+            return Err(NetError::Nostr(
+                "reconnect initial delay must be > 0 ms".into(),
+            ));
+        }
+        if self.max_delay_ms < self.initial_delay_ms {
+            return Err(NetError::Nostr(
+                "reconnect max delay must be >= initial delay".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Compute the backoff delay (in ms) for `attempt` (`0, 1, 2, ...`).
     #[must_use]
     pub fn delay_ms(&self, attempt: u32) -> u64 {
@@ -79,6 +103,44 @@ pub enum RelayStatus {
     Backoff { attempt: u32 },
 }
 
+/// Per-relay connection health snapshot exposed by transports that track connection state.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelayHealth {
+    /// Relay URL.
+    pub url: String,
+    /// Current connection/backoff status.
+    pub status: RelayStatus,
+    /// Number of consecutive connection failures (0 when healthy).
+    pub consecutive_failures: u32,
+    /// Most recent connection error message, if any.
+    pub last_error: Option<String>,
+}
+
+impl RelayHealth {
+    /// Create a healthy `Connected` snapshot for `url`.
+    #[must_use]
+    pub fn connected(url: impl Into<String>) -> Self {
+        Self {
+            url: url.into(),
+            status: RelayStatus::Connected,
+            consecutive_failures: 0,
+            last_error: None,
+        }
+    }
+
+    /// Returns `true` when the relay is currently connected.
+    #[must_use]
+    pub const fn is_connected(&self) -> bool {
+        matches!(self.status, RelayStatus::Connected)
+    }
+
+    /// Returns `true` when the relay is waiting out an exponential backoff window.
+    #[must_use]
+    pub const fn is_backoff(&self) -> bool {
+        matches!(self.status, RelayStatus::Backoff { .. })
+    }
+}
+
 /// Port trait for a Nostr relay transport (Hexagonal Architecture).
 ///
 /// Implemented by [`InMemoryRelayBus`] for deterministic offline/local tests and
@@ -89,6 +151,11 @@ pub trait RelayTransport: Send + Sync {
 
     /// Query events matching `filter`.
     fn query(&self, filter: &NostrFilter) -> NetResult<Vec<NostrEvent>>;
+
+    /// Optional per-relay health snapshot; empty when the transport does not track health.
+    fn relay_health(&self) -> Vec<RelayHealth> {
+        Vec::new()
+    }
 }
 
 /// Thread-safe in-memory multi-relay bus for offline unit & two-node DVM integration tests.
@@ -190,6 +257,40 @@ impl<T: RelayTransport> RelayPool<T> {
                 *status = RelayStatus::Connected;
             }
         }
+    }
+
+    /// Snapshot per-relay health.
+    ///
+    /// Transports with automatic reconnection (such as `WebSocketRelayTransport`) report their
+    /// own live per-relay state; transports without tracking fall back to the pool's manual
+    /// [`Self::record_disconnect`]/[`Self::mark_connected`] status table.
+    #[must_use]
+    pub fn relay_health(&self) -> Vec<RelayHealth> {
+        let tracked = self.transport.relay_health();
+        if !tracked.is_empty() {
+            return tracked;
+        }
+        self.relays
+            .iter()
+            .map(|(url, status)| RelayHealth {
+                url: url.clone(),
+                status: *status,
+                consecutive_failures: match status {
+                    RelayStatus::Backoff { attempt } => *attempt,
+                    RelayStatus::Connected | RelayStatus::Disconnected => 0,
+                },
+                last_error: None,
+            })
+            .collect()
+    }
+
+    /// Count relays currently reported as connected.
+    #[must_use]
+    pub fn connected_relay_count(&self) -> usize {
+        self.relay_health()
+            .iter()
+            .filter(|health| health.is_connected())
+            .count()
     }
 
     /// Broadcast a signed NIP-01 event across the pool (verifying its canonical ID first).

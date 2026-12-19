@@ -156,14 +156,17 @@ impl BpeTrainer {
             if current_count != heap_count || current_count < min_freq {
                 continue;
             }
-
-            let new_id = (BASE_BYTE_VOCAB_SIZE + merges.len()) as u32;
-            merges.push(best_pair);
-
             let Some(affected_words) = pair_to_words.remove(&best_pair) else {
                 pair_counts.remove(&best_pair);
                 continue;
             };
+            if affected_words.is_empty() {
+                pair_counts.remove(&best_pair);
+                continue;
+            }
+
+            let new_id = (BASE_BYTE_VOCAB_SIZE + merges.len()) as u32;
+            merges.push(best_pair);
 
             touched_pairs.clear();
             for word_idx in affected_words {
@@ -173,13 +176,16 @@ impl BpeTrainer {
                 }
                 let freq = word.freq.cast_signed();
 
-                // Remove old pair contributions for this word.
+                // Remove old pair contributions and stale inverted-index memberships.
                 for pair in word.tokens.windows(2) {
                     let key = (pair[0], pair[1]);
                     if let Some(c) = pair_counts.get_mut(&key) {
                         *c -= freq;
-                        touched_pairs.insert(key);
                     }
+                    if let Some(words) = pair_to_words.get_mut(&key) {
+                        words.remove(&word_idx);
+                    }
+                    touched_pairs.insert(key);
                 }
 
                 // Merge all non-overlapping occurrences of `best_pair` in-place.
@@ -217,6 +223,12 @@ impl BpeTrainer {
                     } else if count <= 0 {
                         pair_counts.remove(&pair);
                     }
+                }
+                if pair_to_words
+                    .get(&pair)
+                    .is_some_and(std::collections::HashSet::is_empty)
+                {
+                    pair_to_words.remove(&pair);
                 }
             }
         }
@@ -274,6 +286,32 @@ mod tests {
         for (i, text) in probes.iter().enumerate() {
             assert_eq!(batch_ids[i], tok.encode(text).unwrap());
             assert_eq!(batch_decoded[i], *text);
+        }
+    }
+
+    #[test]
+    fn exhaustive_large_vocab_target_stops_cleanly_and_roundtrips() {
+        let docs = [
+            "aaaaaaaa aaaaaaaa abababab abab abab",
+            "ສະບາຍດີສະບາຍດີ ພາສາລາວ ພາສາລາວ",
+            "สวัสดีสวัสดีครับ ภาษาไทย ภาษาไทย",
+            "fn train_bpe(vocab_size: usize) { let x = 1; }",
+        ];
+        let trainer = BpeTrainer::new(BpeTrainerConfig::new(32_000)).unwrap();
+        let tok = trainer.train(docs).unwrap();
+
+        let max_merges =
+            32_000 - BASE_BYTE_VOCAB_SIZE - BpeTokenizer::default_special_tokens().len();
+        assert!(tok.merges().len() <= max_merges);
+
+        let mut seen = HashSet::new();
+        for &pair in tok.merges() {
+            assert!(seen.insert(pair), "duplicate merge {pair:?}");
+        }
+
+        for doc in docs {
+            let ids = tok.encode(doc).unwrap();
+            assert_eq!(tok.decode(&ids).unwrap(), doc);
         }
     }
 

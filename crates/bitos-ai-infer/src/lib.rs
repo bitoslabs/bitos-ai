@@ -6,6 +6,8 @@ pub mod agent;
 pub mod batching;
 pub mod engine;
 pub mod error;
+pub mod inference_model;
+pub mod quantized;
 pub mod sampler;
 pub mod speculative;
 pub mod stream;
@@ -17,6 +19,7 @@ pub use batching::{
 };
 pub use engine::{GenerationEngine, GenerationOutput, StopReason};
 pub use error::{InferError, InferResult};
+pub use inference_model::InferenceModel;
 pub use sampler::{Sampler, SamplingConfig, StandardSampler};
 pub use speculative::{
     SpeculativeConfig, SpeculativeDecoder, SpeculativeMetrics, SpeculativeOutput,

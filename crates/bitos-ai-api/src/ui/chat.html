@@ -1,0 +1,501 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>BitOS AI Chat</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f5f6f8;
+    --panel: #ffffff;
+    --border: #d9dde3;
+    --text: #1c2128;
+    --muted: #6a737d;
+    --accent: #2563eb;
+    --accent-text: #ffffff;
+    --user-bg: #dbeafe;
+    --assistant-bg: #f1f3f5;
+    --error-bg: #fde8e8;
+    --error-text: #9b1c1c;
+    --ok: #16a34a;
+    --busy: #d97706;
+    --err: #dc2626;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --panel: #161a20;
+      --border: #2b313a;
+      --text: #e6e8eb;
+      --muted: #9aa4af;
+      --accent: #3b82f6;
+      --accent-text: #ffffff;
+      --user-bg: #1e3a5f;
+      --assistant-bg: #1f242c;
+      --error-bg: #3b1717;
+      --error-text: #fca5a5;
+      --ok: #22c55e;
+      --busy: #f59e0b;
+      --err: #ef4444;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; margin: 0; }
+  body {
+    font-family: ui-sans-serif, system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+  }
+  .app {
+    max-width: 920px;
+    height: 100%;
+    margin: 0 auto;
+    display: flex;
+    flex-direction: column;
+    background: var(--panel);
+    border-left: 1px solid var(--border);
+    border-right: 1px solid var(--border);
+  }
+  header {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 8px 12px;
+    align-items: center;
+    justify-content: space-between;
+    padding: 10px 14px;
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 8px; }
+  .brand h1 { font-size: 16px; margin: 0; font-weight: 600; }
+  .dot {
+    width: 10px; height: 10px; border-radius: 50%;
+    background: var(--muted); display: inline-block;
+  }
+  .dot.ok { background: var(--ok); }
+  .dot.busy { background: var(--busy); }
+  .dot.err { background: var(--err); }
+  .controls { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+  input, textarea, button {
+    font: inherit;
+    color: inherit;
+    border-radius: 8px;
+  }
+  input {
+    background: var(--bg);
+    border: 1px solid var(--border);
+    padding: 6px 8px;
+    min-width: 120px;
+  }
+  #api-key { width: 150px; }
+  #model { width: 170px; }
+  button {
+    border: 1px solid transparent;
+    background: var(--accent);
+    color: var(--accent-text);
+    padding: 6px 12px;
+    cursor: pointer;
+  }
+  button:disabled { opacity: 0.55; cursor: default; }
+  button.secondary {
+    background: transparent;
+    color: var(--text);
+    border-color: var(--border);
+  }
+  main {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .empty {
+    margin: auto;
+    max-width: 460px;
+    text-align: center;
+    color: var(--muted);
+    line-height: 1.5;
+  }
+  .empty h2 { color: var(--text); font-size: 18px; margin: 0 0 8px; }
+  .msg { display: flex; flex-direction: column; gap: 4px; max-width: 85%; }
+  .msg.user { align-self: flex-end; align-items: flex-end; }
+  .msg.assistant { align-self: flex-start; align-items: flex-start; }
+  .who { font-size: 11px; text-transform: uppercase; letter-spacing: 0.04em; color: var(--muted); }
+  .body {
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+    padding: 10px 12px;
+    border-radius: 12px;
+    line-height: 1.5;
+  }
+  .msg.user .body { background: var(--user-bg); border-bottom-right-radius: 4px; }
+  .msg.assistant .body { background: var(--assistant-bg); border-bottom-left-radius: 4px; }
+  .msg.assistant .body:empty::after { content: "…"; color: var(--muted); }
+  .msg.assistant .body.streaming::after {
+    content: "▍"; margin-left: 2px; animation: blink 1s steps(2, start) infinite;
+  }
+  .msg.assistant .body.streaming:empty::after { content: "▍"; }
+  @keyframes blink { to { visibility: hidden; } }
+  footer { padding: 10px 14px 14px; border-top: 1px solid var(--border); }
+  .error {
+    background: var(--error-bg);
+    color: var(--error-text);
+    border-radius: 8px;
+    padding: 8px 10px;
+    margin-bottom: 8px;
+    font-size: 13px;
+    white-space: pre-wrap;
+  }
+  #composer { display: flex; gap: 8px; align-items: flex-end; }
+  #prompt {
+    flex: 1;
+    resize: none;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    padding: 9px 10px;
+    max-height: 200px;
+    line-height: 1.4;
+  }
+  .sr-only {
+    position: absolute; width: 1px; height: 1px; overflow: hidden;
+    clip: rect(0 0 0 0); white-space: nowrap; border: 0; padding: 0;
+  }
+</style>
+</head>
+<body>
+<div class="app">
+  <header>
+    <div class="brand">
+      <span class="dot" id="status-dot" title="Not connected"></span>
+      <h1>BitOS AI Chat</h1>
+    </div>
+    <div class="controls">
+      <label class="sr-only" for="model">Model</label>
+      <input id="model" list="model-list" placeholder="Model id" autocomplete="off" spellcheck="false">
+      <datalist id="model-list"></datalist>
+      <label class="sr-only" for="api-key">API key</label>
+      <input id="api-key" type="password" placeholder="API key (optional)" autocomplete="off" spellcheck="false">
+      <button id="new-chat" type="button" class="secondary" title="Clear conversation">New chat</button>
+    </div>
+  </header>
+
+  <main id="messages" aria-live="polite">
+    <div class="empty" id="empty">
+      <h2>Chat with your BitOS AI model</h2>
+      <p>Responses stream from <code>/v1/chat/completions</code> on this server.
+         Pick the model id reported by <code>/v1/models</code> and type a message below.</p>
+    </div>
+  </main>
+
+  <footer>
+    <div id="error" class="error" role="alert" hidden></div>
+    <form id="composer">
+      <label class="sr-only" for="prompt">Message</label>
+      <textarea id="prompt" rows="1" placeholder="Type a message… (Enter to send, Shift+Enter for newline)" autocomplete="off"></textarea>
+      <button id="send" type="submit">Send</button>
+      <button id="stop" type="button" class="secondary" hidden>Stop</button>
+    </form>
+  </footer>
+</div>
+
+<script>
+(function () {
+  "use strict";
+
+  var messagesEl = document.getElementById("messages");
+  var emptyEl = document.getElementById("empty");
+  var promptEl = document.getElementById("prompt");
+  var sendEl = document.getElementById("send");
+  var stopEl = document.getElementById("stop");
+  var errorEl = document.getElementById("error");
+  var modelEl = document.getElementById("model");
+  var modelListEl = document.getElementById("model-list");
+  var apiKeyEl = document.getElementById("api-key");
+  var newChatEl = document.getElementById("new-chat");
+  var statusDot = document.getElementById("status-dot");
+  var composerEl = document.getElementById("composer");
+
+  var history = [];
+  var streaming = false;
+  var controller = null;
+  var chatId = 0;
+
+  function setStatus(kind, title) {
+    statusDot.className = "dot" + (kind ? " " + kind : "");
+    statusDot.title = title || "";
+  }
+
+  function showError(message) {
+    errorEl.textContent = message;
+    errorEl.hidden = false;
+  }
+
+  function clearError() {
+    errorEl.textContent = "";
+    errorEl.hidden = true;
+  }
+
+  function scrollToBottom() {
+    messagesEl.scrollTop = messagesEl.scrollHeight;
+  }
+
+  function authHeaders(extra) {
+    var headers = Object.assign({}, extra || {});
+    var key = apiKeyEl.value.trim();
+    if (key) headers["Authorization"] = "Bearer " + key;
+    return headers;
+  }
+
+  function addBubble(role, text) {
+    emptyEl.hidden = true;
+    var wrap = document.createElement("div");
+    wrap.className = "msg " + role;
+    var who = document.createElement("div");
+    who.className = "who";
+    who.textContent = role === "user" ? "You" : "Assistant";
+    var body = document.createElement("div");
+    body.className = "body";
+    body.textContent = text;
+    wrap.appendChild(who);
+    wrap.appendChild(body);
+    messagesEl.appendChild(wrap);
+    scrollToBottom();
+    return body;
+  }
+
+  function setBusy(busy) {
+    streaming = busy;
+    sendEl.disabled = busy;
+    stopEl.hidden = !busy;
+    promptEl.disabled = busy;
+    if (busy) {
+      setStatus("busy", "Generating…");
+    }
+  }
+
+  function resizePrompt() {
+    promptEl.style.height = "auto";
+    promptEl.style.height = Math.min(promptEl.scrollHeight, 200) + "px";
+  }
+
+  async function loadModels() {
+    try {
+      var res = await fetch("/v1/models", { headers: authHeaders() });
+      if (res.status === 401) {
+        setStatus("err", "Authentication required");
+        showError("This server requires an API key. Enter it above to load models and chat.");
+        return;
+      }
+      if (!res.ok) return;
+      var data = await res.json();
+      var ids = Array.isArray(data.data)
+        ? data.data.map(function (m) { return m && m.id; }).filter(Boolean)
+        : [];
+      modelListEl.replaceChildren.apply(
+        modelListEl,
+        ids.map(function (id) {
+          var option = document.createElement("option");
+          option.value = id;
+          return option;
+        })
+      );
+      if (!modelEl.value.trim() && ids.length) {
+        modelEl.value = ids[0];
+      }
+      clearError();
+      setStatus("ok", "Server reachable");
+    } catch (_) {
+      setStatus("err", "Server unreachable");
+    }
+  }
+
+  function newChat() {
+    chatId += 1;
+    if (controller) controller.abort();
+    controller = null;
+    if (streaming) setBusy(false);
+    history = [];
+    clearError();
+    messagesEl.replaceChildren(emptyEl);
+    emptyEl.hidden = false;
+    promptEl.focus();
+  }
+
+  async function sendMessage() {
+    if (streaming) return;
+    var text = promptEl.value.trim();
+    if (!text) return;
+    var model = modelEl.value.trim();
+    if (!model) {
+      showError("Enter a model id first (see GET /v1/models).");
+      modelEl.focus();
+      return;
+    }
+
+    clearError();
+    var myChat = chatId;
+    history.push({ role: "user", content: text });
+    addBubble("user", text);
+    promptEl.value = "";
+    resizePrompt();
+
+    var assistantBody = addBubble("assistant", "");
+    assistantBody.classList.add("streaming");
+    var assistantText = "";
+    var abortController = new AbortController();
+    controller = abortController;
+    setBusy(true);
+
+    try {
+      var res = await fetch("/v1/chat/completions", {
+        method: "POST",
+        headers: authHeaders({ "Content-Type": "application/json" }),
+        body: JSON.stringify({ model: model, messages: history, stream: true }),
+        signal: abortController.signal
+      });
+
+      if (!res.ok) {
+        var message = "Request failed (" + res.status + ")";
+        try {
+          var errBody = await res.json();
+          if (errBody && errBody.error && errBody.error.message) {
+            message = errBody.error.message;
+          }
+        } catch (_) {}
+        if (res.status === 401) {
+          message += " — enter a valid API key above.";
+        }
+        throw new Error(message);
+      }
+
+      var contentType = res.headers.get("content-type") || "";
+      if (contentType.indexOf("text/event-stream") === -1) {
+        var data = await res.json();
+        var choice = data && data.choices && data.choices[0];
+        assistantText = (choice && choice.message && choice.message.content) || "";
+        assistantBody.textContent = assistantText;
+        scrollToBottom();
+      } else {
+        if (!res.body) throw new Error("Streaming response has no body.");
+        var reader = res.body.getReader();
+        var decoder = new TextDecoder();
+        var lineBuffer = "";
+        var dataLines = [];
+        var done = false;
+
+        var dispatchEvent = function () {
+          if (!dataLines.length) return;
+          var payload = dataLines.join("\n");
+          dataLines = [];
+          if (payload === "[DONE]") {
+            done = true;
+            return;
+          }
+          var parsed;
+          try {
+            parsed = JSON.parse(payload);
+          } catch (_) {
+            return;
+          }
+          if (parsed && parsed.error && parsed.error.message) {
+            throw new Error(parsed.error.message);
+          }
+          var c = parsed && parsed.choices && parsed.choices[0];
+          var delta = c && c.delta && c.delta.content;
+          if (delta) {
+            assistantText += delta;
+            assistantBody.textContent = assistantText;
+            scrollToBottom();
+          }
+        };
+
+        while (!done) {
+          var step = await reader.read();
+          if (step.done) {
+            lineBuffer += decoder.decode();
+          } else {
+            lineBuffer += decoder.decode(step.value, { stream: true });
+          }
+          var nl;
+          while ((nl = lineBuffer.indexOf("\n")) !== -1) {
+            var line = lineBuffer.slice(0, nl).replace(/\r$/, "");
+            lineBuffer = lineBuffer.slice(nl + 1);
+            if (line === "") {
+              dispatchEvent();
+            } else if (line.indexOf("data:") === 0) {
+              dataLines.push(line.slice(5).replace(/^ /, ""));
+            }
+            if (done) break;
+          }
+          if (step.done) break;
+        }
+        if (done) {
+          try { await reader.cancel(); } catch (_) {}
+        }
+      }
+
+      if (chatId === myChat && assistantText) {
+        history.push({ role: "assistant", content: assistantText });
+        setStatus("ok", "Server reachable");
+      }
+    } catch (err) {
+      if (chatId === myChat && assistantText) {
+        history.push({ role: "assistant", content: assistantText });
+      }
+      if (err && err.name === "AbortError") {
+        if (chatId === myChat) {
+          setStatus("ok", "Server reachable");
+          if (!assistantText) {
+            var wrap = assistantBody.parentElement;
+            if (wrap) wrap.remove();
+          }
+        }
+      } else {
+        var msg = (err && err.message) ? err.message : String(err);
+        if (chatId === myChat && !assistantText) {
+          var emptyWrap = assistantBody.parentElement;
+          if (emptyWrap) emptyWrap.remove();
+        }
+        showError(msg);
+        setStatus("err", "Request failed");
+      }
+    } finally {
+      assistantBody.classList.remove("streaming");
+      if (controller === abortController) controller = null;
+      if (chatId === myChat) setBusy(false);
+      promptEl.focus();
+    }
+  }
+
+  composerEl.addEventListener("submit", function (event) {
+    event.preventDefault();
+    sendMessage();
+  });
+
+  promptEl.addEventListener("input", resizePrompt);
+  promptEl.addEventListener("keydown", function (event) {
+    if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
+      event.preventDefault();
+      sendMessage();
+    }
+  });
+
+  stopEl.addEventListener("click", function () {
+    if (controller) controller.abort();
+  });
+
+  newChatEl.addEventListener("click", newChat);
+  apiKeyEl.addEventListener("change", loadModels);
+  apiKeyEl.addEventListener("keydown", function (event) {
+    if (event.key === "Enter") {
+      event.preventDefault();
+      loadModels();
+    }
+  });
+
+  loadModels();
+})();
+</script>
+</body>
+</html>

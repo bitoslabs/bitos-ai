@@ -13,8 +13,8 @@ use bitos_ai_infer::{GenerationEngine, SamplingConfig};
 use bitos_ai_net::nostr::{
     DvmKinds, DvmProvider, DvmTextRequest, GateDecision, GatePolicy, KIND_CASHU_NUTZAP,
     KIND_DVM_JOB_FEEDBACK, KIND_DVM_TEXT_GEN_REQUEST, KIND_DVM_TEXT_GEN_RESULT, KIND_ZAP_RECEIPT,
-    NostrEvent, NostrFilter, NostrKeypair, ProviderGate, RelayPool, RelayTransport,
-    WebSocketRelayTransport,
+    NostrEvent, NostrFilter, NostrKeypair, ProviderGate, ReconnectPolicy, RelayPool,
+    RelayTransport, WebSocketRelayTransport,
 };
 use bitos_ai_tokenizer::{ByteLevelTokenizer, SpecialTokenLookup, SpecialTokens};
 
@@ -30,6 +30,22 @@ fn parse_relays(relays: &str) -> Result<Vec<String>> {
         bail!("at least one Nostr relay URL is required (comma-separated)");
     }
     Ok(urls)
+}
+
+const DEFAULT_RECONNECT_INITIAL_MS: u64 = 500;
+const DEFAULT_RECONNECT_MAX_MS: u64 = 30_000;
+
+/// Resolve and validate the relay reconnect backoff policy from CLI/config values.
+fn resolve_reconnect_policy(initial: Option<u64>, max: Option<u64>) -> Result<ReconnectPolicy> {
+    let initial_ms = initial.unwrap_or(DEFAULT_RECONNECT_INITIAL_MS);
+    let max_ms = max.unwrap_or(DEFAULT_RECONNECT_MAX_MS);
+    let policy = ReconnectPolicy::new(initial_ms, max_ms);
+    policy.validate().with_context(|| {
+        format!(
+            "invalid reconnect policy (--reconnect-initial-ms={initial_ms}, --reconnect-max-ms={max_ms}; defaults {DEFAULT_RECONNECT_INITIAL_MS}/{DEFAULT_RECONNECT_MAX_MS} ms)"
+        )
+    })?;
+    Ok(policy)
 }
 
 /// Resolve `--output` into a shard file path, creating missing parent directories.
@@ -248,7 +264,10 @@ pub fn run_nostr_dvm(
     price_msats: u64,
     max_jobs: Option<usize>,
     poll_interval_ms: u64,
+    reconnect_initial_ms: Option<u64>,
+    reconnect_max_ms: Option<u64>,
 ) -> Result<()> {
+    let reconnect_policy = resolve_reconnect_policy(reconnect_initial_ms, reconnect_max_ms)?;
     let kinds = resolve_dvm_kinds(kind_request, kind_result, kind_feedback)?;
     let relay_urls = parse_relays(relays)?;
     let provider_keys = resolve_provider_keys(nsec)?;
@@ -278,9 +297,14 @@ pub fn run_nostr_dvm(
         max_jobs.map_or_else(|| "unlimited".to_owned(), |limit| limit.to_string())
     );
     println!("  poll_interval_ms: {poll_interval_ms}");
+    println!(
+        "  reconnect_ms: initial={}, max={}",
+        reconnect_policy.initial_delay_ms, reconnect_policy.max_delay_ms
+    );
 
     let transport = WebSocketRelayTransport::new(relay_urls.clone())
-        .context("failed to initialize Nostr WebSocket relay transport")?;
+        .context("failed to initialize Nostr WebSocket relay transport")?
+        .with_reconnect_policy(reconnect_policy);
     let pool = RelayPool::new(relay_urls, transport.clone())
         .context("failed to initialize Nostr relay pool")?;
     let provider = DvmProvider::new(provider_keys.clone(), pool)
@@ -717,6 +741,8 @@ mod tests {
             0,
             Some(1),
             0,
+            None,
+            None,
         )
         .unwrap();
 
@@ -790,6 +816,8 @@ mod tests {
             0,
             Some(1),
             0,
+            None,
+            None,
         )
         .unwrap();
 
@@ -833,6 +861,8 @@ mod tests {
             0,
             Some(1),
             0,
+            None,
+            None,
         )
         .unwrap();
 
@@ -879,6 +909,8 @@ mod tests {
             0,
             Some(1),
             0,
+            None,
+            None,
         )
         .unwrap();
 
@@ -943,16 +975,32 @@ mod tests {
             0,
             Some(1),
             0,
+            None,
+            None,
         )
         .unwrap_err();
         let rendered = format!("{err:#}");
         assert!(!rendered.contains(raw_nsec));
 
         assert!(
-            run_nostr_dvm(" , ", None, None, None, None, None, false, 0, 0, Some(1), 0)
-                .unwrap_err()
-                .to_string()
-                .contains("relay")
+            run_nostr_dvm(
+                " , ",
+                None,
+                None,
+                None,
+                None,
+                None,
+                false,
+                0,
+                0,
+                Some(1),
+                0,
+                None,
+                None,
+            )
+            .unwrap_err()
+            .to_string()
+            .contains("relay")
         );
     }
 
@@ -982,6 +1030,8 @@ mod tests {
                 0,
                 Some(1),
                 0,
+                None,
+                None,
             )
             .unwrap_err();
             let rendered = format!("{err:#}");
@@ -1034,6 +1084,8 @@ mod tests {
             0,
             Some(1),
             0,
+            None,
+            None,
         )
         .unwrap();
 
@@ -1079,5 +1131,82 @@ mod tests {
             }),
             "custom kinds must not emit default DVM feedback/result kinds"
         );
+    }
+
+    #[test]
+    fn reconnect_policy_resolves_defaults_and_custom_values() {
+        let default = resolve_reconnect_policy(None, None).unwrap();
+        assert_eq!(default.initial_delay_ms, 500);
+        assert_eq!(default.max_delay_ms, 30_000);
+
+        let initial_only = resolve_reconnect_policy(Some(250), None).unwrap();
+        assert_eq!(initial_only.initial_delay_ms, 250);
+        assert_eq!(initial_only.max_delay_ms, 30_000);
+
+        let custom = resolve_reconnect_policy(Some(10), Some(40)).unwrap();
+        assert_eq!(custom.initial_delay_ms, 10);
+        assert_eq!(custom.max_delay_ms, 40);
+    }
+
+    #[test]
+    fn reconnect_policy_rejects_invalid_values() {
+        let err = resolve_reconnect_policy(Some(0), None).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("reconnect initial delay must be > 0"));
+        assert!(rendered.contains("--reconnect-initial-ms=0"));
+        assert!(rendered.contains("--reconnect-max-ms=30000"));
+
+        let err = resolve_reconnect_policy(Some(100), Some(50)).unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("reconnect max delay must be >= initial delay"));
+        assert!(rendered.contains("--reconnect-initial-ms=100"));
+        assert!(rendered.contains("--reconnect-max-ms=50"));
+    }
+
+    #[test]
+    fn nostr_dvm_rejects_invalid_reconnect_values_before_network_or_secret_handling() {
+        let raw_nsec = "nsec1invalidsecretvalue";
+        let err = run_nostr_dvm(
+            " , ",
+            Some(raw_nsec),
+            None,
+            None,
+            None,
+            None,
+            false,
+            0,
+            0,
+            Some(1),
+            0,
+            Some(0),
+            None,
+        )
+        .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("--reconnect-initial-ms=0"));
+        assert!(rendered.contains("--reconnect-max-ms=30000"));
+        assert!(!rendered.contains(raw_nsec));
+        assert!(!rendered.to_lowercase().contains("relay"));
+
+        let err = run_nostr_dvm(
+            "ws://127.0.0.1:1",
+            Some(raw_nsec),
+            None,
+            None,
+            None,
+            None,
+            false,
+            0,
+            0,
+            Some(1),
+            0,
+            Some(100),
+            Some(50),
+        )
+        .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(rendered.contains("--reconnect-initial-ms=100"));
+        assert!(rendered.contains("--reconnect-max-ms=50"));
+        assert!(!rendered.contains(raw_nsec));
     }
 }

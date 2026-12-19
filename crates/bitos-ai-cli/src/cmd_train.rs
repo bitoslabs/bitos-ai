@@ -23,7 +23,7 @@ use bitos_ai_net::p2p::diloco::{
     DilocoConfig, DilocoCoordinator, PseudoGradient, RoundOutcome, run_local_diloco_steps,
 };
 use bitos_ai_net::p2p::tensor_wire::ActivationCodec;
-use bitos_ai_tokenizer::{ByteLevelTokenizer, ChatMessage, ChatTemplate, SpecialTokens, Tokenizer};
+use bitos_ai_tokenizer::{ChatMessage, ChatTemplate, SpecialTokenLookup, SpecialTokens, Tokenizer};
 use bitos_ai_train::{
     AdamW, AdamWConfig, DpoConfig, DpoExample, DpoMetrics, DpoTrainer, LrSchedule, LrScheduler,
     PrecisionMode, PretrainConfig, PretrainTrainer, SFT_IGNORE_INDEX, SftConfig, SftMetrics,
@@ -31,6 +31,7 @@ use bitos_ai_train::{
 };
 
 use crate::cli::{DtypeArg, PresetArg, TrainArgs, TrainStageArg};
+use crate::model_io::LoadedTokenizer;
 
 const DEFAULT_SEQ_LEN_CAP: usize = 32;
 const SYNTHETIC_TOKEN_MIN_LEN: usize = 128;
@@ -49,9 +50,13 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
         bail!("--diloco is only supported with --stage pretrain");
     }
 
-    let cfg = resolve_model_config(args)?;
+    let tokenizer = match args.tokenizer.as_deref() {
+        Some(path) => LoadedTokenizer::from_file(path)
+            .with_context(|| format!("failed to load tokenizer {}", path.display()))?,
+        None => LoadedTokenizer::byte(),
+    };
+    let cfg = resolve_model_config(args, tokenizer.vocab_size())?;
     let mut model = load_or_init_model(&cfg, args.resume.as_deref())?;
-    let tokenizer = ByteLevelTokenizer::new();
 
     let min_lr = resolved_min_lr(args);
     let eval_every_steps = resolved_eval_every_steps(args);
@@ -70,6 +75,11 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
         args.grad_clip,
         eval_every_steps,
         save_every_steps,
+    );
+    println!(
+        "Tokenizer: kind={}, vocab_size={}",
+        tokenizer.kind(),
+        tokenizer.vocab_size()
     );
     if let Some(dir) = &args.checkpoint_dir {
         println!("Checkpoint dir: {}", dir.display());
@@ -301,11 +311,11 @@ fn preset_config(preset: PresetArg) -> ModelConfig {
 const LORA_TARGET_MODULES: [&str; 4] = ["q_proj", "k_proj", "v_proj", "o_proj"];
 const CUSTOM_FFN_MULTIPLE_OF: usize = 256;
 
-/// Resolve the model architecture from the preset plus optional custom `[model]` dimensions.
-fn resolve_model_config(args: &TrainArgs) -> Result<ModelConfig> {
+/// Resolve the model architecture from the preset, optional custom `[model]` dimensions,
+/// and the active tokenizer vocab size (embeddings must match the tokenizer exactly).
+fn resolve_model_config(args: &TrainArgs, tokenizer_vocab_size: usize) -> Result<ModelConfig> {
     let mut cfg = preset_config(args.preset);
     if let Some(dims) = &args.model_dims {
-        cfg.vocab_size = dims.vocab_size;
         cfg.d_model = dims.d_model;
         cfg.n_layers = dims.n_layers;
         cfg.n_heads = dims.n_heads;
@@ -315,6 +325,7 @@ fn resolve_model_config(args: &TrainArgs) -> Result<ModelConfig> {
         cfg.rope_theta = dims.rope_theta;
         cfg.tie_embeddings = dims.tie_embeddings;
     }
+    cfg.vocab_size = tokenizer_vocab_size;
     cfg.validate()
         .with_context(|| format!("invalid model configuration: {cfg:?}"))?;
     Ok(cfg)
@@ -739,11 +750,10 @@ fn load_documents_or_synthetic(data: Option<&Path>) -> Result<Vec<String>> {
     }
 }
 
-fn load_pretrain_tokens(
-    path: &Path,
-    tokenizer: &ByteLevelTokenizer,
-    vocab_size: usize,
-) -> Result<Vec<usize>> {
+fn load_pretrain_tokens<T>(path: &Path, tokenizer: &T, vocab_size: usize) -> Result<Vec<usize>>
+where
+    T: Tokenizer + SpecialTokenLookup,
+{
     if !path.exists() {
         bail!("data path does not exist: {}", path.display());
     }
@@ -799,13 +809,16 @@ fn read_shard_tokens(path: &Path) -> Result<Vec<usize>> {
     Ok(tokens)
 }
 
-fn encode_docs(docs: &[String], tokenizer: &ByteLevelTokenizer) -> Result<Vec<usize>> {
-    let eos_id = tokenizer.special_token_id(SpecialTokens::EOS);
+fn encode_docs<T>(docs: &[String], tokenizer: &T) -> Result<Vec<usize>>
+where
+    T: Tokenizer + SpecialTokenLookup,
+{
+    let eos_id = tokenizer.lookup_special_token(SpecialTokens::EOS);
     let mut tokens = Vec::new();
     for doc in docs {
         let ids = tokenizer
             .encode(doc)
-            .context("failed to encode document with byte-level tokenizer")?;
+            .context("failed to encode document with tokenizer")?;
         tokens.extend(ids.into_iter().map(|id| id as usize));
         if let Some(eos) = eos_id {
             tokens.push(eos as usize);
@@ -814,11 +827,10 @@ fn encode_docs(docs: &[String], tokenizer: &ByteLevelTokenizer) -> Result<Vec<us
     Ok(tokens)
 }
 
-fn synthetic_tokens(
-    tokenizer: &ByteLevelTokenizer,
-    vocab_size: usize,
-    min_len: usize,
-) -> Result<Vec<usize>> {
+fn synthetic_tokens<T>(tokenizer: &T, vocab_size: usize, min_len: usize) -> Result<Vec<usize>>
+where
+    T: Tokenizer,
+{
     let pattern: Vec<usize> = tokenizer
         .encode("bitos intelligence local first rust ai ")
         .context("failed to encode synthetic token pattern")?
@@ -1548,11 +1560,10 @@ fn print_lora_summary(label: &str, losses: &[f32]) {
 // SFT sample construction
 // ---------------------------------------------------------------------------
 
-fn build_sft_samples(
-    docs: &[String],
-    tokenizer: &ByteLevelTokenizer,
-    cfg: &ModelConfig,
-) -> Result<Vec<SftSample>> {
+fn build_sft_samples<T>(docs: &[String], tokenizer: &T, cfg: &ModelConfig) -> Result<Vec<SftSample>>
+where
+    T: Tokenizer + SpecialTokenLookup,
+{
     let template = ChatTemplate::new();
     let base_messages = [
         ChatMessage::system(SFT_SYSTEM_PROMPT),
@@ -1626,11 +1637,14 @@ fn build_sft_samples(
 // DPO example construction
 // ---------------------------------------------------------------------------
 
-fn build_dpo_examples(
+fn build_dpo_examples<T>(
     docs: &[String],
-    tokenizer: &ByteLevelTokenizer,
+    tokenizer: &T,
     cfg: &ModelConfig,
-) -> Result<Vec<DpoExample>> {
+) -> Result<Vec<DpoExample>>
+where
+    T: Tokenizer,
+{
     let prompt_u32 = tokenizer
         .encode(DPO_PROMPT)
         .context("failed to encode DPO prompt")?;
@@ -1807,6 +1821,7 @@ mod tests {
 
     use bitos_ai_model::load_safetensors_auto;
     use bitos_ai_net::p2p::{LinearMergeConfig, merge_linear};
+    use bitos_ai_tokenizer::ByteLevelTokenizer;
 
     use super::*;
     use crate::cli::{ActivationCodecArg, LoraMergeArgs, LoraMergeMethodArg};
@@ -1832,6 +1847,7 @@ mod tests {
             stage,
             preset: PresetArg::Nano,
             data: None,
+            tokenizer: None,
             lora_rank: None,
             lora_alpha: None,
             resume: None,
@@ -2091,11 +2107,66 @@ mod tests {
     }
 
     #[test]
+    fn train_with_bpe_tokenizer_saves_model_matching_tokenizer_vocab() {
+        let dir = unique_temp_test_dir("bpe_tokenizer_vocab");
+        let corpus = [
+            "ສະບາຍດີ ພາສາລາວ BitOS Intelligence local-first.",
+            "สวัสดีครับ ปัญญาประดิษฐ์ BitOS Intelligence.",
+            "BitOS Intelligence trains local Rust models on edge devices.",
+        ];
+        let trainer =
+            bitos_ai_tokenizer::BpeTrainer::new(bitos_ai_tokenizer::BpeTrainerConfig::new(400))
+                .unwrap();
+        let tokenizer = trainer.train(corpus).unwrap();
+        let tokenizer_vocab = tokenizer.vocab_size();
+        assert!(tokenizer_vocab > ByteLevelTokenizer::new().vocab_size());
+        let tokenizer_path = dir.join("tokenizer.json");
+        tokenizer.save_json(&tokenizer_path).unwrap();
+
+        let data_path = dir.join("corpus.txt");
+        fs::write(&data_path, corpus.join("\n")).unwrap();
+
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.data = Some(data_path);
+        args.tokenizer = Some(tokenizer_path.clone());
+        args.max_steps = 1;
+        args.lr = 1e-2;
+        args.model_dims = Some(crate::cli::ModelDimsArg {
+            vocab_size: 32_000,
+            d_model: 32,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 1,
+            max_seq_len: 64,
+            rope_theta: 10_000.0,
+            tie_embeddings: true,
+        });
+        let model_path = dir.join("model.safetensors");
+        args.output = Some(model_path.clone());
+        run_train(&args).unwrap();
+
+        let (config, _model) = load_safetensors_auto(&model_path).unwrap();
+        assert_eq!(config.vocab_size, tokenizer_vocab);
+
+        // The saved model must now load with the same tokenizer in chat/serve/eval.
+        let loaded =
+            crate::model_io::load_local_model(Some(&model_path), Some(&tokenizer_path), "test")
+                .unwrap();
+        assert_eq!(loaded.tokenizer.kind(), "bpe");
+        assert_eq!(loaded.config.vocab_size, loaded.tokenizer.vocab_size());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn resolve_model_config_applies_custom_dims_and_validates() {
         let default_args = base_args(TrainStageArg::Pretrain);
+        let byte_vocab = ByteLevelTokenizer::new().vocab_size();
+        let mut expected = ModelConfig::nano();
+        expected.vocab_size = byte_vocab;
         assert_eq!(
-            resolve_model_config(&default_args).unwrap(),
-            ModelConfig::nano()
+            resolve_model_config(&default_args, byte_vocab).unwrap(),
+            expected
         );
 
         let mut args = base_args(TrainStageArg::Pretrain);
@@ -2110,8 +2181,9 @@ mod tests {
             rope_theta: 50_000.0,
             tie_embeddings: false,
         });
-        let cfg = resolve_model_config(&args).unwrap();
-        assert_eq!(cfg.vocab_size, 128);
+        let cfg = resolve_model_config(&args, 435).unwrap();
+        // Tokenizer vocab always wins so saved models load with the same tokenizer.
+        assert_eq!(cfg.vocab_size, 435);
         assert_eq!(cfg.d_model, 64);
         assert_eq!(cfg.n_layers, 2);
         assert_eq!(cfg.n_heads, 4);
@@ -2136,7 +2208,7 @@ mod tests {
             rope_theta: 10_000.0,
             tie_embeddings: true,
         });
-        let err = resolve_model_config(&invalid).unwrap_err();
+        let err = resolve_model_config(&invalid, 435).unwrap_err();
         assert!(
             format!("{err:#}").contains("invalid model configuration"),
             "unexpected error: {err:#}"

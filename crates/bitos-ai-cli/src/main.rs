@@ -623,6 +623,8 @@ fn main() -> Result<()> {
                 price_msats,
                 max_jobs,
                 poll_interval_ms,
+                reconnect_initial_ms,
+                reconnect_max_ms,
             } => cmd_nostr::run_nostr_dvm(
                 relays,
                 nsec.as_deref(),
@@ -635,6 +637,8 @@ fn main() -> Result<()> {
                 *price_msats,
                 *max_jobs,
                 *poll_interval_ms,
+                *reconnect_initial_ms,
+                *reconnect_max_ms,
             )?,
         },
         Commands::Hub { action } => match action {

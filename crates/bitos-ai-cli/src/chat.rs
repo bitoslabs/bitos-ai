@@ -53,6 +53,23 @@ pub trait ChatBackend {
     ) -> Result<String>;
 }
 
+/// Decode one generated token into a valid UTF-8 delta, buffering partial multi-byte
+/// characters (e.g. 3-byte Thai/Lao codepoints split across byte-level tokens) in `utf8`
+/// until the remaining bytes arrive.
+fn push_token_delta(
+    tokenizer: &LoadedTokenizer,
+    utf8: &mut Utf8StreamDecoder,
+    token: u32,
+) -> Result<String> {
+    if let Some(bytes) = tokenizer.token_raw_bytes(token) {
+        return Ok(utf8.push_bytes(&bytes));
+    }
+    // Special/control token: flush pending raw bytes lossily before emitting its text form.
+    let mut delta = utf8.flush();
+    delta.push_str(&tokenizer.decode(&[token]).context("token decode failed")?);
+    Ok(delta)
+}
+
 /// Local in-process autoregressive streaming backend (`--mode local`).
 pub struct LocalChatBackend {
     model_name: String,
@@ -162,11 +179,7 @@ impl ChatBackend for LocalChatBackend {
             }
             history.push(next_id);
 
-            let piece = self
-                .tokenizer
-                .decode(&[next_id])
-                .context("token decode failed")?;
-            let delta = utf8.push_bytes(piece.as_bytes());
+            let delta = push_token_delta(&self.tokenizer, &mut utf8, next_id)?;
             if !delta.is_empty() {
                 on_chunk(&delta)?;
                 full_reply.push_str(&delta);
@@ -911,17 +924,27 @@ impl<B: ChatBackend> ChatRepl<B> {
             "Commands: /clear | /model [name] | /save <path> | /help | /exit"
         )?;
 
-        let mut line = String::new();
+        let mut raw_line = Vec::new();
         loop {
             write!(writer, "\n> ")?;
             writer.flush()?;
 
-            line.clear();
-            let bytes_read = reader.read_line(&mut line)?;
+            raw_line.clear();
+            let bytes_read = reader.read_until(b'\n', &mut raw_line)?;
             if bytes_read == 0 {
                 writeln!(writer, "\nGoodbye.")?;
                 break;
             }
+
+            let line = if let Ok(line) = std::str::from_utf8(&raw_line) {
+                line.strip_prefix('\u{feff}').unwrap_or(line)
+            } else {
+                writeln!(
+                    writer,
+                    "\n[error] input is not valid UTF-8; please check the terminal encoding"
+                )?;
+                continue;
+            };
 
             let trimmed = line.trim();
             if trimmed.is_empty() {
@@ -1491,6 +1514,43 @@ mod tests {
 
         let _ = std::fs::remove_file(save_md);
         let _ = std::fs::remove_file(save_json);
+    }
+
+    #[test]
+    fn local_token_streaming_preserves_split_thai_and_lao_utf8() {
+        let tokenizer = LoadedTokenizer::byte();
+        let text = "ສະບາຍດີ ພາສາລາວ สวัสดีครับ 🇱🇦🇹🇭";
+        let ids = tokenizer.encode(text).unwrap();
+
+        let mut utf8 = Utf8StreamDecoder::new();
+        let mut assembled = String::new();
+        for id in ids {
+            let delta = push_token_delta(&tokenizer, &mut utf8, id).unwrap();
+            assert!(
+                !delta.contains('\u{FFFD}'),
+                "split UTF-8 byte produced replacement char: {delta:?}"
+            );
+            assembled.push_str(&delta);
+        }
+        assembled.push_str(&utf8.flush());
+
+        assert_eq!(assembled, text);
+    }
+
+    #[test]
+    fn repl_handles_invalid_utf8_and_bom_prefixed_commands() {
+        let backend = LocalChatBackend::from_args(&local_args(None, None, 0, 4)).unwrap();
+        let mut repl = ChatRepl::new(backend);
+
+        let mut input = Vec::new();
+        input.extend_from_slice(&[0xFF, 0xFE, b'\n']);
+        input.extend_from_slice("\u{feff}/exit\n".as_bytes());
+        let mut out = Vec::new();
+        repl.run_io(Cursor::new(input), &mut out).unwrap();
+
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("[error] input is not valid UTF-8"));
+        assert!(rendered.contains("Goodbye."));
     }
 
     #[test]

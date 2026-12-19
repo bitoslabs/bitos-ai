@@ -29,7 +29,7 @@ mod worker_impl {
     use anyhow::{Context, Result, bail};
     #[cfg(feature = "nostr")]
     use bitos_ai_net::nostr::NodeCapability;
-    use bitos_ai_net::nostr::{NodeStatus, NostrKeypair};
+    use bitos_ai_net::nostr::{NodeStatus, NostrKeypair, ReconnectPolicy};
     use bitos_ai_net::worker::{
         HostTelemetry, WorkerGuardConfig, WorkerRuntime, WorkerRuntimeStats, WorkerState,
         run_startup_compute_benchmark,
@@ -98,6 +98,22 @@ mod worker_impl {
             Ok(layers) if layers > 0 => Ok(Some(layers)),
             _ => bail!("invalid worker layers `{raw}`; expected `auto` or a positive integer"),
         }
+    }
+
+    const DEFAULT_RECONNECT_INITIAL_MS: u64 = 500;
+    const DEFAULT_RECONNECT_MAX_MS: u64 = 30_000;
+
+    /// Resolve and validate the relay reconnect backoff policy from CLI/config values.
+    fn resolve_reconnect_policy(initial: Option<u64>, max: Option<u64>) -> Result<ReconnectPolicy> {
+        let initial_ms = initial.unwrap_or(DEFAULT_RECONNECT_INITIAL_MS);
+        let max_ms = max.unwrap_or(DEFAULT_RECONNECT_MAX_MS);
+        let policy = ReconnectPolicy::new(initial_ms, max_ms);
+        policy.validate().with_context(|| {
+            format!(
+                "invalid reconnect policy (--reconnect-initial-ms={initial_ms}, --reconnect-max-ms={max_ms}; defaults {DEFAULT_RECONNECT_INITIAL_MS}/{DEFAULT_RECONNECT_MAX_MS} ms)"
+            )
+        })?;
+        Ok(policy)
     }
 
     /// Parse an optional comma-separated relay URL list.
@@ -363,9 +379,15 @@ mod worker_impl {
 
     #[cfg(feature = "nostr")]
     impl NostrCapabilitySink {
-        fn new(relays: Vec<String>, keys: NostrKeypair, template: NodeCapability) -> Result<Self> {
+        fn new(
+            relays: Vec<String>,
+            keys: NostrKeypair,
+            template: NodeCapability,
+            reconnect_policy: ReconnectPolicy,
+        ) -> Result<Self> {
             let transport = WebSocketRelayTransport::new(relays.clone())
-                .context("failed to initialize Nostr WebSocket relay transport")?;
+                .context("failed to initialize Nostr WebSocket relay transport")?
+                .with_reconnect_policy(reconnect_policy);
             let pool = RelayPool::new(relays, transport)
                 .context("failed to initialize Nostr relay pool")?;
             Ok(Self {
@@ -672,6 +694,8 @@ mod worker_impl {
     /// Run the volunteer worker runtime loop.
     #[allow(clippy::too_many_lines)]
     pub fn run_worker(args: &WorkerArgs) -> Result<()> {
+        let reconnect_policy =
+            resolve_reconnect_policy(args.reconnect_initial_ms, args.reconnect_max_ms)?;
         let role = resolve_role(&args.role)?;
         let layers = parse_layers(&args.layers)?;
         let guard_cfg = build_guard_config(args)?;
@@ -726,6 +750,10 @@ mod worker_impl {
         );
         println!("  interval_ms: {}", args.interval_ms);
         println!(
+            "  reconnect_ms: initial={}, max={}",
+            reconnect_policy.initial_delay_ms, reconnect_policy.max_delay_ms
+        );
+        println!(
             "  max_cycles: {}",
             args.max_cycles
                 .map_or_else(|| "continuous".to_owned(), |limit| limit.to_string())
@@ -740,7 +768,8 @@ mod worker_impl {
         #[cfg(feature = "nostr")]
         if let Some(relay_urls) = relays.clone() {
             let template = build_capability_template(&keys, args, p2p_ticket.clone());
-            let sink = NostrCapabilitySink::new(relay_urls, keys.clone(), template)?;
+            let sink =
+                NostrCapabilitySink::new(relay_urls, keys.clone(), template, reconnect_policy)?;
             capability_sink = Some(sink);
         }
         #[cfg(not(feature = "nostr"))]
@@ -821,6 +850,8 @@ mod worker_impl {
                 p2p_ca: Vec::new(),
                 p2p_server_name: "localhost".to_owned(),
                 p2p_bootstrap: Vec::new(),
+                reconnect_initial_ms: None,
+                reconnect_max_ms: None,
             }
         }
 
@@ -1436,6 +1467,46 @@ mod worker_impl {
             let mut bad_layers = base_args();
             bad_layers.layers = "0".to_owned();
             assert!(run_worker(&bad_layers).is_err());
+
+            let mut bad_initial = base_args();
+            bad_initial.reconnect_initial_ms = Some(0);
+            let err = run_worker(&bad_initial).unwrap_err();
+            let rendered = format!("{err:#}");
+            assert!(rendered.contains("--reconnect-initial-ms=0"));
+
+            let mut bad_order = base_args();
+            bad_order.reconnect_initial_ms = Some(100);
+            bad_order.reconnect_max_ms = Some(50);
+            let err = run_worker(&bad_order).unwrap_err();
+            let rendered = format!("{err:#}");
+            assert!(rendered.contains("--reconnect-initial-ms=100"));
+            assert!(rendered.contains("--reconnect-max-ms=50"));
+        }
+
+        #[test]
+        fn reconnect_policy_resolves_defaults_and_validates() {
+            let default = resolve_reconnect_policy(None, None).unwrap();
+            assert_eq!(default.initial_delay_ms, 500);
+            assert_eq!(default.max_delay_ms, 30_000);
+
+            let initial_only = resolve_reconnect_policy(Some(250), None).unwrap();
+            assert_eq!(initial_only.initial_delay_ms, 250);
+            assert_eq!(initial_only.max_delay_ms, 30_000);
+
+            let custom = resolve_reconnect_policy(Some(10), Some(40)).unwrap();
+            assert_eq!(custom.initial_delay_ms, 10);
+            assert_eq!(custom.max_delay_ms, 40);
+
+            let err = resolve_reconnect_policy(Some(0), None).unwrap_err();
+            let rendered = format!("{err:#}");
+            assert!(rendered.contains("reconnect initial delay must be > 0"));
+            assert!(rendered.contains("--reconnect-initial-ms=0"));
+
+            let err = resolve_reconnect_policy(Some(100), Some(50)).unwrap_err();
+            let rendered = format!("{err:#}");
+            assert!(rendered.contains("reconnect max delay must be >= initial delay"));
+            assert!(rendered.contains("--reconnect-initial-ms=100"));
+            assert!(rendered.contains("--reconnect-max-ms=50"));
         }
     }
 }

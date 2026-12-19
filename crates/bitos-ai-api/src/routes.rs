@@ -140,6 +140,7 @@ pub fn build_router(state: AppState) -> Router {
 pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> Router {
     let sec_state = SecurityState::new(security);
     let router = Router::new()
+        .route("/", get(crate::ui::chat_ui_handler))
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/completions", post(completions_handler))
@@ -724,6 +725,74 @@ mod tests {
         assert_eq!(models.object, "list");
         assert_eq!(models.data.len(), 1);
         assert_eq!(models.data[0].id, "bitos-nano-test");
+    }
+
+    #[tokio::test]
+    async fn chat_ui_is_served_at_root_with_security_headers() {
+        let app = test_router();
+        let res = app
+            .oneshot(Request::get("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let content_type = res
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            content_type.starts_with("text/html"),
+            "unexpected content-type: {content_type}"
+        );
+        assert_eq!(
+            res.headers()
+                .get("x-content-type-options")
+                .and_then(|v| v.to_str().ok()),
+            Some("nosniff")
+        );
+        assert!(res.headers().get("content-security-policy").is_some());
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        assert_eq!(
+            std::str::from_utf8(&bytes).unwrap(),
+            crate::ui::CHAT_UI_HTML
+        );
+        assert!(crate::ui::CHAT_UI_HTML.contains("/v1/chat/completions"));
+        assert!(crate::ui::CHAT_UI_HTML.contains("/v1/models"));
+
+        let head = test_router()
+            .oneshot(Request::head("/").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(head.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn chat_ui_stays_public_when_auth_is_enabled() {
+        let sec = SecurityConfig {
+            bearer_api_keys: vec!["secret-bitos-key".to_owned()],
+            enable_nip98_auth: false,
+            rate_limit_rpm: Some(1),
+            request_timeout_secs: 30,
+        };
+        let app = build_router_with_security(test_state(), sec);
+
+        // The static UI page is reachable without credentials and does not
+        // consume the per-client rate-limit budget.
+        for _ in 0..2 {
+            let page = app
+                .clone()
+                .oneshot(Request::get("/").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(page.status(), StatusCode::OK);
+        }
+
+        // API routes still require auth.
+        let unauth = app
+            .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[tokio::test]

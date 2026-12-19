@@ -14,6 +14,7 @@
 - [Coding Architecture & Rust Engineering Rules](docs/CODING_ARCHITECTURE.md)
 - [AI Agent & Developer Instructions](AGENTS.md)
 - [System Features, CLI Commands & Config Reference](docs/FEATURES_AND_OPTIONS.md)
+- [Run, Test & Chat Guide (Makefile + Step-by-Step Workflow)](docs/RUN_AND_TEST.md)
 - [Open-Internet, Raspberry Pi & Nostr Distributed AI Architecture](docs/NOSTR_INTERNET_AI.md)
 - [Contributing Guide](CONTRIBUTING.md) · [Security Policy](SECURITY.md)
 
