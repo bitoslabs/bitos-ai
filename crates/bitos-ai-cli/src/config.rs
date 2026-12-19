@@ -483,6 +483,9 @@ impl AppConfig {
         if !is_explicit(sub, "max_concurrent_requests") {
             args.max_concurrent_requests = Some(self.network.server.max_concurrent_requests);
         }
+        if !is_explicit(sub, "enable_ws") {
+            args.enable_ws = self.network.server.enable_ws;
+        }
         if !is_explicit(sub, "draft_model") {
             let draft = self.inference.speculative_draft_model.trim();
             if !draft.is_empty() {
@@ -1514,8 +1517,28 @@ mod tests {
         assert_eq!(args.rate_limit_rpm, Some(120));
         assert_eq!(args.request_timeout_secs, 120);
         assert_eq!(args.max_concurrent_requests, Some(16));
+        assert!(args.enable_ws);
         assert_eq!(args.draft_model, None);
         assert_eq!(args.draft_k, 4);
+    }
+
+    #[test]
+    fn apply_defaults_fills_serve_enable_ws_from_config() {
+        let mut cfg = AppConfig::default();
+        cfg.network.server.enable_ws = false;
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "serve"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert!(!args.enable_ws);
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "serve", "--enable-ws", "true"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert!(args.enable_ws, "explicit --enable-ws must override config");
     }
 
     #[test]
@@ -1586,6 +1609,13 @@ mod tests {
             panic!("expected serve subcommand");
         };
         assert!(args.nip98_auth);
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "serve", "--enable-ws", "false"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert!(!args.enable_ws, "explicit --enable-ws must win over config");
     }
 
     #[test]
@@ -1597,6 +1627,7 @@ mod tests {
         assert_eq!(args.rate_limit_rpm, None);
         assert_eq!(args.max_concurrent_requests, None);
         assert!(!args.nip98_auth);
+        assert!(args.enable_ws);
         assert_eq!(args.bind, "127.0.0.1:8080");
     }
 

@@ -336,15 +336,16 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     let concurrency_summary = args
         .max_concurrent_requests
         .map_or_else(|| "unlimited".to_owned(), |limit| limit.to_string());
+    let ws_summary = if args.enable_ws { "on" } else { "off" };
     println!(
-        "Auth: bearer_keys={}, nip98={}; rate_limit_rpm={}; request_timeout_secs={}; max_concurrent_requests={}",
+        "Auth: bearer_keys={}, nip98={}; rate_limit_rpm={}; request_timeout_secs={}; max_concurrent_requests={}; ws={ws_summary}",
         security.bearer_api_keys.len(),
         security.enable_nip98_auth,
         rate_limit_summary,
         security.request_timeout_secs,
         concurrency_summary
     );
-    let mut state = AppState::new(svc);
+    let mut state = AppState::new(svc).with_ws_enabled(args.enable_ws);
     if let Some(limit) = args.max_concurrent_requests {
         state = state.with_max_concurrent_requests(limit);
     }
@@ -695,6 +696,7 @@ mod serve_security_tests {
             tls_cert: Vec::new(),
             tls_key: None,
             max_concurrent_requests: None,
+            enable_ws: true,
             draft_model: None,
             draft_k: 4,
         }

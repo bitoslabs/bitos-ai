@@ -40,6 +40,8 @@ pub struct AppState {
     pub inference: Arc<dyn InferenceService>,
     pub(crate) marketplace: Arc<Mutex<MarketplaceCoordinator>>,
     pub(crate) max_concurrent_requests: Option<usize>,
+    #[cfg_attr(not(feature = "ws"), allow(dead_code))]
+    pub(crate) enable_ws: bool,
 }
 
 impl AppState {
@@ -50,6 +52,7 @@ impl AppState {
             inference,
             marketplace: Arc::new(Mutex::new(MarketplaceCoordinator::with_defaults())),
             max_concurrent_requests: None,
+            enable_ws: true,
         }
     }
 
@@ -72,6 +75,17 @@ impl AppState {
     #[must_use]
     pub fn with_max_concurrent_requests(mut self, limit: usize) -> Self {
         self.max_concurrent_requests = (limit > 0).then_some(limit);
+        self
+    }
+
+    /// Control whether the `/ws/chat` WebSocket endpoint is mounted when the
+    /// `ws` Cargo feature is enabled.
+    ///
+    /// Enabled by default for backward compatibility. When disabled, requests
+    /// to `/ws/chat` fall through to `404 Not Found`.
+    #[must_use]
+    pub fn with_ws_enabled(mut self, enabled: bool) -> Self {
+        self.enable_ws = enabled;
         self
     }
 }
@@ -161,7 +175,11 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
         .route("/v1/marketplace/tick", post(crate::marketplace::tick));
 
     #[cfg(feature = "ws")]
-    let router = router.route("/ws/chat", get(crate::ws::ws_chat_handler));
+    let router = if state.enable_ws {
+        router.route("/ws/chat", get(crate::ws::ws_chat_handler))
+    } else {
+        router
+    };
 
     // Concurrency limiting wraps the handlers (inner layer, applied first),
     // while security wraps the limiter (outer layer, applied last) so auth and
@@ -629,6 +647,45 @@ mod tests {
 
     fn test_router() -> Router {
         build_router(test_state())
+    }
+
+    #[tokio::test]
+    async fn ws_route_disabled_returns_404() {
+        let app = build_router(test_state().with_ws_enabled(false));
+        let res = app
+            .oneshot(Request::get("/ws/chat").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[cfg(feature = "ws")]
+    #[tokio::test]
+    async fn ws_route_is_mounted_by_default_and_when_explicitly_enabled() {
+        for app in [
+            test_router(),
+            build_router(test_state().with_ws_enabled(true)),
+        ] {
+            let res = app
+                .oneshot(Request::get("/ws/chat").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_ne!(
+                res.status(),
+                StatusCode::NOT_FOUND,
+                "non-upgrade GET /ws/chat should hit the WS handler, not 404"
+            );
+        }
+    }
+
+    #[cfg(not(feature = "ws"))]
+    #[tokio::test]
+    async fn ws_route_is_not_mounted_without_ws_feature() {
+        let res = test_router()
+            .oneshot(Request::get("/ws/chat").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -438,6 +438,14 @@ pub struct ServeArgs {
     /// Maximum concurrent in-flight requests (0 disables limiting; omit to use config/unlimited).
     #[arg(long, env = "BITOS_AI_MAX_CONCURRENT_REQUESTS")]
     pub max_concurrent_requests: Option<usize>,
+    /// Enable the WebSocket `/ws/chat` endpoint (requires the `ws` Cargo feature; default true).
+    #[arg(
+        long,
+        env = "BITOS_AI_ENABLE_WS",
+        default_value_t = true,
+        action = clap::ArgAction::Set
+    )]
+    pub enable_ws: bool,
     /// Optional draft model (.safetensors or .btq) for lossless speculative decoding.
     #[arg(long, env = "BITOS_AI_DRAFT_MODEL")]
     pub draft_model: Option<PathBuf>,
@@ -2241,6 +2249,32 @@ mod tests {
         };
         assert_eq!(args.draft_model, Some(PathBuf::from("draft.btq")));
         assert_eq!(args.draft_k, 6);
+    }
+
+    #[test]
+    fn parses_serve_enable_ws_flag_and_defaults() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "serve"]).unwrap();
+        let Commands::Serve(args) = defaults.command else {
+            panic!("expected serve subcommand");
+        };
+        assert!(args.enable_ws, "enable_ws must default to true");
+
+        let disabled = Cli::try_parse_from(["bitos-ai", "serve", "--enable-ws", "false"]).unwrap();
+        let Commands::Serve(args) = disabled.command else {
+            panic!("expected serve subcommand");
+        };
+        assert!(!args.enable_ws);
+
+        let enabled = Cli::try_parse_from(["bitos-ai", "serve", "--enable-ws", "true"]).unwrap();
+        let Commands::Serve(args) = enabled.command else {
+            panic!("expected serve subcommand");
+        };
+        assert!(args.enable_ws);
+
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "serve", "--enable-ws", "maybe"]).is_err(),
+            "invalid --enable-ws value must be rejected"
+        );
     }
 
     #[test]

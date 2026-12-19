@@ -13,6 +13,8 @@ use bitos_ai_core::{DType, Device, Tensor, Var};
 use bitos_ai_data::{
     DEFAULT_CODE_AND_DOC_EXTENSIONS, DirStream, JsonlStream, MmapShard, TxtStream,
 };
+#[cfg(feature = "parquet")]
+use bitos_ai_data::{parquet_files_in_dir, read_parquet_documents};
 use bitos_ai_model::{LoraConfig, LoraLinear, ModelConfig, TransformerLM};
 use bitos_ai_net::p2p::LoraAdapter;
 use bitos_ai_net::p2p::diloco::{
@@ -399,28 +401,84 @@ fn save_model_output(model: &TransformerLM, args: &TrainArgs) -> Result<()> {
 // Data ingestion and tokenization
 // ---------------------------------------------------------------------------
 
+fn parquet_column_from_env() -> Option<String> {
+    #[cfg(feature = "parquet")]
+    {
+        std::env::var("BITOS_AI_PARQUET_COLUMN")
+            .ok()
+            .map(|value| value.trim().to_owned())
+            .filter(|value| !value.is_empty())
+    }
+    #[cfg(not(feature = "parquet"))]
+    {
+        None
+    }
+}
+
 fn load_text_docs(path: &Path) -> Result<Vec<String>> {
+    let parquet_column = parquet_column_from_env();
+    load_text_docs_with_parquet_column(path, parquet_column.as_deref())
+}
+
+#[cfg(feature = "parquet")]
+fn extend_trimmed_docs(docs: &mut Vec<String>, raw_docs: Vec<String>) {
+    for doc in raw_docs {
+        let text = doc.trim();
+        if !text.is_empty() {
+            docs.push(text.to_owned());
+        }
+    }
+}
+
+fn load_directory_docs(path: &Path, parquet_column: Option<&str>) -> Result<Vec<String>> {
+    let stream = DirStream::open(path, DEFAULT_CODE_AND_DOC_EXTENSIONS)
+        .with_context(|| format!("failed to open text directory {}", path.display()))?;
+    let mut docs = Vec::new();
+    for record in stream {
+        let record = record.with_context(|| {
+            format!(
+                "failed to read text record from directory {}",
+                path.display()
+            )
+        })?;
+        let text = record.text.trim();
+        if !text.is_empty() {
+            docs.push(text.to_owned());
+        }
+    }
+    #[cfg(feature = "parquet")]
+    {
+        let parquet_files = parquet_files_in_dir(path).with_context(|| {
+            format!(
+                "failed to scan directory {} for Parquet files",
+                path.display()
+            )
+        })?;
+        for file in parquet_files {
+            let parquet_docs =
+                read_parquet_documents(&file, parquet_column).with_context(|| {
+                    format!("failed to read Parquet corpus from {}", file.display())
+                })?;
+            extend_trimmed_docs(&mut docs, parquet_docs);
+        }
+    }
+    #[cfg(not(feature = "parquet"))]
+    {
+        let _ = parquet_column;
+    }
+    Ok(docs)
+}
+
+fn load_text_docs_with_parquet_column(
+    path: &Path,
+    parquet_column: Option<&str>,
+) -> Result<Vec<String>> {
     if !path.exists() {
         bail!("data path does not exist: {}", path.display());
     }
 
     if path.is_dir() {
-        let stream = DirStream::open(path, DEFAULT_CODE_AND_DOC_EXTENSIONS)
-            .with_context(|| format!("failed to open text directory {}", path.display()))?;
-        let mut docs = Vec::new();
-        for record in stream {
-            let record = record.with_context(|| {
-                format!(
-                    "failed to read text record from directory {}",
-                    path.display()
-                )
-            })?;
-            let text = record.text.trim();
-            if !text.is_empty() {
-                docs.push(text.to_owned());
-            }
-        }
-        return Ok(docs);
+        return load_directory_docs(path, parquet_column);
     }
 
     if !path.is_file() {
@@ -434,6 +492,25 @@ fn load_text_docs(path: &Path) -> Result<Vec<String>> {
         .extension()
         .and_then(|value| value.to_str())
         .map(str::to_ascii_lowercase);
+    if ext.as_deref() == Some("parquet") {
+        #[cfg(feature = "parquet")]
+        {
+            let parquet_docs = read_parquet_documents(path, parquet_column).with_context(|| {
+                format!("failed to read Parquet corpus from {}", path.display())
+            })?;
+            let mut docs = Vec::new();
+            extend_trimmed_docs(&mut docs, parquet_docs);
+            return Ok(docs);
+        }
+        #[cfg(not(feature = "parquet"))]
+        {
+            let _ = parquet_column;
+            bail!(
+                "Parquet input requires rebuilding `bitos-ai` with `--features parquet`: {}",
+                path.display()
+            );
+        }
+    }
     if matches!(ext.as_deref(), Some("jsonl" | "json")) {
         let text_attempt = read_jsonl_docs(path, "text");
         if let Ok(docs) = &text_attempt
@@ -1501,6 +1578,25 @@ mod tests {
         dir
     }
 
+    fn unique_temp_test_dir(name: &str) -> PathBuf {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let seq = COUNTER.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "bitos_ai_cmd_train_{name}_{}_{}_{}",
+            std::process::id(),
+            nanos,
+            seq
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
     #[test]
     fn training_config_helpers_propagate_hyperparameters_and_metadata() {
         let mut args = base_args(TrainStageArg::Pretrain);
@@ -2372,6 +2468,217 @@ mod tests {
         let mut args = base_args(TrainStageArg::Pretrain);
         args.resume = Some(dir.join("missing.safetensors"));
         assert!(run_train(&args).is_err());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "parquet")]
+    const PARQUET_TRAIN_ROW_ONE: &str = "BitOS Intelligence local first Rust AI.";
+    #[cfg(feature = "parquet")]
+    const PARQUET_TRAIN_ROW_TWO: &str = "BitOS trains small local models on edge devices.";
+    #[cfg(feature = "parquet")]
+    const PARQUET_TRAIN_ROW_THREE: &str = "BitOS encodes text corpora with a byte tokenizer.";
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn parquet_file_docs_pretrain_tokens_and_bin_shard_paths() {
+        use bitos_ai_data::ShardWriter;
+
+        let dir = unique_temp_test_dir("parquet_file");
+        let parquet_path = dir.join("corpus.parquet");
+        let rows = [
+            PARQUET_TRAIN_ROW_ONE,
+            PARQUET_TRAIN_ROW_TWO,
+            PARQUET_TRAIN_ROW_THREE,
+            PARQUET_TRAIN_ROW_ONE,
+        ];
+        bitos_ai_data::write_uncompressed_text_parquet(&parquet_path, "text", &rows).unwrap();
+
+        let docs = load_text_docs(&parquet_path).unwrap();
+        assert_eq!(
+            docs,
+            rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>()
+        );
+
+        let explicit = load_text_docs_with_parquet_column(&parquet_path, Some("text")).unwrap();
+        assert_eq!(explicit, docs);
+        let err = load_text_docs_with_parquet_column(&parquet_path, Some("missing"))
+            .err()
+            .unwrap();
+        let message = format!("{err:#}");
+        assert!(message.contains("corpus.parquet"), "{message}");
+
+        let tokenizer = ByteLevelTokenizer::new();
+        let tokens =
+            load_pretrain_tokens(&parquet_path, &tokenizer, tokenizer.vocab_size()).unwrap();
+        assert_eq!(tokens, encode_docs(&docs, &tokenizer).unwrap());
+        assert!(tokens.len() > 32);
+
+        // .bin shard input stays on the mmap shard path.
+        let shard_path = dir.join("tokens.bin");
+        let shard_docs: Vec<&str> = rows.iter().copied().cycle().take(6).collect();
+        let meta = ShardWriter::write_from_docs(
+            &shard_path,
+            "source=test;license=Apache-2.0",
+            &tokenizer,
+            shard_docs,
+            None,
+        )
+        .unwrap();
+        let shard_tokens =
+            load_pretrain_tokens(&shard_path, &tokenizer, tokenizer.vocab_size()).unwrap();
+        assert_eq!(shard_tokens.len(), meta.token_count);
+        assert_ne!(shard_tokens, tokens);
+        // A directory with a .bin shard keeps preferring the shard over parquet files.
+        let shard_dir = dir.join("shard-dir");
+        fs::create_dir_all(&shard_dir).unwrap();
+        fs::copy(&shard_path, shard_dir.join("a.bin")).unwrap();
+        fs::copy(&parquet_path, shard_dir.join("b.parquet")).unwrap();
+        let dir_tokens =
+            load_pretrain_tokens(&shard_dir, &tokenizer, tokenizer.vocab_size()).unwrap();
+        assert_eq!(dir_tokens.len(), meta.token_count);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn parquet_directory_docs_combines_parquet_and_text_and_works_alone() {
+        let dir = unique_temp_test_dir("parquet_dir");
+        let input = dir.join("corpus");
+        fs::create_dir_all(input.join("nested")).unwrap();
+        fs::create_dir_all(input.join(".git")).unwrap();
+        fs::write(input.join("a.txt"), format!("{PARQUET_TRAIN_ROW_ONE}\n")).unwrap();
+        bitos_ai_data::write_uncompressed_text_parquet(
+            &input.join("nested").join("first.parquet"),
+            "text",
+            &[PARQUET_TRAIN_ROW_TWO],
+        )
+        .unwrap();
+        bitos_ai_data::write_uncompressed_text_parquet(
+            &input.join("z.parquet"),
+            "body",
+            &[PARQUET_TRAIN_ROW_THREE],
+        )
+        .unwrap();
+        fs::write(
+            input.join(".git").join("ignored.parquet"),
+            b"not a parquet file",
+        )
+        .unwrap();
+
+        let docs = load_text_docs(&input).unwrap();
+        assert_eq!(
+            docs,
+            vec![
+                PARQUET_TRAIN_ROW_ONE.to_owned(),
+                PARQUET_TRAIN_ROW_TWO.to_owned(),
+                PARQUET_TRAIN_ROW_THREE.to_owned(),
+            ]
+        );
+
+        let only = dir.join("only-parquet");
+        fs::create_dir_all(only.join("nested")).unwrap();
+        let rows = [
+            PARQUET_TRAIN_ROW_ONE,
+            PARQUET_TRAIN_ROW_TWO,
+            PARQUET_TRAIN_ROW_THREE,
+            PARQUET_TRAIN_ROW_ONE,
+        ];
+        bitos_ai_data::write_uncompressed_text_parquet(
+            &only.join("nested").join("a.parquet"),
+            "content",
+            &rows,
+        )
+        .unwrap();
+        let only_docs = load_text_docs(&only).unwrap();
+        assert_eq!(
+            only_docs,
+            rows.iter().map(|row| (*row).to_owned()).collect::<Vec<_>>()
+        );
+
+        let tokenizer = ByteLevelTokenizer::new();
+        let tokens = load_pretrain_tokens(&only, &tokenizer, tokenizer.vocab_size()).unwrap();
+        assert!(tokens.len() > 32);
+
+        // Explicit column selection applies to every parquet file in a directory.
+        let explicit_dir = dir.join("explicit");
+        fs::create_dir_all(&explicit_dir).unwrap();
+        bitos_ai_data::write_uncompressed_text_parquet(
+            &explicit_dir.join("one.parquet"),
+            "body",
+            &[PARQUET_TRAIN_ROW_TWO],
+        )
+        .unwrap();
+        assert_eq!(
+            load_text_docs_with_parquet_column(&explicit_dir, Some("body")).unwrap(),
+            vec![PARQUET_TRAIN_ROW_TWO.to_owned()]
+        );
+        assert!(load_text_docs_with_parquet_column(&explicit_dir, Some("missing")).is_err());
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn run_train_accepts_parquet_data_for_pretrain_sft_and_dpo() {
+        let dir = unique_temp_test_dir("parquet_e2e");
+        let parquet_path = dir.join("corpus.parquet");
+        let rows = [
+            PARQUET_TRAIN_ROW_ONE,
+            PARQUET_TRAIN_ROW_TWO,
+            PARQUET_TRAIN_ROW_THREE,
+            PARQUET_TRAIN_ROW_ONE,
+        ];
+        bitos_ai_data::write_uncompressed_text_parquet(&parquet_path, "text", &rows).unwrap();
+
+        for stage in [
+            TrainStageArg::Pretrain,
+            TrainStageArg::Sft,
+            TrainStageArg::Dpo,
+        ] {
+            let mut args = base_args(stage);
+            args.max_steps = 1;
+            args.lr = 1e-2;
+            args.data = Some(parquet_path.clone());
+            let output = dir.join(format!("model-{stage:?}.safetensors"));
+            args.output = Some(output.clone());
+            run_train(&args).unwrap();
+            assert!(output.exists(), "missing output for {stage:?}");
+        }
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(not(feature = "parquet"))]
+    #[test]
+    fn parquet_input_without_feature_reports_rebuild_hint_and_dirs_ignore_parquet() {
+        let dir = unique_temp_test_dir("parquet_off");
+        let input = dir.join("corpus.parquet");
+        fs::write(&input, b"placeholder").unwrap();
+
+        let err = load_text_docs(&input).err().unwrap();
+        let message = format!("{err:#}");
+        assert!(
+            message
+                .contains("Parquet input requires rebuilding `bitos-ai` with `--features parquet`"),
+            "{message}"
+        );
+        assert!(message.contains("corpus.parquet"), "{message}");
+
+        let tokenizer = ByteLevelTokenizer::new();
+        assert!(load_pretrain_tokens(&input, &tokenizer, tokenizer.vocab_size()).is_err());
+        let mut args = base_args(TrainStageArg::Sft);
+        args.data = Some(input.clone());
+        assert!(run_train(&args).is_err());
+
+        // Directories keep ignoring parquet files and still read regular text files.
+        let mixed = dir.join("mixed");
+        fs::create_dir_all(&mixed).unwrap();
+        let row = "BitOS Intelligence local first Rust AI.";
+        fs::write(mixed.join("a.txt"), format!("{row}\n")).unwrap();
+        fs::write(mixed.join("b.parquet"), b"placeholder").unwrap();
+        assert_eq!(load_text_docs(&mixed).unwrap(), vec![row.to_owned()]);
+
         let _ = fs::remove_dir_all(&dir);
     }
 }
