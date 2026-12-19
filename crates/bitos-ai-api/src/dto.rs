@@ -218,6 +218,24 @@ pub struct CompletionChoice {
     pub finish_reason: String,
 }
 
+/// Single choice inside a streaming SSE `text_completion` chunk.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionChunkChoice {
+    pub text: String,
+    pub index: usize,
+    pub finish_reason: Option<String>,
+}
+
+/// Streaming SSE chunk for `POST /v1/completions` (`stream: true`).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompletionChunk {
+    pub id: String,
+    pub object: String,
+    pub created: u64,
+    pub model: String,
+    pub choices: Vec<CompletionChunkChoice>,
+}
+
 /// Response for `POST /v1/completions`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CompletionResponse {

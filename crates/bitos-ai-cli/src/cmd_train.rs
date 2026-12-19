@@ -21,8 +21,9 @@ use bitos_ai_net::p2p::diloco::{
 use bitos_ai_net::p2p::tensor_wire::ActivationCodec;
 use bitos_ai_tokenizer::{ByteLevelTokenizer, ChatMessage, ChatTemplate, SpecialTokens, Tokenizer};
 use bitos_ai_train::{
-    AdamW, AdamWConfig, DpoConfig, DpoExample, DpoMetrics, DpoTrainer, PretrainConfig,
-    PretrainTrainer, SFT_IGNORE_INDEX, SftConfig, SftMetrics, SftSample, SftTrainer, StepMetrics,
+    AdamW, AdamWConfig, DpoConfig, DpoExample, DpoMetrics, DpoTrainer, LrSchedule, LrScheduler,
+    PretrainConfig, PretrainTrainer, SFT_IGNORE_INDEX, SftConfig, SftMetrics, SftSample,
+    SftTrainer, StepMetrics,
 };
 
 use crate::cli::{PresetArg, TrainArgs, TrainStageArg};
@@ -49,8 +50,16 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
     let tokenizer = ByteLevelTokenizer::new();
 
     println!(
-        "BitOS Intelligence train: stage={:?}, preset={:?}, max_steps={}, lr={}",
-        args.stage, args.preset, args.max_steps, args.lr
+        "BitOS Intelligence train: stage={:?}, preset={:?}, max_steps={}, lr={}, batch_size={}, grad_accum_steps={}, warmup_steps={}, weight_decay={}, grad_clip={}",
+        args.stage,
+        args.preset,
+        args.max_steps,
+        args.lr,
+        args.batch_size,
+        args.grad_accum_steps,
+        args.warmup_steps,
+        args.weight_decay,
+        args.grad_clip
     );
     println!("Model parameters: {}", model.num_parameters());
 
@@ -70,11 +79,15 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
 
         match args.stage {
             TrainStageArg::Pretrain => {
+                let seq_len = training_seq_len(model.config().max_seq_len);
                 let tokens = match &args.data {
                     Some(path) => load_pretrain_tokens(path, &tokenizer, cfg.vocab_size)?,
-                    None => synthetic_tokens(&tokenizer, cfg.vocab_size, SYNTHETIC_TOKEN_MIN_LEN)?,
+                    None => synthetic_tokens(
+                        &tokenizer,
+                        cfg.vocab_size,
+                        synthetic_token_length(args, seq_len),
+                    )?,
                 };
-                let seq_len = training_seq_len(model.config().max_seq_len);
                 println!("Token stream: {} tokens (seq_len={seq_len})", tokens.len());
                 let losses =
                     train_lora_pretrain(&mut lora, args, &tokens, model.config().max_seq_len)?;
@@ -108,11 +121,15 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
 
     match args.stage {
         TrainStageArg::Pretrain => {
+            let seq_len = training_seq_len(cfg.max_seq_len);
             let tokens = match &args.data {
                 Some(path) => load_pretrain_tokens(path, &tokenizer, cfg.vocab_size)?,
-                None => synthetic_tokens(&tokenizer, cfg.vocab_size, SYNTHETIC_TOKEN_MIN_LEN)?,
+                None => synthetic_tokens(
+                    &tokenizer,
+                    cfg.vocab_size,
+                    synthetic_token_length(args, seq_len),
+                )?,
             };
-            let seq_len = training_seq_len(cfg.max_seq_len);
             println!("Token stream: {} tokens (seq_len={seq_len})", tokens.len());
 
             if args.diloco {
@@ -159,6 +176,24 @@ fn validate_train_args(args: &TrainArgs) -> Result<()> {
     }
     if !args.lr.is_finite() || args.lr <= 0.0 {
         bail!("--lr must be finite and greater than 0, got {}", args.lr);
+    }
+    if args.batch_size == 0 {
+        bail!("--batch-size must be greater than 0");
+    }
+    if args.grad_accum_steps == 0 {
+        bail!("--grad-accum-steps must be greater than 0");
+    }
+    if !args.weight_decay.is_finite() || args.weight_decay < 0.0 {
+        bail!(
+            "--weight-decay must be finite and greater than or equal to 0, got {}",
+            args.weight_decay
+        );
+    }
+    if !args.grad_clip.is_finite() || args.grad_clip <= 0.0 {
+        bail!(
+            "--grad-clip must be finite and greater than 0, got {}",
+            args.grad_clip
+        );
     }
     if args.adapter_out.is_some() {
         if args.lora_rank.is_none() {
@@ -267,13 +302,22 @@ fn training_seq_len(max_seq_len: usize) -> usize {
         .min(cap)
 }
 
-fn adamw_config(lr: f32) -> AdamWConfig {
+fn adamw_config(args: &TrainArgs) -> AdamWConfig {
     AdamWConfig {
-        lr,
-        weight_decay: 0.01,
-        grad_clip: Some(1.0),
+        lr: args.lr,
+        weight_decay: args.weight_decay,
+        grad_clip: Some(args.grad_clip),
         ..AdamWConfig::default()
     }
+}
+
+fn synthetic_token_length(args: &TrainArgs, seq_len: usize) -> usize {
+    let window = args
+        .batch_size
+        .saturating_mul(args.grad_accum_steps)
+        .saturating_mul(seq_len)
+        .saturating_mul(2);
+    SYNTHETIC_TOKEN_MIN_LEN.max(window)
 }
 
 fn write_metadata(args: &TrainArgs) -> BTreeMap<String, String> {
@@ -282,6 +326,14 @@ fn write_metadata(args: &TrainArgs) -> BTreeMap<String, String> {
     metadata.insert("preset".to_owned(), format!("{:?}", args.preset));
     metadata.insert("max_steps".to_owned(), args.max_steps.to_string());
     metadata.insert("lr".to_owned(), args.lr.to_string());
+    metadata.insert("batch_size".to_owned(), args.batch_size.to_string());
+    metadata.insert(
+        "grad_accum_steps".to_owned(),
+        args.grad_accum_steps.to_string(),
+    );
+    metadata.insert("warmup_steps".to_owned(), args.warmup_steps.to_string());
+    metadata.insert("weight_decay".to_owned(), args.weight_decay.to_string());
+    metadata.insert("grad_clip".to_owned(), args.grad_clip.to_string());
     if let Some(rank) = args.lora_rank {
         metadata.insert("lora_rank".to_owned(), rank.to_string());
     }
@@ -593,18 +645,7 @@ fn train_pretrain(
         (tokens, None)
     };
 
-    let config = PretrainConfig {
-        seq_len,
-        batch_size: 1,
-        grad_accum_steps: 1,
-        max_steps: args.max_steps,
-        warmup_steps: 0,
-        min_lr: args.lr * 0.1,
-        eval_every_steps: args.max_steps,
-        save_every_steps: 0,
-        checkpoint_dir: None,
-        adamw: adamw_config(args.lr),
-    };
+    let config = pretrain_config(args, seq_len);
     let mut trainer =
         PretrainTrainer::new(model, config).context("failed to initialize pre-training trainer")?;
     trainer
@@ -612,19 +653,38 @@ fn train_pretrain(
         .context("pre-training failed")
 }
 
+fn pretrain_config(args: &TrainArgs, seq_len: usize) -> PretrainConfig {
+    PretrainConfig {
+        seq_len,
+        batch_size: args.batch_size,
+        grad_accum_steps: args.grad_accum_steps,
+        max_steps: args.max_steps,
+        warmup_steps: args.warmup_steps,
+        min_lr: args.lr * 0.1,
+        eval_every_steps: args.max_steps,
+        save_every_steps: 0,
+        checkpoint_dir: None,
+        adamw: adamw_config(args),
+    }
+}
+
 fn train_sft(
     model: &mut TransformerLM,
     args: &TrainArgs,
     samples: &[SftSample],
 ) -> Result<Vec<SftMetrics>> {
-    let config = SftConfig {
-        max_steps: args.max_steps,
-        warmup_steps: 0,
-        min_lr: args.lr * 0.1,
-        adamw: adamw_config(args.lr),
-    };
+    let config = sft_config(args);
     let mut trainer = SftTrainer::new(model, config).context("failed to initialize SFT trainer")?;
     trainer.train(model, samples).context("SFT training failed")
+}
+
+fn sft_config(args: &TrainArgs) -> SftConfig {
+    SftConfig {
+        max_steps: args.max_steps,
+        warmup_steps: args.warmup_steps,
+        min_lr: args.lr * 0.1,
+        adamw: adamw_config(args),
+    }
 }
 
 fn train_dpo(
@@ -633,15 +693,19 @@ fn train_dpo(
     examples: &[DpoExample],
 ) -> Result<Vec<DpoMetrics>> {
     let reference = model.clone();
-    let config = DpoConfig {
-        beta: 0.1,
-        max_steps: args.max_steps,
-        adamw: adamw_config(args.lr),
-    };
+    let config = dpo_config(args);
     let mut trainer = DpoTrainer::new(model, config).context("failed to initialize DPO trainer")?;
     trainer
         .train(model, &reference, examples)
         .context("DPO training failed")
+}
+
+fn dpo_config(args: &TrainArgs) -> DpoConfig {
+    DpoConfig {
+        beta: 0.1,
+        max_steps: args.max_steps,
+        adamw: adamw_config(args),
+    }
 }
 
 struct DilocoSummary {
@@ -665,16 +729,7 @@ fn train_diloco(
         );
     }
 
-    let config = DilocoConfig {
-        inner_steps: args.diloco_inner_steps.unwrap_or(args.max_steps),
-        seq_len,
-        batch_size: 1,
-        inner_adamw: adamw_config(args.lr),
-        outer_lr: 0.7,
-        outer_momentum: 0.9,
-        outer_nesterov: true,
-        codec: args.diloco_codec.as_activation_codec(),
-    };
+    let config = diloco_config(args, seq_len);
     config.validate().context("invalid DiLoCo configuration")?;
 
     let mut coordinator = DilocoCoordinator::from_model(config.clone(), model)
@@ -709,6 +764,19 @@ fn train_diloco(
         compressed_bytes: compressed.len(),
         round: round_outcome,
     })
+}
+
+fn diloco_config(args: &TrainArgs, seq_len: usize) -> DilocoConfig {
+    DilocoConfig {
+        inner_steps: args.diloco_inner_steps.unwrap_or(args.max_steps),
+        seq_len,
+        batch_size: args.batch_size,
+        inner_adamw: adamw_config(args),
+        outer_lr: 0.7,
+        outer_momentum: 0.9,
+        outer_nesterov: true,
+        codec: args.diloco_codec.as_activation_codec(),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -990,7 +1058,7 @@ fn lora_causal_mask(seq_len: usize) -> Result<Tensor> {
 fn lora_optimizer_step(
     lora: &mut LoraModel<'_>,
     optimizer: &mut AdamW,
-    args: &TrainArgs,
+    lr: f32,
     loss: &Var,
     step: usize,
 ) -> Result<f32> {
@@ -1015,24 +1083,28 @@ fn lora_optimizer_step(
 
     let mut params_mut = lora.trainable_parameters_mut();
     optimizer
-        .step_with_lr(&mut params_mut, &grads, args.lr)
+        .step_with_lr(&mut params_mut, &grads, lr)
         .context("LoRA optimizer step failed")?;
     Ok(loss_val)
 }
 
-fn lora_optimizer(lora: &LoraModel<'_>, lr: f32) -> Result<AdamW> {
+fn lora_optimizer(lora: &LoraModel<'_>, args: &TrainArgs) -> Result<AdamW> {
     let numels: Vec<usize> = lora
         .trainable_parameters()
         .iter()
         .map(|param| param.data().numel())
         .collect();
-    let config = AdamWConfig {
-        lr,
-        weight_decay: 0.0,
-        grad_clip: Some(1.0),
-        ..AdamWConfig::default()
-    };
-    AdamW::new(config, &numels).context("failed to initialize LoRA optimizer")
+    AdamW::new(adamw_config(args), &numels).context("failed to initialize LoRA optimizer")
+}
+
+fn lora_scheduler(args: &TrainArgs) -> Result<LrScheduler> {
+    LrScheduler::new(
+        args.lr,
+        args.warmup_steps,
+        args.max_steps,
+        LrSchedule::Constant,
+    )
+    .context("failed to initialize LoRA learning-rate scheduler")
 }
 
 fn train_lora_pretrain(
@@ -1049,7 +1121,8 @@ fn train_lora_pretrain(
         );
     }
     let vocab = lora.base.config().vocab_size;
-    let mut optimizer = lora_optimizer(lora, args.lr)?;
+    let mut optimizer = lora_optimizer(lora, args)?;
+    let scheduler = lora_scheduler(args)?;
     let window = tokens.len() - seq_len;
     let mut losses = Vec::with_capacity(args.max_steps);
 
@@ -1060,7 +1133,8 @@ fn train_lora_pretrain(
         let logits = lora.forward(inputs, 1, seq_len)?;
         let flat = logits.reshape([seq_len, vocab])?;
         let loss = CrossEntropyLoss::new().forward(&flat, targets)?;
-        let loss_val = lora_optimizer_step(lora, &mut optimizer, args, &loss, step)?;
+        let loss_val =
+            lora_optimizer_step(lora, &mut optimizer, scheduler.lr_at(step), &loss, step)?;
         losses.push(loss_val);
     }
     Ok(losses)
@@ -1075,7 +1149,8 @@ fn train_lora_sft(
         bail!("LoRA SFT requires at least one training sample");
     }
     let vocab = lora.base.config().vocab_size;
-    let mut optimizer = lora_optimizer(lora, args.lr)?;
+    let mut optimizer = lora_optimizer(lora, args)?;
+    let scheduler = lora_scheduler(args)?;
     let loss_fn = CrossEntropyLoss::with_ignore_index(SFT_IGNORE_INDEX);
     let mut losses = Vec::with_capacity(args.max_steps);
 
@@ -1093,7 +1168,8 @@ fn train_lora_sft(
         let logits = lora.forward(&sample.input_ids, 1, seq_len)?;
         let flat = logits.reshape([seq_len, vocab])?;
         let loss = loss_fn.forward(&flat, &sample.targets)?;
-        let loss_val = lora_optimizer_step(lora, &mut optimizer, args, &loss, step)?;
+        let loss_val =
+            lora_optimizer_step(lora, &mut optimizer, scheduler.lr_at(step), &loss, step)?;
         losses.push(loss_val);
     }
     Ok(losses)
@@ -1406,6 +1482,11 @@ mod tests {
             diloco_codec: ActivationCodecArg::F16,
             max_steps: 2,
             lr: 1e-2,
+            batch_size: 1,
+            grad_accum_steps: 1,
+            weight_decay: 0.01,
+            grad_clip: 1.0,
+            warmup_steps: 0,
             output: None,
             adapter_out: None,
             adapter_id: "bitos-cli-lora".to_owned(),
@@ -1418,6 +1499,146 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
         fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn training_config_helpers_propagate_hyperparameters_and_metadata() {
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.max_steps = 9;
+        args.lr = 2e-3;
+        args.batch_size = 4;
+        args.grad_accum_steps = 3;
+        args.warmup_steps = 7;
+        args.weight_decay = 0.05;
+        args.grad_clip = 0.5;
+
+        let pretrain = pretrain_config(&args, 16);
+        assert_eq!(pretrain.seq_len, 16);
+        assert_eq!(pretrain.batch_size, 4);
+        assert_eq!(pretrain.grad_accum_steps, 3);
+        assert_eq!(pretrain.max_steps, 9);
+        assert_eq!(pretrain.warmup_steps, 7);
+        assert!((pretrain.adamw.weight_decay - 0.05).abs() < 1e-6);
+        assert_eq!(pretrain.adamw.grad_clip, Some(0.5));
+        assert!((pretrain.adamw.lr - 2e-3).abs() < 1e-9);
+
+        let sft = sft_config(&args);
+        assert_eq!(sft.max_steps, 9);
+        assert_eq!(sft.warmup_steps, 7);
+        assert!((sft.adamw.weight_decay - 0.05).abs() < 1e-6);
+        assert_eq!(sft.adamw.grad_clip, Some(0.5));
+
+        let dpo = dpo_config(&args);
+        assert_eq!(dpo.max_steps, 9);
+        assert!((dpo.adamw.weight_decay - 0.05).abs() < 1e-6);
+        assert_eq!(dpo.adamw.grad_clip, Some(0.5));
+
+        let diloco = diloco_config(&args, 16);
+        assert_eq!(diloco.seq_len, 16);
+        assert_eq!(diloco.batch_size, 4);
+        assert_eq!(diloco.inner_steps, 9);
+        assert!((diloco.inner_adamw.weight_decay - 0.05).abs() < 1e-6);
+        assert_eq!(diloco.inner_adamw.grad_clip, Some(0.5));
+
+        let metadata = write_metadata(&args);
+        assert_eq!(metadata["batch_size"], "4");
+        assert_eq!(metadata["grad_accum_steps"], "3");
+        assert_eq!(metadata["warmup_steps"], "7");
+        assert_eq!(metadata["weight_decay"], "0.05");
+        assert_eq!(metadata["grad_clip"], "0.5");
+
+        let default_args = base_args(TrainStageArg::Pretrain);
+        assert_eq!(synthetic_token_length(&default_args, 32), 128);
+        assert_eq!(synthetic_token_length(&args, 32), 768);
+    }
+
+    #[test]
+    fn train_validates_training_hyperparameters() {
+        let default_args = base_args(TrainStageArg::Pretrain);
+        assert!(validate_train_args(&default_args).is_ok());
+
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.batch_size = 0;
+        let err = validate_train_args(&args).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--batch-size"),
+            "unexpected error: {err:#}"
+        );
+
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.grad_accum_steps = 0;
+        let err = validate_train_args(&args).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--grad-accum-steps"),
+            "unexpected error: {err:#}"
+        );
+
+        for bad_weight_decay in [-0.1_f32, f32::NAN, f32::INFINITY] {
+            let mut invalid = base_args(TrainStageArg::Pretrain);
+            invalid.weight_decay = bad_weight_decay;
+            let err = validate_train_args(&invalid).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--weight-decay"),
+                "expected --weight-decay error for {bad_weight_decay}: {err:#}"
+            );
+        }
+
+        for bad_grad_clip in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            let mut invalid = base_args(TrainStageArg::Pretrain);
+            invalid.grad_clip = bad_grad_clip;
+            let err = validate_train_args(&invalid).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--grad-clip"),
+                "expected --grad-clip error for {bad_grad_clip}: {err:#}"
+            );
+        }
+
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.weight_decay = 0.0;
+        args.warmup_steps = 1_000_000;
+        assert!(
+            validate_train_args(&args).is_ok(),
+            "zero weight decay and large warmup should be accepted"
+        );
+    }
+
+    #[test]
+    fn pretrain_respects_batch_size_grad_accum_warmup_and_adamw_fields() {
+        let cfg = tiny_config();
+        let mut model = TransformerLM::new(cfg.clone(), 42).unwrap();
+        let tokenizer = ByteLevelTokenizer::new();
+        let seq_len = training_seq_len(cfg.max_seq_len);
+
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.max_steps = 4;
+        args.lr = 1e-2;
+        args.batch_size = 2;
+        args.grad_accum_steps = 2;
+        args.warmup_steps = 2;
+        args.weight_decay = 0.05;
+        args.grad_clip = 0.5;
+
+        let tokens = synthetic_tokens(
+            &tokenizer,
+            cfg.vocab_size,
+            synthetic_token_length(&args, seq_len),
+        )
+        .unwrap();
+        assert!(tokens.len() >= 256);
+
+        let history = train_pretrain(&mut model, &args, &tokens).unwrap();
+        assert_eq!(history.len(), 4);
+        assert!(
+            history
+                .iter()
+                .all(|m| m.train_loss.is_finite() && m.grad_norm.is_finite() && m.lr.is_finite())
+        );
+        assert!(
+            history[0].lr < history[1].lr,
+            "warmup should ramp lr: step0={}, step1={}",
+            history[0].lr,
+            history[1].lr
+        );
     }
 
     #[test]
@@ -1493,12 +1714,21 @@ mod tests {
         let mut args = base_args(TrainStageArg::Sft);
         args.max_steps = 2;
         args.lr = 1e-2;
+        args.warmup_steps = 2;
+        args.weight_decay = 0.05;
+        args.grad_clip = 0.5;
         let history = train_sft(&mut model, &args, &samples).unwrap();
         assert_eq!(history.len(), 2);
         assert!(
             history
                 .iter()
-                .all(|m| m.loss.is_finite() && m.grad_norm.is_finite())
+                .all(|m| m.loss.is_finite() && m.grad_norm.is_finite() && m.lr.is_finite())
+        );
+        assert!(
+            history[0].lr < history[1].lr,
+            "SFT warmup should ramp lr: step0={}, step1={}",
+            history[0].lr,
+            history[1].lr
         );
     }
 
@@ -1529,6 +1759,8 @@ mod tests {
         let mut args = base_args(TrainStageArg::Dpo);
         args.max_steps = 2;
         args.lr = 1e-2;
+        args.weight_decay = 0.05;
+        args.grad_clip = 0.5;
         let history = train_dpo(&mut model, &args, &examples).unwrap();
         assert_eq!(history.len(), 2);
         assert!(
@@ -1550,6 +1782,9 @@ mod tests {
         args.diloco = true;
         args.max_steps = 2;
         args.lr = 1e-2;
+        args.batch_size = 2;
+        args.weight_decay = 0.05;
+        args.grad_clip = 0.5;
         let summary = train_diloco(&mut model, &args, &tokens).unwrap();
 
         assert!(summary.local_final_loss.is_finite());
@@ -1678,6 +1913,9 @@ mod tests {
         args.lora_rank = Some(2);
         args.max_steps = 5;
         args.lr = 1e-2;
+        args.warmup_steps = 2;
+        args.weight_decay = 0.05;
+        args.grad_clip = 0.5;
         let losses = train_lora_pretrain(&mut lora, &args, &tokens, cfg.max_seq_len).unwrap();
         assert_eq!(losses.len(), 5);
         assert!(losses.iter().all(|loss| loss.is_finite()));
@@ -1768,6 +2006,9 @@ mod tests {
         args.lora_rank = Some(2);
         args.max_steps = 3;
         args.lr = 1e-2;
+        args.warmup_steps = 2;
+        args.weight_decay = 0.05;
+        args.grad_clip = 0.5;
         let losses = train_lora_sft(&mut lora, &args, &samples).unwrap();
         assert_eq!(losses.len(), 3);
         assert!(losses.iter().all(|loss| loss.is_finite()));

@@ -352,6 +352,14 @@ mod tests {
 
             Ok(TokenStream::from_receiver(rx))
         }
+
+        fn complete_stream(
+            &self,
+            _prompt: &str,
+            _config: &SamplingConfig,
+        ) -> ApiResult<TokenStream> {
+            unreachable!()
+        }
     }
 
     #[tokio::test]

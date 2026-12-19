@@ -3,6 +3,7 @@
 //! All CPU/GPU inference compute is offloaded to `tokio::task::spawn_blocking`
 //! so async worker threads are never blocked (Rule #7).
 
+use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
@@ -14,14 +15,16 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use bitos_ai_infer::{StreamChunk, TokenStream};
 use bitos_ai_net::marketplace::MarketplaceCoordinator;
+use futures_util::StreamExt;
 use futures_util::stream;
 
 use crate::dto::{
     ChatChoice, ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk, ChatCompletionRequest,
-    ChatCompletionResponse, CompletionChoice, CompletionRequest, CompletionResponse, ErrorDetail,
-    ErrorResponse, HealthResponse, ModelObject, ModelsListResponse, OpenAiChatMessage, UsageInfo,
-    finish_reason_str,
+    ChatCompletionResponse, CompletionChoice, CompletionChunk, CompletionChunkChoice,
+    CompletionRequest, CompletionResponse, ErrorDetail, ErrorResponse, HealthResponse, ModelObject,
+    ModelsListResponse, OpenAiChatMessage, UsageInfo, finish_reason_str,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::security::{
@@ -240,10 +243,239 @@ fn validate_sampling_overrides(
     Ok(())
 }
 
+fn error_sse_event(message: String) -> Event {
+    let payload = ErrorResponse {
+        error: ErrorDetail {
+            message,
+            error_type: "server_error".to_owned(),
+        },
+    };
+    let data = serde_json::to_string(&payload).unwrap_or_else(|_| {
+        r#"{"error":{"message":"stream error","type":"server_error"}}"#.to_owned()
+    });
+    Event::default().data(data)
+}
+
+fn json_data_event<T: serde::Serialize>(value: &T) -> Event {
+    match serde_json::to_string(value) {
+        Ok(data) => Event::default().data(data),
+        Err(err) => error_sse_event(format!("failed to serialize SSE chunk: {err}")),
+    }
+}
+
+struct CompletionSseState {
+    stream: TokenStream,
+    req_id: String,
+    created: u64,
+    model_name: String,
+    pending: VecDeque<Result<Event, Infallible>>,
+    finished: bool,
+    done_sent: bool,
+}
+
+impl CompletionSseState {
+    fn new(stream: TokenStream, req_id: String, created: u64, model_name: String) -> Self {
+        Self {
+            stream,
+            req_id,
+            created,
+            model_name,
+            pending: VecDeque::new(),
+            finished: false,
+            done_sent: false,
+        }
+    }
+
+    fn push_chunk(&mut self, text: String, finish_reason: Option<String>) {
+        let chunk = CompletionChunk {
+            id: self.req_id.clone(),
+            object: "text_completion".to_owned(),
+            created: self.created,
+            model: self.model_name.clone(),
+            choices: vec![CompletionChunkChoice {
+                text,
+                index: 0,
+                finish_reason,
+            }],
+        };
+        self.pending.push_back(Ok(json_data_event(&chunk)));
+    }
+
+    async fn next_event(&mut self) -> Option<Result<Event, Infallible>> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(event);
+            }
+            if self.done_sent {
+                return None;
+            }
+            if self.finished {
+                self.done_sent = true;
+                return Some(Ok(Event::default().data("[DONE]")));
+            }
+            match self.stream.next().await {
+                Some(Ok(chunk)) => {
+                    let StreamChunk {
+                        text_delta,
+                        stop_reason,
+                        ..
+                    } = chunk;
+                    if !text_delta.is_empty() {
+                        self.push_chunk(text_delta, None);
+                    }
+                    if let Some(reason) = stop_reason {
+                        self.push_chunk(String::new(), Some(finish_reason_str(&reason).to_owned()));
+                        self.finished = true;
+                    }
+                }
+                Some(Err(err)) => {
+                    self.pending.push_back(Ok(error_sse_event(err.to_string())));
+                    self.finished = true;
+                }
+                None => {
+                    self.push_chunk(String::new(), Some("stop".to_owned()));
+                    self.finished = true;
+                }
+            }
+        }
+    }
+}
+
+fn build_completion_sse_response(
+    req_id: String,
+    created: u64,
+    model_name: String,
+    token_stream: TokenStream,
+) -> Response {
+    let state = CompletionSseState::new(token_stream, req_id, created, model_name);
+    let event_stream = stream::unfold(Some(state), |maybe_state| async move {
+        let mut state = maybe_state?;
+        let event = state.next_event().await?;
+        Some((event, Some(state)))
+    });
+    Sse::new(event_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
+struct ChatSseState {
+    stream: TokenStream,
+    req_id: String,
+    created: u64,
+    model_name: String,
+    pending: VecDeque<Result<Event, Infallible>>,
+    finished: bool,
+    done_sent: bool,
+}
+
+impl ChatSseState {
+    fn new(token_stream: TokenStream, req_id: String, created: u64, model_name: String) -> Self {
+        let mut pending = VecDeque::new();
+        let role_chunk = ChatCompletionChunk {
+            id: req_id.clone(),
+            object: "chat.completion.chunk".to_owned(),
+            created,
+            model: model_name.clone(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatChunkDelta {
+                    role: Some("assistant".to_owned()),
+                    content: None,
+                },
+                finish_reason: None,
+            }],
+        };
+        pending.push_back(Ok(json_data_event(&role_chunk)));
+        Self {
+            stream: token_stream,
+            req_id,
+            created,
+            model_name,
+            pending,
+            finished: false,
+            done_sent: false,
+        }
+    }
+
+    fn push_chunk(&mut self, content: Option<String>, finish_reason: Option<String>) {
+        let chunk = ChatCompletionChunk {
+            id: self.req_id.clone(),
+            object: "chat.completion.chunk".to_owned(),
+            created: self.created,
+            model: self.model_name.clone(),
+            choices: vec![ChatChunkChoice {
+                index: 0,
+                delta: ChatChunkDelta {
+                    role: None,
+                    content,
+                },
+                finish_reason,
+            }],
+        };
+        self.pending.push_back(Ok(json_data_event(&chunk)));
+    }
+
+    async fn next_event(&mut self) -> Option<Result<Event, Infallible>> {
+        loop {
+            if let Some(event) = self.pending.pop_front() {
+                return Some(event);
+            }
+            if self.done_sent {
+                return None;
+            }
+            if self.finished {
+                self.done_sent = true;
+                return Some(Ok(Event::default().data("[DONE]")));
+            }
+            match self.stream.next().await {
+                Some(Ok(chunk)) => {
+                    let StreamChunk {
+                        text_delta,
+                        stop_reason,
+                        ..
+                    } = chunk;
+                    if !text_delta.is_empty() {
+                        self.push_chunk(Some(text_delta), None);
+                    }
+                    if let Some(reason) = stop_reason {
+                        self.push_chunk(None, Some(finish_reason_str(&reason).to_owned()));
+                        self.finished = true;
+                    }
+                }
+                Some(Err(err)) => {
+                    self.pending.push_back(Ok(error_sse_event(err.to_string())));
+                    self.finished = true;
+                }
+                None => {
+                    self.push_chunk(None, Some("stop".to_owned()));
+                    self.finished = true;
+                }
+            }
+        }
+    }
+}
+
+fn build_chat_sse_response(
+    req_id: String,
+    created: u64,
+    model_name: String,
+    token_stream: TokenStream,
+) -> Response {
+    let state = ChatSseState::new(token_stream, req_id, created, model_name);
+    let event_stream = stream::unfold(Some(state), |maybe_state| async move {
+        let mut state = maybe_state?;
+        let event = state.next_event().await?;
+        Some((event, Some(state)))
+    });
+    Sse::new(event_stream)
+        .keep_alive(KeepAlive::default())
+        .into_response()
+}
+
 async fn completions_handler(
     State(state): State<AppState>,
     Json(req): Json<CompletionRequest>,
-) -> Result<Json<CompletionResponse>, HttpApiError> {
+) -> Result<Response, HttpApiError> {
     if req.prompt.is_empty() {
         return Err(ApiError::BadRequest("prompt must not be empty".into()).into());
     }
@@ -253,7 +485,21 @@ async fn completions_handler(
         .model
         .clone()
         .unwrap_or_else(|| state.inference.model_id().to_owned());
+    let stream_mode = req.stream.unwrap_or(false);
     let sampling = req.to_sampling_config();
+    let req_id = next_completion_id("cmpl");
+    let created = unix_timestamp();
+
+    if stream_mode {
+        let token_stream = state.inference.complete_stream(&req.prompt, &sampling)?;
+        return Ok(build_completion_sse_response(
+            req_id,
+            created,
+            model_name,
+            token_stream,
+        ));
+    }
+
     let prompt = req.prompt;
     let svc = Arc::clone(&state.inference);
 
@@ -263,9 +509,9 @@ async fn completions_handler(
         .map_err(|err| ApiError::Server(format!("inference worker panicked: {err}")))??;
 
     Ok(Json(CompletionResponse {
-        id: next_completion_id("cmpl"),
+        id: req_id,
         object: "text_completion".to_owned(),
-        created: unix_timestamp(),
+        created,
         model: model_name,
         choices: vec![CompletionChoice {
             text: output.text,
@@ -277,78 +523,8 @@ async fn completions_handler(
             completion_tokens: output.generated_tokens,
             total_tokens: output.prompt_tokens + output.generated_tokens,
         },
-    }))
-}
-
-fn build_chat_sse_response(
-    req_id: String,
-    created: u64,
-    model_name: String,
-    text: String,
-    finish_reason: String,
-) -> Response {
-    let mut events: Vec<Result<Event, Infallible>> = Vec::new();
-
-    let role_chunk = ChatCompletionChunk {
-        id: req_id.clone(),
-        object: "chat.completion.chunk".to_owned(),
-        created,
-        model: model_name.clone(),
-        choices: vec![ChatChunkChoice {
-            index: 0,
-            delta: ChatChunkDelta {
-                role: Some("assistant".to_owned()),
-                content: None,
-            },
-            finish_reason: None,
-        }],
-    };
-    if let Ok(json) = serde_json::to_string(&role_chunk) {
-        events.push(Ok(Event::default().data(json)));
-    }
-
-    if !text.is_empty() {
-        let content_chunk = ChatCompletionChunk {
-            id: req_id.clone(),
-            object: "chat.completion.chunk".to_owned(),
-            created,
-            model: model_name.clone(),
-            choices: vec![ChatChunkChoice {
-                index: 0,
-                delta: ChatChunkDelta {
-                    role: None,
-                    content: Some(text),
-                },
-                finish_reason: None,
-            }],
-        };
-        if let Ok(json) = serde_json::to_string(&content_chunk) {
-            events.push(Ok(Event::default().data(json)));
-        }
-    }
-
-    let done_chunk = ChatCompletionChunk {
-        id: req_id,
-        object: "chat.completion.chunk".to_owned(),
-        created,
-        model: model_name,
-        choices: vec![ChatChunkChoice {
-            index: 0,
-            delta: ChatChunkDelta {
-                role: None,
-                content: None,
-            },
-            finish_reason: Some(finish_reason),
-        }],
-    };
-    if let Ok(json) = serde_json::to_string(&done_chunk) {
-        events.push(Ok(Event::default().data(json)));
-    }
-    events.push(Ok(Event::default().data("[DONE]")));
-
-    Sse::new(stream::iter(events))
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    })
+    .into_response())
 }
 
 async fn chat_completions_handler(
@@ -374,6 +550,17 @@ async fn chat_completions_handler(
             content: m.content,
         })
         .collect();
+
+    if stream_mode {
+        let token_stream = state.inference.chat_stream(&messages, &sampling)?;
+        return Ok(build_chat_sse_response(
+            next_completion_id("chatcmpl"),
+            unix_timestamp(),
+            model_name,
+            token_stream,
+        ));
+    }
+
     let svc = Arc::clone(&state.inference);
 
     // Rule #7: offload compute to blocking thread pool.
@@ -384,16 +571,6 @@ async fn chat_completions_handler(
     let req_id = next_completion_id("chatcmpl");
     let created = unix_timestamp();
     let finish_reason = finish_reason_str(&output.stop_reason).to_owned();
-
-    if stream_mode {
-        return Ok(build_chat_sse_response(
-            req_id,
-            created,
-            model_name,
-            output.text,
-            finish_reason,
-        ));
-    }
 
     let response = ChatCompletionResponse {
         id: req_id,
@@ -421,7 +598,7 @@ async fn chat_completions_handler(
 mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
-    use bitos_ai_infer::{GenerationOutput, StopReason};
+    use bitos_ai_infer::{GenerationOutput, InferError, SamplingConfig, StopReason};
     use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_tokenizer::{ByteLevelTokenizer, Tokenizer};
     use http_body_util::BodyExt;
@@ -556,6 +733,28 @@ mod tests {
         .unwrap();
         assert!(body_str.contains("chat.completion.chunk"));
         assert!(body_str.contains("data: [DONE]"));
+
+        // 3b. POST /v1/completions (SSE stream: true)
+        let cmpl_sse_req = Request::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"prompt":"Hello BitOS","max_tokens":3,"temperature":0.0,"stream":true}"#,
+            ))
+            .unwrap();
+        let cmpl_sse_response = app.clone().oneshot(cmpl_sse_req).await.unwrap();
+        assert_eq!(cmpl_sse_response.status(), StatusCode::OK);
+        let cmpl_body = String::from_utf8(
+            cmpl_sse_response
+                .into_body()
+                .collect()
+                .await
+                .unwrap()
+                .to_bytes()
+                .to_vec(),
+        )
+        .unwrap();
+        assert!(cmpl_body.contains("text_completion"));
+        assert!(cmpl_body.contains("data: [DONE]"));
 
         // 4. Empty messages -> 400 Bad Request
         let bad_req = Request::post("/v1/chat/completions")
@@ -790,10 +989,27 @@ mod tests {
             _messages: &[ServiceChatMessage],
             _config: &bitos_ai_infer::SamplingConfig,
         ) -> ApiResult<bitos_ai_infer::TokenStream> {
-            Err(ApiError::Server(
-                "chat_stream is unused in concurrency tests".into(),
-            ))
+            Ok(final_chunk_stream(StopReason::EosToken))
         }
+
+        fn complete_stream(
+            &self,
+            _prompt: &str,
+            _config: &bitos_ai_infer::SamplingConfig,
+        ) -> ApiResult<bitos_ai_infer::TokenStream> {
+            Ok(final_chunk_stream(StopReason::EosToken))
+        }
+    }
+
+    fn final_chunk_stream(stop_reason: StopReason) -> bitos_ai_infer::TokenStream {
+        let (tx, rx) = tokio::sync::mpsc::channel(2);
+        let _ = tx.try_send(Ok(StreamChunk {
+            token_id: Some(1),
+            text_delta: "ok".to_owned(),
+            stop_reason: Some(stop_reason),
+        }));
+        drop(tx);
+        TokenStream::from_receiver(rx)
     }
 
     fn chat_req(stream: bool, auth: Option<&str>) -> Request<Body> {
@@ -1071,5 +1287,359 @@ mod tests {
             .unwrap();
         let (status, _) = collect_response(ok).await;
         assert_eq!(status, StatusCode::OK);
+    }
+
+    struct StreamingMockService {
+        model_id: String,
+        chunks: Vec<StreamChunk>,
+        mid_stream_error: Option<String>,
+        pre_stream_error: Option<String>,
+    }
+
+    impl StreamingMockService {
+        fn new(chunks: Vec<StreamChunk>) -> Self {
+            Self {
+                model_id: "mock-stream-model".to_owned(),
+                chunks,
+                mid_stream_error: None,
+                pre_stream_error: None,
+            }
+        }
+
+        fn with_mid_stream_error(mut self, message: &str) -> Self {
+            self.mid_stream_error = Some(message.to_owned());
+            self
+        }
+
+        fn with_pre_stream_error(mut self, message: &str) -> Self {
+            self.pre_stream_error = Some(message.to_owned());
+            self
+        }
+
+        fn build_stream(&self) -> TokenStream {
+            let capacity = self.chunks.len() + usize::from(self.mid_stream_error.is_some()) + 1;
+            let (tx, rx) = tokio::sync::mpsc::channel(capacity);
+            for chunk in &self.chunks {
+                let _ = tx.try_send(Ok(chunk.clone()));
+            }
+            if let Some(message) = &self.mid_stream_error {
+                let _ = tx.try_send(Err(InferError::Agent(message.clone())));
+            }
+            drop(tx);
+            TokenStream::from_receiver(rx)
+        }
+
+        fn fixed_output() -> GenerationOutput {
+            GenerationOutput {
+                text: "non-stream full".to_owned(),
+                token_ids: vec![1, 2],
+                prompt_tokens: 3,
+                generated_tokens: 2,
+                stop_reason: StopReason::MaxNewTokens,
+            }
+        }
+    }
+
+    impl InferenceService for StreamingMockService {
+        fn model_id(&self) -> &str {
+            &self.model_id
+        }
+
+        fn complete(&self, _prompt: &str, _config: &SamplingConfig) -> ApiResult<GenerationOutput> {
+            Ok(Self::fixed_output())
+        }
+
+        fn chat_complete(
+            &self,
+            _messages: &[ServiceChatMessage],
+            _config: &SamplingConfig,
+        ) -> ApiResult<GenerationOutput> {
+            Ok(Self::fixed_output())
+        }
+
+        fn chat_stream(
+            &self,
+            _messages: &[ServiceChatMessage],
+            _config: &SamplingConfig,
+        ) -> ApiResult<TokenStream> {
+            if let Some(message) = &self.pre_stream_error {
+                return Err(ApiError::BadRequest(message.clone()));
+            }
+            Ok(self.build_stream())
+        }
+
+        fn complete_stream(
+            &self,
+            _prompt: &str,
+            _config: &SamplingConfig,
+        ) -> ApiResult<TokenStream> {
+            if let Some(message) = &self.pre_stream_error {
+                return Err(ApiError::BadRequest(message.clone()));
+            }
+            Ok(self.build_stream())
+        }
+    }
+
+    fn sse_data_lines(body: &str) -> Vec<&str> {
+        body.lines()
+            .filter_map(|line| line.trim().strip_prefix("data:"))
+            .map(str::trim)
+            .collect()
+    }
+
+    fn assert_event_stream_content_type(response: &Response) {
+        assert!(
+            response
+                .headers()
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| value.contains("text/event-stream"))
+        );
+    }
+
+    #[tokio::test]
+    async fn chat_completions_sse_streams_token_deltas_in_order() {
+        let chunks = vec![
+            StreamChunk {
+                token_id: Some(1),
+                text_delta: "Hel".to_owned(),
+                stop_reason: None,
+            },
+            StreamChunk {
+                token_id: Some(2),
+                text_delta: "lo".to_owned(),
+                stop_reason: None,
+            },
+            StreamChunk {
+                token_id: Some(3),
+                text_delta: "!".to_owned(),
+                stop_reason: Some(StopReason::MaxNewTokens),
+            },
+        ];
+        let svc: Arc<dyn InferenceService> = Arc::new(StreamingMockService::new(chunks));
+        let app = build_router(AppState::new(svc));
+
+        let req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true,"temperature":0.0}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_event_stream_content_type(&response);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+
+        let data_lines = sse_data_lines(&body);
+        assert_eq!(
+            data_lines.iter().filter(|line| **line == "[DONE]").count(),
+            1
+        );
+        assert_eq!(data_lines.last().copied(), Some("[DONE]"));
+
+        let chunk_lines: Vec<&str> = data_lines
+            .iter()
+            .copied()
+            .filter(|line| *line != "[DONE]")
+            .collect();
+        assert_eq!(chunk_lines.len(), 5); // role + 3 content deltas + finish
+        let chunks: Vec<ChatCompletionChunk> = chunk_lines
+            .iter()
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+
+        assert!(chunks.iter().all(|c| c.id == chunks[0].id));
+        assert!(chunks[0].id.starts_with("chatcmpl-"));
+        let created = chunks[0].created;
+        assert!(chunks.iter().all(|c| c.created == created));
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.model == "mock-stream-model" && c.object == "chat.completion.chunk")
+        );
+
+        let role = &chunks[0].choices[0];
+        assert_eq!(role.index, 0);
+        assert_eq!(role.delta.role.as_deref(), Some("assistant"));
+        assert_eq!(role.delta.content, None);
+        assert_eq!(role.finish_reason, None);
+
+        let deltas: Vec<String> = chunks
+            .iter()
+            .filter_map(|c| c.choices[0].delta.content.clone())
+            .collect();
+        assert_eq!(
+            deltas,
+            vec!["Hel".to_owned(), "lo".to_owned(), "!".to_owned()]
+        );
+
+        let finish_indices: Vec<usize> = chunks
+            .iter()
+            .enumerate()
+            .filter(|(_, c)| c.choices[0].finish_reason.is_some())
+            .map(|(index, _)| index)
+            .collect();
+        assert_eq!(finish_indices, vec![chunks.len() - 1]);
+        let last = chunks.last().unwrap();
+        assert_eq!(last.choices[0].finish_reason.as_deref(), Some("length"));
+        assert_eq!(last.choices[0].delta.role, None);
+        assert_eq!(last.choices[0].delta.content, None);
+    }
+
+    #[tokio::test]
+    async fn completions_sse_streams_text_chunks_and_finish_reason() {
+        let chunks = vec![
+            StreamChunk {
+                token_id: Some(1),
+                text_delta: "A".to_owned(),
+                stop_reason: None,
+            },
+            StreamChunk {
+                token_id: Some(2),
+                text_delta: "B".to_owned(),
+                stop_reason: Some(StopReason::EosToken),
+            },
+        ];
+        let svc: Arc<dyn InferenceService> = Arc::new(StreamingMockService::new(chunks));
+        let app = build_router(AppState::new(svc));
+
+        let req = Request::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"prompt":"Hi","stream":true,"temperature":0.0}"#,
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_event_stream_content_type(&response);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let body = String::from_utf8(bytes.to_vec()).unwrap();
+        let data_lines = sse_data_lines(&body);
+        assert_eq!(
+            data_lines.iter().filter(|line| **line == "[DONE]").count(),
+            1
+        );
+        assert_eq!(data_lines.last().copied(), Some("[DONE]"));
+
+        let chunks: Vec<CompletionChunk> = data_lines
+            .iter()
+            .copied()
+            .filter(|line| *line != "[DONE]")
+            .map(|line| serde_json::from_str(line).unwrap())
+            .collect();
+        assert_eq!(chunks.len(), 3); // "A", "B", final empty finish chunk
+        assert!(chunks.iter().all(|c| c.object == "text_completion"));
+        assert!(chunks.iter().all(|c| c.id == chunks[0].id));
+        assert!(chunks[0].id.starts_with("cmpl-"));
+        let created = chunks[0].created;
+        assert!(chunks.iter().all(|c| c.created == created));
+        assert!(chunks.iter().all(|c| c.model == "mock-stream-model"));
+        assert!(
+            chunks
+                .iter()
+                .all(|c| c.choices.len() == 1 && c.choices[0].index == 0)
+        );
+
+        assert_eq!(chunks[0].choices[0].text, "A");
+        assert_eq!(chunks[0].choices[0].finish_reason, None);
+        assert_eq!(chunks[1].choices[0].text, "B");
+        assert_eq!(chunks[1].choices[0].finish_reason, None);
+        assert_eq!(chunks[2].choices[0].text, "");
+        assert_eq!(chunks[2].choices[0].finish_reason.as_deref(), Some("stop"));
+
+        // Non-stream requests still return a JSON CompletionResponse.
+        let req = Request::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"prompt":"Hi","stream":false,"temperature":0.0}"#,
+            ))
+            .unwrap();
+        let response = app.oneshot(req).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let completion: CompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(completion.object, "text_completion");
+        assert_eq!(completion.choices[0].text, "non-stream full");
+    }
+
+    #[tokio::test]
+    async fn streaming_sse_mid_stream_errors_emit_error_event_and_done() {
+        for (path, payload) in [
+            (
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"#,
+            ),
+            ("/v1/completions", r#"{"prompt":"Hi","stream":true}"#),
+        ] {
+            let chunks = vec![StreamChunk {
+                token_id: Some(1),
+                text_delta: "partial".to_owned(),
+                stop_reason: None,
+            }];
+            let svc: Arc<dyn InferenceService> = Arc::new(
+                StreamingMockService::new(chunks).with_mid_stream_error("backend exploded"),
+            );
+            let app = build_router(AppState::new(svc));
+            let req = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::OK, "{path}");
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let body = String::from_utf8(bytes.to_vec()).unwrap();
+            let data_lines = sse_data_lines(&body);
+            assert_eq!(data_lines.last().copied(), Some("[DONE]"), "{path}");
+            assert_eq!(
+                data_lines.iter().filter(|line| **line == "[DONE]").count(),
+                1,
+                "{path}"
+            );
+            let error_pos = data_lines
+                .iter()
+                .position(|line| line.contains("\"error\""))
+                .expect("error event present");
+            assert_eq!(error_pos, data_lines.len() - 2, "{path}");
+            let err: ErrorResponse = serde_json::from_str(data_lines[error_pos]).unwrap();
+            assert_eq!(err.error.error_type, "server_error", "{path}");
+            assert!(err.error.message.contains("backend exploded"), "{path}");
+            assert!(!body.contains("\"finish_reason\":\""), "{path}");
+            assert!(body.contains("partial"), "{path}");
+        }
+    }
+
+    #[tokio::test]
+    async fn streaming_pre_stream_errors_return_json_400_not_sse() {
+        for (path, payload) in [
+            (
+                "/v1/chat/completions",
+                r#"{"messages":[{"role":"user","content":"Hi"}],"stream":true}"#,
+            ),
+            ("/v1/completions", r#"{"prompt":"Hi","stream":true}"#),
+        ] {
+            let svc: Arc<dyn InferenceService> = Arc::new(
+                StreamingMockService::new(Vec::new()).with_pre_stream_error("unsupported option"),
+            );
+            let app = build_router(AppState::new(svc));
+            let req = Request::post(path)
+                .header("content-type", "application/json")
+                .body(Body::from(payload))
+                .unwrap();
+            let response = app.oneshot(req).await.unwrap();
+            assert_eq!(response.status(), StatusCode::BAD_REQUEST, "{path}");
+            assert!(
+                response
+                    .headers()
+                    .get("content-type")
+                    .and_then(|value| value.to_str().ok())
+                    .is_some_and(|value| value.contains("application/json"))
+            );
+            let bytes = response.into_body().collect().await.unwrap().to_bytes();
+            let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.error_type, "invalid_request_error", "{path}");
+            assert!(err.error.message.contains("unsupported option"), "{path}");
+            assert!(!String::from_utf8_lossy(&bytes).contains("[DONE]"));
+        }
     }
 }

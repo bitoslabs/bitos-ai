@@ -400,6 +400,21 @@ impl AppConfig {
         if !is_explicit(sub, "lr") {
             args.lr = self.training.learning_rate;
         }
+        if !is_explicit(sub, "batch_size") {
+            args.batch_size = self.training.batch_size;
+        }
+        if !is_explicit(sub, "grad_accum_steps") {
+            args.grad_accum_steps = self.training.grad_accum_steps;
+        }
+        if !is_explicit(sub, "weight_decay") {
+            args.weight_decay = self.training.weight_decay;
+        }
+        if !is_explicit(sub, "grad_clip") {
+            args.grad_clip = self.training.grad_clip;
+        }
+        if !is_explicit(sub, "warmup_steps") {
+            args.warmup_steps = self.training.warmup_steps;
+        }
         if args.diloco {
             if !is_explicit(sub, "diloco_inner_steps") {
                 args.diloco_inner_steps = Some(self.network.p2p.diloco_inner_steps);
@@ -908,7 +923,12 @@ mod tests {
         AppConfig {
             training: TrainingConfig {
                 stage: "dpo".to_owned(),
+                batch_size: 8,
+                grad_accum_steps: 2,
                 learning_rate: 0.001,
+                weight_decay: 0.05,
+                grad_clip: 0.5,
+                warmup_steps: 12,
                 max_steps: 42,
                 ..TrainingConfig::default()
             },
@@ -1149,6 +1169,34 @@ mod tests {
         assert_eq!(args.max_steps, 42);
         assert_eq!(args.lora_rank, Some(8));
         assert!((args.lr - 0.001).abs() < 1e-6, "lr={}", args.lr);
+        assert_eq!(args.batch_size, 8);
+        assert_eq!(args.grad_accum_steps, 2);
+        assert!(
+            (args.weight_decay - 0.05).abs() < 1e-6,
+            "weight_decay={}",
+            args.weight_decay
+        );
+        assert!(
+            (args.grad_clip - 0.5).abs() < 1e-6,
+            "grad_clip={}",
+            args.grad_clip
+        );
+        assert_eq!(args.warmup_steps, 12);
+    }
+
+    #[test]
+    fn apply_defaults_fills_train_training_defaults_from_config() {
+        let cfg = AppConfig::default();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.batch_size, 16);
+        assert_eq!(args.grad_accum_steps, 4);
+        assert!((args.weight_decay - 0.01).abs() < 1e-6);
+        assert!((args.grad_clip - 1.0).abs() < 1e-6);
+        assert_eq!(args.warmup_steps, 200);
     }
 
     #[test]
@@ -1180,6 +1228,16 @@ mod tests {
             "0.5",
             "--lora-rank",
             "4",
+            "--batch-size",
+            "3",
+            "--grad-accum-steps",
+            "5",
+            "--weight-decay",
+            "0.2",
+            "--grad-clip",
+            "2.5",
+            "--warmup-steps",
+            "9",
         ]);
         cfg.apply_defaults(&mut cli, &matches).unwrap();
         let Commands::Train(args) = &cli.command else {
@@ -1190,6 +1248,19 @@ mod tests {
         assert_eq!(args.max_steps, 7);
         assert_eq!(args.lora_rank, Some(4));
         assert!((args.lr - 0.5).abs() < 1e-6);
+        assert_eq!(args.batch_size, 3);
+        assert_eq!(args.grad_accum_steps, 5);
+        assert!(
+            (args.weight_decay - 0.2).abs() < 1e-6,
+            "weight_decay={}",
+            args.weight_decay
+        );
+        assert!(
+            (args.grad_clip - 2.5).abs() < 1e-6,
+            "grad_clip={}",
+            args.grad_clip
+        );
+        assert_eq!(args.warmup_steps, 9);
     }
 
     #[test]

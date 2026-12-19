@@ -42,6 +42,11 @@ pub trait InferenceService: Send + Sync {
         messages: &[ServiceChatMessage],
         config: &SamplingConfig,
     ) -> ApiResult<TokenStream>;
+
+    /// Start an async token stream for a raw prompt completion.
+    ///
+    /// Dropping the returned [`TokenStream`] immediately cancels backend compute.
+    fn complete_stream(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<TokenStream>;
 }
 
 /// Local in-process inference service backed by [`TransformerLM`] and a [`Tokenizer`].
@@ -139,6 +144,15 @@ where
             Arc::clone(&self.model),
             Arc::clone(&self.tokenizer),
             rendered,
+            config.clone(),
+        ))
+    }
+
+    fn complete_stream(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<TokenStream> {
+        Ok(generate_stream(
+            Arc::clone(&self.model),
+            Arc::clone(&self.tokenizer),
+            prompt.to_owned(),
             config.clone(),
         ))
     }

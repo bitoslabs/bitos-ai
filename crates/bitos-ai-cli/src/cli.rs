@@ -305,6 +305,21 @@ pub struct TrainArgs {
     pub max_steps: usize,
     #[arg(long, env = "BITOS_AI_LR", default_value_t = 3e-4)]
     pub lr: f32,
+    /// Number of sequences per micro-batch.
+    #[arg(long, env = "BITOS_AI_BATCH_SIZE", default_value_t = 1)]
+    pub batch_size: usize,
+    /// Number of micro-batches accumulated per optimizer step.
+    #[arg(long, env = "BITOS_AI_GRAD_ACCUM_STEPS", default_value_t = 1)]
+    pub grad_accum_steps: usize,
+    /// Decoupled AdamW weight decay.
+    #[arg(long, env = "BITOS_AI_WEIGHT_DECAY", default_value_t = 0.01)]
+    pub weight_decay: f32,
+    /// Global L2 gradient norm clipping threshold.
+    #[arg(long, env = "BITOS_AI_GRAD_CLIP", default_value_t = 1.0)]
+    pub grad_clip: f32,
+    /// Number of linear learning-rate warmup steps.
+    #[arg(long, env = "BITOS_AI_WARMUP_STEPS", default_value_t = 0)]
+    pub warmup_steps: usize,
     /// Optional output `.safetensors` path for the trained model weights.
     #[arg(long, env = "BITOS_AI_TRAIN_OUTPUT")]
     pub output: Option<PathBuf>,
@@ -2137,6 +2152,43 @@ mod tests {
             Cli::try_parse_from(["bitos-ai", "train", "--diloco-codec", "zstd"]).is_err(),
             "invalid --diloco-codec must be rejected"
         );
+    }
+
+    #[test]
+    fn parses_train_training_hyperparameter_flags_and_defaults() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "train"]).unwrap();
+        let Commands::Train(args) = defaults.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.batch_size, 1);
+        assert_eq!(args.grad_accum_steps, 1);
+        assert!((args.weight_decay - 0.01).abs() < 1e-6);
+        assert!((args.grad_clip - 1.0).abs() < 1e-6);
+        assert_eq!(args.warmup_steps, 0);
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "train",
+            "--batch-size",
+            "4",
+            "--grad-accum-steps",
+            "3",
+            "--weight-decay",
+            "0.05",
+            "--grad-clip",
+            "0.5",
+            "--warmup-steps",
+            "12",
+        ])
+        .unwrap();
+        let Commands::Train(args) = parsed.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.batch_size, 4);
+        assert_eq!(args.grad_accum_steps, 3);
+        assert!((args.weight_decay - 0.05).abs() < 1e-6);
+        assert!((args.grad_clip - 0.5).abs() < 1e-6);
+        assert_eq!(args.warmup_steps, 12);
     }
 
     #[test]

@@ -157,6 +157,50 @@ impl SpeculativeInferenceService {
         })
     }
 
+    fn stream_prepared_prompt(
+        &self,
+        prompt_ids: &[usize],
+        config: &SamplingConfig,
+        capped_max_new_tokens: usize,
+    ) -> ApiResult<TokenStream> {
+        let spec_config = SpeculativeConfig {
+            draft_k: self.draft_k,
+            max_new_tokens: capped_max_new_tokens,
+            temperature: config.temperature,
+            seed: config.seed,
+        };
+
+        if capped_max_new_tokens == 0 {
+            let (tx, rx) = mpsc::channel(1);
+            let _ = tx.try_send(Ok(StreamChunk {
+                token_id: None,
+                text_delta: String::new(),
+                stop_reason: Some(StopReason::MaxNewTokens),
+            }));
+            return Ok(TokenStream::from_receiver(rx));
+        }
+
+        let prompt_ids = prompt_ids.to_vec();
+        let (tx, rx) = mpsc::channel::<InferResult<StreamChunk>>(64);
+        let target = Arc::clone(&self.target);
+        let draft = Arc::clone(&self.draft);
+        let tokenizer = Arc::clone(&self.tokenizer);
+        std::thread::Builder::new()
+            .name("bitos-spec-stream".to_owned())
+            .spawn(move || {
+                if let Err(err) =
+                    run_stream_worker(&draft, &target, &tokenizer, &prompt_ids, spec_config, &tx)
+                {
+                    let _ = tx.blocking_send(Err(err));
+                }
+            })
+            .map_err(|err| {
+                ApiError::Server(format!("failed to spawn speculative decode worker: {err}"))
+            })?;
+
+        Ok(TokenStream::from_receiver(rx))
+    }
+
     fn encode_chat_prompt(&self, messages: &[ServiceChatMessage]) -> ApiResult<Vec<u32>> {
         if messages.is_empty() {
             return Err(ApiError::BadRequest(
@@ -214,41 +258,17 @@ impl InferenceService for SpeculativeInferenceService {
         validate_sampling(config)?;
         let encoded = self.encode_chat_prompt(messages)?;
         let (prompt_ids, capped_max_new_tokens) = self.prepare_prompt(&encoded, config);
-        let spec_config = SpeculativeConfig {
-            draft_k: self.draft_k,
-            max_new_tokens: capped_max_new_tokens,
-            temperature: config.temperature,
-            seed: config.seed,
-        };
+        self.stream_prepared_prompt(&prompt_ids, config, capped_max_new_tokens)
+    }
 
-        if capped_max_new_tokens == 0 {
-            let (tx, rx) = mpsc::channel(1);
-            let _ = tx.try_send(Ok(StreamChunk {
-                token_id: None,
-                text_delta: String::new(),
-                stop_reason: Some(StopReason::MaxNewTokens),
-            }));
-            return Ok(TokenStream::from_receiver(rx));
-        }
-
-        let (tx, rx) = mpsc::channel::<InferResult<StreamChunk>>(64);
-        let target = Arc::clone(&self.target);
-        let draft = Arc::clone(&self.draft);
-        let tokenizer = Arc::clone(&self.tokenizer);
-        std::thread::Builder::new()
-            .name("bitos-spec-stream".to_owned())
-            .spawn(move || {
-                if let Err(err) =
-                    run_stream_worker(&draft, &target, &tokenizer, &prompt_ids, spec_config, &tx)
-                {
-                    let _ = tx.blocking_send(Err(err));
-                }
-            })
-            .map_err(|err| {
-                ApiError::Server(format!("failed to spawn speculative decode worker: {err}"))
-            })?;
-
-        Ok(TokenStream::from_receiver(rx))
+    fn complete_stream(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<TokenStream> {
+        validate_sampling(config)?;
+        let encoded = self
+            .tokenizer
+            .encode(prompt)
+            .map_err(|err| ApiError::Infer(err.into()))?;
+        let (prompt_ids, capped_max_new_tokens) = self.prepare_prompt(&encoded, config);
+        self.stream_prepared_prompt(&prompt_ids, config, capped_max_new_tokens)
     }
 }
 
@@ -665,6 +685,39 @@ mod tests {
             stop_reason
         );
         assert!(chunks.last().is_some_and(|c| c.text_delta.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn complete_stream_matches_complete_and_emits_final_stop_reason() {
+        let service = build_service(32, 4);
+        let config = default_config(4);
+
+        let full = service.complete("BitOS AI", &config).unwrap();
+        let stream = service.complete_stream("BitOS AI", &config).unwrap();
+        let (streamed_text, stop_reason, chunks) = collect_stream(stream).await;
+
+        assert_eq!(streamed_text, full.text);
+        assert_eq!(stop_reason, Some(full.stop_reason));
+        assert_ne!(full.text, "");
+        assert_ne!(chunks.len(), 0);
+        assert!(chunks.iter().all(|chunk| chunk.token_id.is_none()));
+        assert_eq!(
+            chunks.last().and_then(|c| c.stop_reason.clone()),
+            stop_reason
+        );
+        assert!(chunks.last().is_some_and(|c| c.text_delta.is_empty()));
+    }
+
+    #[tokio::test]
+    async fn complete_stream_rejects_invalid_sampling_synchronously() {
+        let service = build_service(32, 4);
+        let bad_sampling = SamplingConfig {
+            top_p: 0.95,
+            ..default_config(4)
+        };
+        let err = api_err(service.complete_stream("Hi", &bad_sampling));
+        assert!(matches!(err, ApiError::BadRequest(_)));
+        assert!(err.to_string().contains("speculative serving supports"));
     }
 
     #[tokio::test]
