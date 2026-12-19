@@ -37,6 +37,9 @@ mod worker_impl {
 
     use crate::cli::WorkerArgs;
 
+    #[cfg(feature = "p2p-quic")]
+    use bitos_ai_net::p2p::{P2pTicket, QuicP2pTransport, QuicTransportConfig};
+
     #[cfg(feature = "lan-mdns")]
     use std::net::UdpSocket;
 
@@ -60,6 +63,14 @@ mod worker_impl {
     const MIN_USER_IDLE_SECS: u64 = 60;
     #[cfg(feature = "lan-mdns")]
     const WORKER_LAN_PORT: u16 = 9_001;
+    #[cfg(feature = "p2p-quic")]
+    const DEFAULT_P2P_BIND_ADDR: &str = "0.0.0.0:9001";
+    #[cfg(feature = "p2p-quic")]
+    const DEFAULT_P2P_MAX_FRAME_BYTES: usize = 64 * 1024 * 1024;
+    #[cfg(feature = "p2p-quic")]
+    const DEFAULT_P2P_RECV_TIMEOUT_MS: u64 = 15_000;
+    #[cfg(feature = "p2p-quic")]
+    const DEFAULT_P2P_CONNECT_TIMEOUT_MS: u64 = 10_000;
 
     /// Validate and normalize the worker role label.
     fn resolve_role(raw: &str) -> Result<String> {
@@ -126,6 +137,128 @@ mod worker_impl {
             pause_on_battery: args.pause_on_battery,
             min_user_idle_secs: MIN_USER_IDLE_SECS,
         })
+    }
+
+    /// Reject P2P flags when the QUIC listener is disabled.
+    fn ensure_p2p_flags_consistent(args: &WorkerArgs) -> Result<()> {
+        if args.p2p_quic {
+            return Ok(());
+        }
+        let has_p2p_flags = args.p2p_bind.is_some()
+            || !args.p2p_cert.is_empty()
+            || args.p2p_key.is_some()
+            || !args.p2p_ca.is_empty()
+            || !args.p2p_bootstrap.is_empty()
+            || args.p2p_server_name.trim() != "localhost";
+        if has_p2p_flags {
+            bail!(
+                "`--p2p-cert`/`--p2p-key`/`--p2p-ca`/`--p2p-bootstrap` (or `--p2p-bind`/`--p2p-server-name`) require `--p2p-quic`"
+            );
+        }
+        Ok(())
+    }
+
+    /// Read a non-empty DER-encoded file without ever logging its contents.
+    #[cfg(feature = "p2p-quic")]
+    fn read_der_file(flag: &str, path: &std::path::Path) -> Result<Vec<u8>> {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("failed to read {flag} file {}", path.display()))?;
+        if bytes.is_empty() {
+            bail!(
+                "{flag} file {} is empty; expected DER-encoded data",
+                path.display()
+            );
+        }
+        Ok(bytes)
+    }
+
+    #[cfg(feature = "p2p-quic")]
+    fn read_der_files(flag: &str, paths: &[std::path::PathBuf]) -> Result<Vec<Vec<u8>>> {
+        paths.iter().map(|path| read_der_file(flag, path)).collect()
+    }
+
+    /// Bind the optional QUIC P2P transport and return it with its advertised ticket.
+    #[cfg(feature = "p2p-quic")]
+    fn build_p2p_transport(
+        args: &WorkerArgs,
+        local_id: &str,
+    ) -> Result<Option<(QuicP2pTransport, String)>> {
+        ensure_p2p_flags_consistent(args)?;
+        if !args.p2p_quic {
+            return Ok(None);
+        }
+        if args.p2p_cert.is_empty() {
+            bail!("`--p2p-quic` requires at least one DER certificate via `--p2p-cert`");
+        }
+        let Some(key_path) = args.p2p_key.as_ref() else {
+            bail!("`--p2p-quic` requires a DER-encoded PKCS#8 private key via `--p2p-key`");
+        };
+        let bind_addr = match args.p2p_bind.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    bail!("invalid --p2p-bind: bind address must not be empty");
+                }
+                trimmed.to_owned()
+            }
+            None => DEFAULT_P2P_BIND_ADDR.to_owned(),
+        };
+        let server_name = args.p2p_server_name.trim();
+        if server_name.is_empty() {
+            bail!("invalid --p2p-server-name: TLS server name must not be empty");
+        }
+        let cert_chain_der = read_der_files("--p2p-cert", &args.p2p_cert)?;
+        let private_key_der = read_der_file("--p2p-key", key_path)?;
+        let root_certs_der = read_der_files("--p2p-ca", &args.p2p_ca)?;
+
+        let mut bootstrap_tickets = Vec::with_capacity(args.p2p_bootstrap.len());
+        for raw in &args.p2p_bootstrap {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                bail!("invalid --p2p-bootstrap: peer ticket must not be empty");
+            }
+            let ticket = P2pTicket::decode(trimmed).with_context(|| {
+                format!(
+                    "invalid --p2p-bootstrap ticket `{trimmed}`: expected `bitos-p2p://<node_id>?direct=<addr>`"
+                )
+            })?;
+            bootstrap_tickets.push(ticket);
+        }
+
+        let config = QuicTransportConfig {
+            bind_addr,
+            server_name: server_name.to_owned(),
+            cert_chain_der,
+            private_key_der,
+            root_certs_der,
+            max_frame_bytes: DEFAULT_P2P_MAX_FRAME_BYTES,
+            recv_timeout_ms: DEFAULT_P2P_RECV_TIMEOUT_MS,
+            connect_timeout_ms: DEFAULT_P2P_CONNECT_TIMEOUT_MS,
+        };
+        let transport = QuicP2pTransport::bind(local_id, config)
+            .with_context(|| format!("failed to bind QUIC P2P listener for node `{local_id}`"))?;
+        for ticket in &bootstrap_tickets {
+            transport.register_ticket(ticket).with_context(|| {
+                format!(
+                    "failed to register bootstrap peer ticket for `{}`",
+                    ticket.node_id
+                )
+            })?;
+        }
+        let ticket = transport
+            .ticket()
+            .context("failed to build P2P ticket for bound QUIC transport")?;
+        Ok(Some((transport, ticket.encode())))
+    }
+
+    /// Bind the optional QUIC P2P transport (stubbed when `p2p-quic` is not compiled in).
+    #[cfg(not(feature = "p2p-quic"))]
+    fn build_p2p_transport(args: &WorkerArgs, _local_id: &str) -> Result<Option<()>> {
+        ensure_p2p_flags_consistent(args)?;
+        if args.p2p_quic {
+            bail!("`--p2p-quic` requires rebuilding `bitos-ai` with `--features p2p-quic`");
+        }
+        Ok(None)
     }
 
     fn parse_nsec_secret(raw: &str) -> Result<NostrKeypair> {
@@ -263,7 +396,11 @@ mod worker_impl {
     }
 
     #[cfg(feature = "nostr")]
-    fn build_capability_template(keys: &NostrKeypair, args: &WorkerArgs) -> NodeCapability {
+    fn build_capability_template(
+        keys: &NostrKeypair,
+        args: &WorkerArgs,
+        p2p_ticket: Option<String>,
+    ) -> NodeCapability {
         NodeCapability {
             node_pubkey: keys.pubkey_hex(),
             models: vec!["bitos-nano".to_owned()],
@@ -271,7 +408,7 @@ mod worker_impl {
             vram_mb: 0,
             ram_mb: args.max_ram,
             price_msats_per_1k_tokens: 0,
-            p2p_ticket: None,
+            p2p_ticket,
             x25519_pubkey_hex: Some(to_hex(&x25519_pubkey(keys))),
             status: NodeStatus::Offline,
             updated_at: 0,
@@ -540,6 +677,18 @@ mod worker_impl {
         let node_id = keys.pubkey_hex();
         let npub = keys.npub().context("failed to encode worker npub")?;
 
+        // Keep the QUIC transport binding alive for the full worker loop so the
+        // endpoint continues accepting and serving P2P streams until shutdown.
+        #[cfg(feature = "p2p-quic")]
+        let p2p_binding = build_p2p_transport(args, &node_id)?;
+        #[cfg(feature = "p2p-quic")]
+        let p2p_ticket = p2p_binding.as_ref().map(|(_, ticket)| ticket.clone());
+
+        #[cfg(not(feature = "p2p-quic"))]
+        let _p2p_binding = build_p2p_transport(args, &node_id)?;
+        #[cfg(not(feature = "p2p-quic"))]
+        let p2p_ticket: Option<String> = None;
+
         let bench = run_startup_compute_benchmark(32, 3)
             .context("startup compute micro-benchmark failed")?;
         let mut runtime =
@@ -578,12 +727,16 @@ mod worker_impl {
             args.max_cycles
                 .map_or_else(|| "continuous".to_owned(), |limit| limit.to_string())
         );
+        match p2p_ticket.as_deref() {
+            Some(ticket) => println!("  p2p_quic: enabled (ticket: {ticket})"),
+            None => println!("  p2p_quic: disabled"),
+        }
 
         #[cfg(feature = "nostr")]
         let mut capability_sink: Option<NostrCapabilitySink> = None;
         #[cfg(feature = "nostr")]
         if let Some(relay_urls) = relays.clone() {
-            let template = build_capability_template(&keys, args);
+            let template = build_capability_template(&keys, args, p2p_ticket.clone());
             let sink = NostrCapabilitySink::new(relay_urls, keys.clone(), template)?;
             capability_sink = Some(sink);
         }
@@ -658,6 +811,13 @@ mod worker_impl {
                 relays: None,
                 interval_ms: 0,
                 max_cycles: Some(4),
+                p2p_quic: false,
+                p2p_bind: None,
+                p2p_cert: Vec::new(),
+                p2p_key: None,
+                p2p_ca: Vec::new(),
+                p2p_server_name: "localhost".to_owned(),
+                p2p_bootstrap: Vec::new(),
             }
         }
 
@@ -926,7 +1086,7 @@ mod worker_impl {
         fn capability_template_advertises_worker_identity_and_quantizations() {
             let keys = NostrKeypair::generate_seeded(77);
             let args = base_args();
-            let template = build_capability_template(&keys, &args);
+            let template = build_capability_template(&keys, &args, None);
 
             assert_eq!(template.node_pubkey, keys.pubkey_hex());
             assert_eq!(template.models, vec!["bitos-nano".to_owned()]);
@@ -939,6 +1099,218 @@ mod worker_impl {
             assert_eq!(template.price_msats_per_1k_tokens, 0);
             assert_eq!(template.p2p_ticket, None);
             assert!(template.x25519_pubkey_hex.is_some());
+        }
+
+        #[cfg(feature = "nostr")]
+        #[test]
+        fn capability_template_advertises_p2p_ticket_when_provided() {
+            let keys = NostrKeypair::generate_seeded(77);
+            let args = base_args();
+            let ticket = "bitos-p2p://node-a?direct=127.0.0.1:9001".to_owned();
+            let template = build_capability_template(&keys, &args, Some(ticket.clone()));
+            assert_eq!(template.p2p_ticket.as_deref(), Some(ticket.as_str()));
+        }
+
+        #[test]
+        fn p2p_flags_require_p2p_quic() {
+            fn assert_rejected(name: &str, mutate: impl FnOnce(&mut WorkerArgs)) {
+                let mut args = base_args();
+                mutate(&mut args);
+                let Err(err) = build_p2p_transport(&args, "node-a") else {
+                    panic!("expected `{name}` to be rejected without --p2p-quic");
+                };
+                let message = format!("{err:#}");
+                assert!(message.contains("--p2p-quic"), "{name}: {message}");
+            }
+
+            assert_rejected("p2p_bind", |args| {
+                args.p2p_bind = Some("127.0.0.1:0".to_owned());
+            });
+            assert_rejected("p2p_cert", |args| {
+                args.p2p_cert = vec![std::path::PathBuf::from("cert.der")];
+            });
+            assert_rejected("p2p_key", |args| {
+                args.p2p_key = Some(std::path::PathBuf::from("key.der"));
+            });
+            assert_rejected("p2p_ca", |args| {
+                args.p2p_ca = vec![std::path::PathBuf::from("ca.der")];
+            });
+            assert_rejected("p2p_bootstrap", |args| {
+                args.p2p_bootstrap = vec!["bitos-p2p://peer?direct=127.0.0.1:9001".to_owned()];
+            });
+            assert_rejected("p2p_server_name", |args| {
+                args.p2p_server_name = "node.example".to_owned();
+            });
+
+            let binding = build_p2p_transport(&base_args(), "node-a").unwrap();
+            assert!(binding.is_none());
+        }
+
+        #[cfg(not(feature = "p2p-quic"))]
+        #[test]
+        fn p2p_quic_requires_cargo_feature_when_not_compiled_in() {
+            let mut args = base_args();
+            args.p2p_quic = true;
+            let Err(err) = build_p2p_transport(&args, "node-a") else {
+                panic!("expected missing `p2p-quic` feature error");
+            };
+            assert!(
+                err.to_string().contains("p2p-quic"),
+                "unexpected error: {err:#}"
+            );
+        }
+
+        #[cfg(feature = "p2p-quic")]
+        mod p2p_quic_tests {
+            use std::path::PathBuf;
+            use std::time::{SystemTime, UNIX_EPOCH};
+
+            use bitos_ai_net::p2p::P2pTransport;
+
+            use super::*;
+
+            const CA_CERT_PATH: &str =
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca_cert.der");
+            const SERVER_CERT_PATH: &str = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/server_cert.der"
+            );
+            const SERVER_KEY_PATH: &str = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/server_key_pkcs8.der"
+            );
+
+            fn p2p_args() -> WorkerArgs {
+                let mut args = base_args();
+                args.p2p_quic = true;
+                args.p2p_bind = Some("127.0.0.1:0".to_owned());
+                args.p2p_cert = vec![PathBuf::from(SERVER_CERT_PATH)];
+                args.p2p_key = Some(PathBuf::from(SERVER_KEY_PATH));
+                args.p2p_ca = vec![PathBuf::from(CA_CERT_PATH)];
+                args
+            }
+
+            #[test]
+            fn build_p2p_transport_binds_and_encodes_ticket() {
+                let args = p2p_args();
+                let Some((transport, ticket)) =
+                    build_p2p_transport(&args, "worker-node-a").unwrap()
+                else {
+                    panic!("expected QUIC transport binding");
+                };
+                assert_eq!(transport.local_id(), "worker-node-a");
+                let local_addr = transport.local_addr().unwrap();
+                assert_ne!(local_addr.port(), 0);
+
+                let decoded = P2pTicket::decode(&ticket).unwrap();
+                assert_eq!(decoded.node_id, "worker-node-a");
+                assert_eq!(
+                    decoded.direct_addr.as_deref(),
+                    Some(local_addr.to_string().as_str())
+                );
+                assert_eq!(transport.ticket().unwrap().encode(), ticket);
+            }
+
+            #[test]
+            fn build_p2p_transport_rejects_missing_and_invalid_inputs() {
+                let mut missing_cert = p2p_args();
+                missing_cert.p2p_cert.clear();
+                let Err(err) = build_p2p_transport(&missing_cert, "node-a") else {
+                    panic!("expected missing cert error");
+                };
+                assert!(err.to_string().contains("--p2p-cert"), "{err:#}");
+
+                let mut missing_key = p2p_args();
+                missing_key.p2p_key = None;
+                let Err(err) = build_p2p_transport(&missing_key, "node-a") else {
+                    panic!("expected missing key error");
+                };
+                assert!(err.to_string().contains("--p2p-key"), "{err:#}");
+
+                let mut missing_file = p2p_args();
+                missing_file.p2p_cert = vec![PathBuf::from("/nonexistent/bitos-cert.der")];
+                let Err(err) = build_p2p_transport(&missing_file, "node-a") else {
+                    panic!("expected nonexistent file error");
+                };
+                let message = format!("{err:#}");
+                assert!(message.contains("/nonexistent/bitos-cert.der"), "{message}");
+
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let empty_path = std::env::temp_dir().join(format!(
+                    "bitos-ai-empty-der-{}-{nanos}.der",
+                    std::process::id()
+                ));
+                std::fs::write(&empty_path, []).unwrap();
+                let mut empty_cert = p2p_args();
+                empty_cert.p2p_cert = vec![empty_path.clone()];
+                let Err(err) = build_p2p_transport(&empty_cert, "node-a") else {
+                    panic!("expected empty cert file error");
+                };
+                let message = format!("{err:#}");
+                assert!(message.contains("empty"), "{message}");
+                let _ = std::fs::remove_file(&empty_path);
+
+                let mut invalid_ticket = p2p_args();
+                invalid_ticket.p2p_bootstrap = vec!["not-a-valid-ticket".to_owned()];
+                let Err(err) = build_p2p_transport(&invalid_ticket, "node-a") else {
+                    panic!("expected invalid bootstrap ticket error");
+                };
+                let message = format!("{err:#}");
+                assert!(message.contains("--p2p-bootstrap"), "{message}");
+
+                let mut empty_ticket = p2p_args();
+                empty_ticket.p2p_bootstrap = vec!["  ".to_owned()];
+                let Err(err) = build_p2p_transport(&empty_ticket, "node-a") else {
+                    panic!("expected empty bootstrap ticket error");
+                };
+                assert!(err.to_string().contains("--p2p-bootstrap"), "{err:#}");
+
+                let mut empty_bind = p2p_args();
+                empty_bind.p2p_bind = Some("  ".to_owned());
+                let Err(err) = build_p2p_transport(&empty_bind, "node-a") else {
+                    panic!("expected empty bind address error");
+                };
+                assert!(err.to_string().contains("--p2p-bind"), "{err:#}");
+
+                let mut empty_server_name = p2p_args();
+                empty_server_name.p2p_server_name = " ".to_owned();
+                let Err(err) = build_p2p_transport(&empty_server_name, "node-a") else {
+                    panic!("expected empty server name error");
+                };
+                assert!(err.to_string().contains("--p2p-server-name"), "{err:#}");
+            }
+
+            #[test]
+            fn build_p2p_transport_registers_bootstrap_peers_for_frames() {
+                let Some((peer_transport, peer_ticket)) =
+                    build_p2p_transport(&p2p_args(), "node-b").unwrap()
+                else {
+                    panic!("expected peer QUIC transport binding");
+                };
+
+                let mut args = p2p_args();
+                args.p2p_bootstrap = vec![peer_ticket];
+                let Some((transport, _ticket)) = build_p2p_transport(&args, "node-a").unwrap()
+                else {
+                    panic!("expected local QUIC transport binding");
+                };
+
+                transport.send_frame("node-b", 7, b"hi").unwrap();
+                let received = peer_transport.recv_frame("node-b", 7).unwrap();
+                assert_eq!(received, b"hi");
+            }
+
+            #[test]
+            fn run_worker_with_p2p_quic_completes_bounded_cycles() {
+                let mut args = p2p_args();
+                args.lan_mdns = false;
+                args.interval_ms = 0;
+                args.max_cycles = Some(1);
+                run_worker(&args).unwrap();
+            }
         }
 
         #[test]

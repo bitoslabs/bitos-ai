@@ -7,11 +7,17 @@ pub mod lora_swarm;
 pub mod pipeline;
 #[cfg(feature = "p2p-quic")]
 pub mod quic_transport;
+#[cfg(feature = "nostr")]
+pub mod signaling;
 pub mod tensor_wire;
 pub mod transport;
 
 #[cfg(feature = "p2p-quic")]
 pub use quic_transport::{QuicP2pTransport, QuicTransportConfig};
+#[cfg(feature = "nostr")]
+pub use signaling::{
+    P2pSignal, build_p2p_signal_event, parse_p2p_signal_event, poll_p2p_signals, publish_p2p_signal,
+};
 
 pub use diloco::{
     DilocoConfig, DilocoCoordinator, LocalRoundOutcome, P2pGradientSync, PseudoGradient,

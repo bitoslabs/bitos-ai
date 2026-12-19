@@ -484,6 +484,19 @@ impl AppConfig {
         if !is_explicit(sub, "relays") && !self.network.nostr.relays.is_empty() {
             args.relays = Some(self.network.nostr.relays.join(","));
         }
+        if !is_explicit(sub, "p2p_quic") {
+            args.p2p_quic = self.network.p2p.enabled;
+        }
+        if !is_explicit(sub, "p2p_bind") && args.p2p_bind.is_none() && self.network.p2p.enabled {
+            args.p2p_bind = Some(format!("0.0.0.0:{}", self.network.p2p.quic_port));
+        }
+        if !is_explicit(sub, "p2p_bootstrap")
+            && args.p2p_bootstrap.is_empty()
+            && !self.network.p2p.bootstrap_peers.is_empty()
+        {
+            args.p2p_bootstrap
+                .clone_from(&self.network.p2p.bootstrap_peers);
+        }
         Ok(())
     }
 
@@ -1349,6 +1362,79 @@ mod tests {
             args.relays.as_deref(),
             Some("wss://relay.example,wss://relay2.example")
         );
+        assert!(!args.p2p_quic);
+        assert!(args.p2p_bind.is_none());
+        assert_eq!(args.p2p_bootstrap, Vec::<String>::new());
+    }
+
+    #[test]
+    fn apply_defaults_fills_worker_p2p_from_config() {
+        let mut cfg = custom_config();
+        cfg.network.p2p = P2pConfig {
+            enabled: true,
+            quic_port: 9443,
+            bootstrap_peers: vec![
+                "bitos-p2p://bootstrap-a?direct=10.0.0.1:9001".to_owned(),
+                "bitos-p2p://bootstrap-b?direct=10.0.0.2:9001".to_owned(),
+            ],
+            ..P2pConfig::default()
+        };
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "worker"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Worker(args) = &cli.command else {
+            panic!("expected worker subcommand");
+        };
+        assert!(args.p2p_quic);
+        assert_eq!(args.p2p_bind.as_deref(), Some("0.0.0.0:9443"));
+        assert_eq!(args.p2p_bootstrap, cfg.network.p2p.bootstrap_peers);
+        assert_eq!(args.p2p_cert, Vec::<std::path::PathBuf>::new());
+        assert!(args.p2p_key.is_none());
+        assert_eq!(args.p2p_ca, Vec::<std::path::PathBuf>::new());
+        assert_eq!(args.p2p_server_name, "localhost");
+    }
+
+    #[test]
+    fn apply_defaults_keeps_explicit_worker_p2p_flags() {
+        let mut cfg = custom_config();
+        cfg.network.p2p = P2pConfig {
+            enabled: true,
+            quic_port: 9443,
+            bootstrap_peers: vec!["bitos-p2p://config?direct=10.0.0.1:9001".to_owned()],
+            ..P2pConfig::default()
+        };
+
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "worker",
+            "--p2p-bind",
+            "127.0.0.1:0",
+            "--p2p-bootstrap",
+            "bitos-p2p://cli?direct=127.0.0.1:1234",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Worker(args) = &cli.command else {
+            panic!("expected worker subcommand");
+        };
+        assert!(args.p2p_quic);
+        assert_eq!(args.p2p_bind.as_deref(), Some("127.0.0.1:0"));
+        assert_eq!(
+            args.p2p_bootstrap,
+            vec!["bitos-p2p://cli?direct=127.0.0.1:1234".to_owned()]
+        );
+    }
+
+    #[test]
+    fn apply_defaults_leaves_worker_p2p_disabled_by_default() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "worker"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Worker(args) = &cli.command else {
+            panic!("expected worker subcommand");
+        };
+        assert!(!args.p2p_quic);
+        assert!(args.p2p_bind.is_none());
+        assert_eq!(args.p2p_bootstrap, Vec::<String>::new());
     }
 
     #[test]

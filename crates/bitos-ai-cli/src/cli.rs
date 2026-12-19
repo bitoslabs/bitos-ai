@@ -386,6 +386,7 @@ pub struct HubVerifyArgs {
 }
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct WorkerArgs {
     #[arg(long, env = "BITOS_AI_WORKER_ROLE", default_value = "auto")]
     pub role: String,
@@ -414,6 +415,27 @@ pub struct WorkerArgs {
     /// Stop after this many worker loop cycles (omit to run continuously).
     #[arg(long, env = "BITOS_AI_WORKER_MAX_CYCLES")]
     pub max_cycles: Option<usize>,
+    /// Enable the QUIC P2P listener and advertise a `bitos-p2p://` ticket in capability heartbeats.
+    #[arg(long, env = "BITOS_AI_P2P_QUIC", default_value_t = false)]
+    pub p2p_quic: bool,
+    /// UDP bind address for the QUIC P2P listener (defaults to `0.0.0.0:9001` or config `quic_port`).
+    #[arg(long, env = "BITOS_AI_P2P_BIND")]
+    pub p2p_bind: Option<String>,
+    /// Path(s) to a DER-encoded X.509 certificate chain (leaf first; repeatable/comma-separated).
+    #[arg(long, env = "BITOS_AI_P2P_CERT", value_delimiter = ',')]
+    pub p2p_cert: Vec<PathBuf>,
+    /// Path to the DER-encoded PKCS#8 private key matching `--p2p-cert`.
+    #[arg(long, env = "BITOS_AI_P2P_KEY")]
+    pub p2p_key: Option<PathBuf>,
+    /// Path(s) to DER-encoded trusted root CA certificates (repeatable/comma-separated).
+    #[arg(long, env = "BITOS_AI_P2P_CA", value_delimiter = ',')]
+    pub p2p_ca: Vec<PathBuf>,
+    /// Expected TLS server name (SNI) for peer QUIC certificates.
+    #[arg(long, env = "BITOS_AI_P2P_SERVER_NAME", default_value = "localhost")]
+    pub p2p_server_name: String,
+    /// Bootstrap peer ticket(s) in `bitos-p2p://<node_id>?direct=<addr>` form (repeatable/comma-separated).
+    #[arg(long, env = "BITOS_AI_P2P_BOOTSTRAP", value_delimiter = ',')]
+    pub p2p_bootstrap: Vec<String>,
 }
 
 #[derive(Debug, Args)]
@@ -668,6 +690,62 @@ mod tests {
         .unwrap();
         assert!(
             matches!(worker.command, Commands::Worker(ref w) if w.idle_only && w.max_cpu == 50 && w.max_temp == 70)
+        );
+    }
+
+    #[test]
+    fn parses_worker_p2p_flags_and_defaults() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "worker"]).unwrap();
+        let Commands::Worker(worker) = defaults.command else {
+            panic!("expected worker subcommand");
+        };
+        assert!(!worker.p2p_quic);
+        assert!(worker.p2p_bind.is_none());
+        assert_eq!(worker.p2p_cert, Vec::<PathBuf>::new());
+        assert!(worker.p2p_key.is_none());
+        assert_eq!(worker.p2p_ca, Vec::<PathBuf>::new());
+        assert_eq!(worker.p2p_server_name, "localhost");
+        assert_eq!(worker.p2p_bootstrap, Vec::<String>::new());
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "worker",
+            "--p2p-quic",
+            "--p2p-bind",
+            "127.0.0.1:0",
+            "--p2p-cert",
+            "leaf.der,chain.der",
+            "--p2p-key",
+            "key.der",
+            "--p2p-ca",
+            "ca1.der,ca2.der",
+            "--p2p-server-name",
+            "node.example",
+            "--p2p-bootstrap",
+            "bitos-p2p://a?direct=127.0.0.1:1,bitos-p2p://b?direct=127.0.0.1:2",
+        ])
+        .unwrap();
+        let Commands::Worker(worker) = parsed.command else {
+            panic!("expected worker subcommand");
+        };
+        assert!(worker.p2p_quic);
+        assert_eq!(worker.p2p_bind.as_deref(), Some("127.0.0.1:0"));
+        assert_eq!(
+            worker.p2p_cert,
+            vec![PathBuf::from("leaf.der"), PathBuf::from("chain.der")]
+        );
+        assert_eq!(worker.p2p_key, Some(PathBuf::from("key.der")));
+        assert_eq!(
+            worker.p2p_ca,
+            vec![PathBuf::from("ca1.der"), PathBuf::from("ca2.der")]
+        );
+        assert_eq!(worker.p2p_server_name, "node.example");
+        assert_eq!(
+            worker.p2p_bootstrap,
+            vec![
+                "bitos-p2p://a?direct=127.0.0.1:1".to_owned(),
+                "bitos-p2p://b?direct=127.0.0.1:2".to_owned()
+            ]
         );
     }
 
