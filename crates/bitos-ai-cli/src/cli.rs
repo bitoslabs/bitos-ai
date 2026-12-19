@@ -80,14 +80,27 @@ pub enum Commands {
 /// P2P subcommands for the QUIC P2P stack.
 #[derive(Debug, Subcommand)]
 pub enum P2pAction {
-    /// Generate a cluster CA and DER node certificates for `worker --p2p-cert/--p2p-key/--p2p-ca`.
+    /// Generate a cluster CA and node certificates for `worker --p2p-cert/--p2p-key/--p2p-ca`.
     Keygen(P2pKeygenArgs),
+    /// Publish a signed Nostr kind 21059 P2P ticket announcement to relays.
+    Signal(P2pSignalArgs),
+    /// Poll Nostr kind 21059 P2P ticket announcements from relays.
+    Discover(P2pDiscoverArgs),
+}
+
+/// Encoding format for generated P2P certificate and key files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum PemFormatArg {
+    /// Binary DER-encoded files.
+    Der,
+    /// Base64 PEM-encoded files (`CERTIFICATE` / `PRIVATE KEY` blocks).
+    Pem,
 }
 
 /// Arguments for `bitos-ai p2p keygen`.
 #[derive(Debug, Args)]
 pub struct P2pKeygenArgs {
-    /// Output directory for generated DER certificate/key files (created if missing).
+    /// Output directory for generated certificate/key files (created if missing).
     #[arg(long, env = "BITOS_AI_P2P_OUTPUT", value_name = "DIR")]
     pub output: PathBuf,
     /// Number of node certificates to generate (1..=64).
@@ -108,10 +121,58 @@ pub struct P2pKeygenArgs {
     /// Common name for the generated cluster CA certificate.
     #[arg(long, env = "BITOS_AI_P2P_CA_NAME", default_value = "BitOS Cluster CA")]
     pub ca_name: String,
+    /// Encoding format for generated certificate and key files.
+    #[arg(
+        long,
+        env = "BITOS_AI_P2P_FORMAT",
+        value_enum,
+        default_value_t = PemFormatArg::Der
+    )]
+    pub format: PemFormatArg,
     /// Overwrite existing certificate/key files in the output directory.
     #[arg(long, default_value_t = false)]
     pub force: bool,
     /// Print a pretty JSON summary of the written files instead of human-readable output.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai p2p signal`.
+#[derive(Debug, Args)]
+pub struct P2pSignalArgs {
+    /// Comma-separated Nostr relay URLs used to publish the ticket.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Node id advertised in the P2P ticket.
+    #[arg(long)]
+    pub node_id: String,
+    /// Direct address advertised in the ticket (e.g. `127.0.0.1:9001`).
+    #[arg(long)]
+    pub direct_addr: Option<String>,
+    /// Relay URL advertised in the ticket.
+    #[arg(long)]
+    pub relay_url: Option<String>,
+    /// Optional target node id for directed signaling (`p` tag).
+    #[arg(long)]
+    pub target: Option<String>,
+    /// NIP-19 `nsec1...` signing secret key (never logged).
+    #[arg(long, env = "BITOS_AI_NOSTR_NSEC")]
+    pub nsec: Option<String>,
+    /// Print a pretty JSON summary instead of human-readable output.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai p2p discover`.
+#[derive(Debug, Args)]
+pub struct P2pDiscoverArgs {
+    /// Comma-separated Nostr relay URLs used to query tickets.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Optional target node id: include broadcasts and signals directed to this node.
+    #[arg(long)]
+    pub target: Option<String>,
+    /// Print a pretty JSON array instead of human-readable output.
     #[arg(long, default_value_t = false)]
     pub json: bool,
 }
@@ -1057,7 +1118,9 @@ mod tests {
         let Commands::P2p { action } = defaults.command else {
             panic!("expected p2p subcommand");
         };
-        let P2pAction::Keygen(args) = action;
+        let P2pAction::Keygen(args) = action else {
+            panic!("expected p2p keygen");
+        };
         assert_eq!(args.output, PathBuf::from("certs"));
         assert_eq!(args.nodes, 1);
         assert_eq!(args.common_name, "localhost");
@@ -1065,6 +1128,7 @@ mod tests {
         assert_eq!(args.ip, "127.0.0.1");
         assert_eq!(args.days, 3_650);
         assert_eq!(args.ca_name, "BitOS Cluster CA");
+        assert_eq!(args.format, PemFormatArg::Der);
         assert!(!args.force);
         assert!(!args.json);
 
@@ -1086,6 +1150,8 @@ mod tests {
             "30",
             "--ca-name",
             "Test CA",
+            "--format",
+            "pem",
             "--force",
             "--json",
         ])
@@ -1101,6 +1167,7 @@ mod tests {
                 && p.ip == "127.0.0.1,::1"
                 && p.days == 30
                 && p.ca_name == "Test CA"
+                && p.format == PemFormatArg::Pem
                 && p.force
                 && p.json
         ));
@@ -1109,7 +1176,124 @@ mod tests {
             Cli::try_parse_from(["bitos-ai", "p2p", "keygen"]).is_err(),
             "missing --output must be rejected"
         );
+        assert!(
+            Cli::try_parse_from([
+                "bitos-ai", "p2p", "keygen", "--output", "out", "--format", "jks"
+            ])
+            .is_err(),
+            "invalid --format must be rejected"
+        );
         assert!(Cli::try_parse_from(["bitos-ai", "p2p", "bogus"]).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_p2p_signal_and_discover_subcommands() {
+        let signal = Cli::try_parse_from([
+            "bitos-ai",
+            "p2p",
+            "signal",
+            "--relays",
+            "ws://127.0.0.1:7000",
+            "--node-id",
+            "node-a",
+            "--direct-addr",
+            "127.0.0.1:9001",
+            "--relay-url",
+            "wss://relay.example",
+            "--target",
+            "node-b",
+            "--nsec",
+            "nsec1test",
+            "--json",
+        ])
+        .unwrap();
+        let Commands::P2p {
+            action: P2pAction::Signal(ref s),
+        } = signal.command
+        else {
+            panic!("expected p2p signal");
+        };
+        assert_eq!(s.relays, "ws://127.0.0.1:7000");
+        assert_eq!(s.node_id, "node-a");
+        assert_eq!(s.direct_addr.as_deref(), Some("127.0.0.1:9001"));
+        assert_eq!(s.relay_url.as_deref(), Some("wss://relay.example"));
+        assert_eq!(s.target.as_deref(), Some("node-b"));
+        assert_eq!(s.nsec.as_deref(), Some("nsec1test"));
+        assert!(s.json);
+
+        let minimal_signal = Cli::try_parse_from([
+            "bitos-ai",
+            "p2p",
+            "signal",
+            "--relays",
+            "ws://127.0.0.1:7000",
+            "--node-id",
+            "node-a",
+        ])
+        .unwrap();
+        let Commands::P2p {
+            action: P2pAction::Signal(ref s),
+        } = minimal_signal.command
+        else {
+            panic!("expected p2p signal");
+        };
+        assert!(s.direct_addr.is_none());
+        assert!(s.relay_url.is_none());
+        assert!(s.target.is_none());
+        assert!(s.nsec.is_none());
+        assert!(!s.json);
+
+        let discover = Cli::try_parse_from([
+            "bitos-ai",
+            "p2p",
+            "discover",
+            "--relays",
+            "ws://127.0.0.1:7000,ws://127.0.0.1:7001",
+            "--target",
+            "node-b",
+            "--json",
+        ])
+        .unwrap();
+        let Commands::P2p {
+            action: P2pAction::Discover(ref d),
+        } = discover.command
+        else {
+            panic!("expected p2p discover");
+        };
+        assert_eq!(d.relays, "ws://127.0.0.1:7000,ws://127.0.0.1:7001");
+        assert_eq!(d.target.as_deref(), Some("node-b"));
+        assert!(d.json);
+
+        let minimal_discover = Cli::try_parse_from([
+            "bitos-ai",
+            "p2p",
+            "discover",
+            "--relays",
+            "ws://127.0.0.1:7000",
+        ])
+        .unwrap();
+        let Commands::P2p {
+            action: P2pAction::Discover(ref d),
+        } = minimal_discover.command
+        else {
+            panic!("expected p2p discover");
+        };
+        assert!(d.target.is_none());
+        assert!(!d.json);
+
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "p2p", "signal", "--node-id", "node-a"]).is_err(),
+            "missing --relays must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "p2p", "signal", "--relays", "ws://x"]).is_err(),
+            "missing --node-id must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "p2p", "discover"]).is_err(),
+            "missing --relays must be rejected"
+        );
     }
 
     #[test]

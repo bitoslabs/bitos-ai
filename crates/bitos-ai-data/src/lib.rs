@@ -26,7 +26,8 @@ pub use nostr_corpus::{
 };
 #[cfg(feature = "parquet")]
 pub use parquet::{
-    ParquetStream, parquet_files_in_dir, read_parquet_documents, write_uncompressed_text_parquet,
+    ParquetCompression, ParquetStream, parquet_files_in_dir, read_parquet_documents,
+    write_text_parquet_with_compression, write_uncompressed_text_parquet,
 };
 pub use shard::{MmapShard, ShardMeta, ShardWriter};
 

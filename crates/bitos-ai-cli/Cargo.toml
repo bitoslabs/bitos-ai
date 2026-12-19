@@ -41,6 +41,7 @@ toml = "0.8"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
+data-encoding = "2"
 bitos-ai-core.workspace = true
 bitos-ai-backend.workspace = true
 bitos-ai-tokenizer.workspace = true

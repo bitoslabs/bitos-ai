@@ -325,7 +325,9 @@ mod tests {
 
     use bitos_ai_data::MmapShard;
     #[cfg(feature = "parquet")]
-    use bitos_ai_data::write_uncompressed_text_parquet;
+    use bitos_ai_data::{
+        ParquetCompression, write_text_parquet_with_compression, write_uncompressed_text_parquet,
+    };
 
     use super::*;
 
@@ -514,6 +516,40 @@ mod tests {
                 .provenance
                 .contains(&format!("source={};", input.display()))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn parquet_compressed_snappy_and_gzip_files_prepare_shard() {
+        let dir = temp_dir("parquet-compressed");
+        for (label, compression) in [
+            ("snappy", ParquetCompression::Snappy),
+            ("gzip", ParquetCompression::Gzip),
+        ] {
+            let input = dir.join(format!("{label}.parquet"));
+            write_text_parquet_with_compression(
+                &input,
+                "text",
+                &[PARQUET_ROW_ONE, PARQUET_ROW_TWO],
+                compression,
+            )
+            .unwrap();
+
+            let auto = read_documents_with_parquet_column(&input, None).unwrap();
+            assert_eq!(
+                auto,
+                vec![PARQUET_ROW_ONE.to_owned(), PARQUET_ROW_TWO.to_owned()]
+            );
+            let explicit = read_documents_with_parquet_column(&input, Some("text")).unwrap();
+            assert_eq!(explicit, auto);
+
+            let out_dir = dir.join(format!("out-{label}"));
+            run_data_prepare(&input, &out_dir, None, "en", "off").unwrap();
+            let shard = MmapShard::open(&out_dir.join("train.bin"), true).unwrap();
+            assert!(shard.meta().token_count > 0);
+        }
 
         let _ = fs::remove_dir_all(&dir);
     }

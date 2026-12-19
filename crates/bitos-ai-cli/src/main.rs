@@ -809,17 +809,20 @@ mod serve_security_tests {
 #[cfg(test)]
 mod cli_config_tests {
     use std::path::PathBuf;
+    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use super::*;
 
     fn temp_config(contents: &str) -> PathBuf {
+        static NEXT_ID: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
+        let seq = NEXT_ID.fetch_add(1, Ordering::Relaxed);
         let path = std::env::temp_dir().join(format!(
-            "bitos-ai-main-config-{}-{nanos}.toml",
+            "bitos-ai-main-config-{}-{nanos}-{seq}.toml",
             std::process::id()
         ));
         std::fs::write(&path, contents).unwrap();

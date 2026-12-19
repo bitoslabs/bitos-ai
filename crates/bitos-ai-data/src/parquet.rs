@@ -32,9 +32,14 @@ const CT_STRUCT: u8 = 12;
 // Parquet enums
 const PARQUET_TYPE_BYTE_ARRAY: i32 = 6;
 const CODEC_UNCOMPRESSED: i32 = 0;
+const CODEC_SNAPPY: i32 = 1;
+const CODEC_GZIP: i32 = 2;
 const ENCODING_PLAIN: i32 = 0;
 const PAGE_TYPE_DATA_PAGE: i32 = 0;
 const PAGE_TYPE_DATA_PAGE_V2: i32 = 3;
+
+/// Upper bound on a single decompressed Parquet page (guards against decompression bombs).
+const MAX_PAGE_UNCOMPRESSED_BYTES: usize = 512 * 1024 * 1024;
 
 /// Minimal Thrift Compact Protocol reader for Parquet metadata & page headers.
 struct CompactReader<'a> {
@@ -346,6 +351,84 @@ fn parse_page_header(r: &mut CompactReader<'_>) -> DataResult<DataPageMeta> {
     Ok(page)
 }
 
+fn page_error(reason: impl Into<String>) -> DataError {
+    DataError::Source {
+        source_name: "parquet page".to_owned(),
+        reason: reason.into(),
+    }
+}
+
+fn unsupported_codec_error(codec: i32) -> DataError {
+    page_error(format!(
+        "unsupported Parquet compression codec {codec} (expected UNCOMPRESSED, SNAPPY, or GZIP)"
+    ))
+}
+
+fn is_supported_codec(codec: i32) -> bool {
+    matches!(codec, CODEC_UNCOMPRESSED | CODEC_SNAPPY | CODEC_GZIP)
+}
+
+/// Decompress a Parquet page payload according to its column codec.
+///
+/// The decompressed length must match the page header's `uncompressed_page_size`
+/// exactly, and is capped by [`MAX_PAGE_UNCOMPRESSED_BYTES`] to bound memory use
+/// against malformed or bomb-like payloads.
+fn decompress_page(codec: i32, payload: &[u8], expected_len: usize) -> DataResult<Vec<u8>> {
+    if expected_len > MAX_PAGE_UNCOMPRESSED_BYTES {
+        return Err(page_error(format!(
+            "Parquet page uncompressed size {expected_len} exceeds maximum allowed {MAX_PAGE_UNCOMPRESSED_BYTES} bytes"
+        )));
+    }
+    match codec {
+        CODEC_UNCOMPRESSED => {
+            if payload.len() != expected_len {
+                return Err(page_error(format!(
+                    "UNCOMPRESSED Parquet page payload is {} bytes, expected {expected_len} bytes",
+                    payload.len()
+                )));
+            }
+            Ok(payload.to_vec())
+        }
+        CODEC_SNAPPY => {
+            let declared = snap::raw::decompress_len(payload)
+                .map_err(|err| page_error(format!("invalid Snappy Parquet page header: {err}")))?;
+            if declared != expected_len {
+                return Err(page_error(format!(
+                    "Snappy-compressed Parquet page expands to {declared} bytes, expected {expected_len} bytes"
+                )));
+            }
+            let mut decoder = snap::raw::Decoder::new();
+            let decompressed = decoder.decompress_vec(payload).map_err(|err| {
+                page_error(format!("failed to decompress Snappy Parquet page: {err}"))
+            })?;
+            if decompressed.len() != expected_len {
+                return Err(page_error(format!(
+                    "Snappy-compressed Parquet page decompressed to {} bytes, expected {expected_len} bytes",
+                    decompressed.len()
+                )));
+            }
+            Ok(decompressed)
+        }
+        CODEC_GZIP => {
+            let limit = u64::try_from(expected_len).map_or(u64::MAX, |len| len.saturating_add(1));
+            let decoder = flate2::read::GzDecoder::new(payload);
+            let mut limited = decoder.take(limit);
+            let mut decompressed = Vec::with_capacity(expected_len.min(64 * 1024));
+            limited.read_to_end(&mut decompressed).map_err(|err| {
+                page_error(format!("failed to decompress GZIP Parquet page: {err}"))
+            })?;
+            if decompressed.len() != expected_len {
+                return Err(page_error(format!(
+                    "GZIP-compressed Parquet page decompressed to {} bytes, expected {expected_len} bytes",
+                    decompressed.len()
+                )));
+            }
+            Ok(decompressed)
+        }
+        other => Err(unsupported_codec_error(other)),
+    }
+}
+
 struct FooterInfo {
     file: File,
     source: String,
@@ -515,11 +598,11 @@ impl ParquetStream {
                             ),
                         });
                     }
-                    if col.codec != CODEC_UNCOMPRESSED {
+                    if !is_supported_codec(col.codec) {
                         return Err(DataError::Source {
                             source_name: source,
                             reason: format!(
-                                "unsupported Parquet compression codec {} (expected UNCOMPRESSED)",
+                                "unsupported Parquet compression codec {} (expected UNCOMPRESSED, SNAPPY, or GZIP)",
                                 col.codec
                             ),
                         });
@@ -546,6 +629,44 @@ impl ParquetStream {
         })
     }
 
+    fn read_chunk_bytes(&mut self, start: i64, len: i64) -> DataResult<Vec<u8>> {
+        if start < 0 || len < 0 {
+            return Err(DataError::Source {
+                source_name: self.source.clone(),
+                reason: format!("invalid Parquet column chunk offset/size ({start}, {len})"),
+            });
+        }
+        let start_u64 = u64::try_from(start).map_err(|_| DataError::Source {
+            source_name: self.source.clone(),
+            reason: format!("invalid Parquet column chunk offset {start}"),
+        })?;
+        let len_u64 = u64::try_from(len).map_err(|_| DataError::Source {
+            source_name: self.source.clone(),
+            reason: format!("invalid Parquet column chunk size {len}"),
+        })?;
+        let len_usize = usize::try_from(len_u64).map_err(|_| DataError::Source {
+            source_name: self.source.clone(),
+            reason: format!("invalid Parquet column chunk size {len}"),
+        })?;
+        let file_len = self.file.metadata()?.len();
+        let end = start_u64
+            .checked_add(len_u64)
+            .ok_or_else(|| DataError::Source {
+                source_name: self.source.clone(),
+                reason: "Parquet column chunk range overflows".into(),
+            })?;
+        if end > file_len {
+            return Err(DataError::Source {
+                source_name: self.source.clone(),
+                reason: "Parquet column chunk extends past end of file".into(),
+            });
+        }
+        self.file.seek(SeekFrom::Start(start_u64))?;
+        let mut raw = vec![0u8; len_usize];
+        self.file.read_exact(&mut raw)?;
+        Ok(raw)
+    }
+
     fn load_next_chunk(&mut self) -> DataResult<bool> {
         self.buffered_rows.clear();
         self.row_idx = 0;
@@ -555,18 +676,34 @@ impl ParquetStream {
         };
         self.chunk_idx += 1;
 
-        let start = chunk.data_page_offset as u64;
-        let len = chunk.total_compressed_size as usize;
-        self.file.seek(SeekFrom::Start(start))?;
-        let mut raw = vec![0u8; len];
-        self.file.read_exact(&mut raw)?;
+        let start = chunk.data_page_offset;
+        let len = chunk.total_compressed_size;
+        let codec = chunk.codec;
+        let num_values = chunk.num_values;
+        let raw = self.read_chunk_bytes(start, len)?;
 
         let mut reader = CompactReader::new(&raw, &self.source);
         let mut values_read = 0i64;
-        while values_read < chunk.num_values && reader.pos < raw.len() {
+        while values_read < num_values && reader.pos < raw.len() {
             let page = parse_page_header(&mut reader)?;
+            let compressed_len =
+                usize::try_from(page.compressed_size).map_err(|_| DataError::Source {
+                    source_name: self.source.clone(),
+                    reason: format!(
+                        "invalid negative Parquet page compressed size {}",
+                        page.compressed_size
+                    ),
+                })?;
+            let uncompressed_len =
+                usize::try_from(page.uncompressed_size).map_err(|_| DataError::Source {
+                    source_name: self.source.clone(),
+                    reason: format!(
+                        "invalid negative Parquet page uncompressed size {}",
+                        page.uncompressed_size
+                    ),
+                })?;
             if page.page_type != PAGE_TYPE_DATA_PAGE && page.page_type != PAGE_TYPE_DATA_PAGE_V2 {
-                let _ = reader.read_bytes(page.compressed_size as usize)?;
+                let _ = reader.read_bytes(compressed_len)?;
                 continue;
             }
             if page.encoding != ENCODING_PLAIN {
@@ -575,7 +712,17 @@ impl ParquetStream {
                     reason: format!("unsupported Parquet page encoding {}", page.encoding),
                 });
             }
-            let payload = reader.read_bytes(page.uncompressed_size as usize)?;
+            let compressed_payload = reader.read_bytes(compressed_len)?;
+            let payload =
+                decompress_page(codec, compressed_payload, uncompressed_len).map_err(|err| {
+                    match err {
+                        DataError::Source { reason, .. } => DataError::Source {
+                            source_name: self.source.clone(),
+                            reason,
+                        },
+                        other => other,
+                    }
+                })?;
             let mut offset = 0usize;
             for _ in 0..page.num_values {
                 if offset + 4 > payload.len() {
@@ -701,8 +848,29 @@ pub fn parquet_files_in_dir(root: &Path) -> DataResult<Vec<PathBuf>> {
 }
 
 // ---------------------------------------------------------------------------
-// Compact Parquet Writer (spec-compliant PAR1 uncompressed UTF-8 text column)
+// Compact Parquet Writer (spec-compliant PAR1 UTF-8 text column)
 // ---------------------------------------------------------------------------
+
+/// Compression codec used when writing test/validation Parquet files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ParquetCompression {
+    /// `UNCOMPRESSED` (codec 0).
+    Uncompressed,
+    /// Raw Snappy block compression (codec 1).
+    Snappy,
+    /// GZIP stream compression (codec 2).
+    Gzip,
+}
+
+impl ParquetCompression {
+    const fn codec(self) -> i32 {
+        match self {
+            Self::Uncompressed => CODEC_UNCOMPRESSED,
+            Self::Snappy => CODEC_SNAPPY,
+            Self::Gzip => CODEC_GZIP,
+        }
+    }
+}
 
 struct CompactWriter {
     buf: Vec<u8>,
@@ -765,15 +933,15 @@ impl CompactWriter {
     }
 }
 
-fn encode_data_page_header(payload_len: i32, num_rows: i32) -> Vec<u8> {
+fn encode_data_page_header(uncompressed_len: i32, compressed_len: i32, num_rows: i32) -> Vec<u8> {
     let mut page_hdr = CompactWriter::new();
     let mut last = 0i16;
     page_hdr.write_field_header(1, &mut last, CT_I32);
     page_hdr.write_i32(PAGE_TYPE_DATA_PAGE);
     page_hdr.write_field_header(2, &mut last, CT_I32);
-    page_hdr.write_i32(payload_len);
+    page_hdr.write_i32(uncompressed_len);
     page_hdr.write_field_header(3, &mut last, CT_I32);
-    page_hdr.write_i32(payload_len);
+    page_hdr.write_i32(compressed_len);
     page_hdr.write_field_header(5, &mut last, CT_STRUCT);
     {
         let mut d_last = 0i16;
@@ -796,6 +964,7 @@ struct EncodedColumn<'a> {
     data_page_offset: i64,
     total_chunk_size: i64,
     num_values: i64,
+    codec: i32,
 }
 
 fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8> {
@@ -847,7 +1016,7 @@ fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8>
                 meta.write_list_header(CT_BINARY, 1);
                 meta.write_string(column.name);
                 meta.write_field_header(4, &mut col_meta_last, CT_I32);
-                meta.write_i32(CODEC_UNCOMPRESSED);
+                meta.write_i32(column.codec);
                 meta.write_field_header(5, &mut col_meta_last, CT_I64);
                 meta.write_i64(column.num_values);
                 meta.write_field_header(6, &mut col_meta_last, CT_I64);
@@ -870,6 +1039,31 @@ fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8>
     meta.buf
 }
 
+fn compress_page(
+    source: &str,
+    compression: ParquetCompression,
+    payload: &[u8],
+) -> DataResult<Vec<u8>> {
+    match compression {
+        ParquetCompression::Uncompressed => Ok(payload.to_vec()),
+        ParquetCompression::Snappy => {
+            let mut encoder = snap::raw::Encoder::new();
+            encoder
+                .compress_vec(payload)
+                .map_err(|err| DataError::Source {
+                    source_name: source.to_owned(),
+                    reason: format!("failed to compress Parquet page with Snappy: {err}"),
+                })
+        }
+        ParquetCompression::Gzip => {
+            let mut encoder =
+                flate2::write::GzEncoder::new(Vec::new(), flate2::Compression::default());
+            encoder.write_all(payload)?;
+            Ok(encoder.finish()?)
+        }
+    }
+}
+
 /// Write a spec-compliant uncompressed Apache Parquet (`PAR1`) file containing a single
 /// `BYTE_ARRAY` UTF-8 text column (`PLAIN` encoding).
 pub fn write_uncompressed_text_parquet(
@@ -877,6 +1071,28 @@ pub fn write_uncompressed_text_parquet(
     column_name: &str,
     rows: &[&str],
 ) -> DataResult<()> {
+    write_text_parquet_with_compression(path, column_name, rows, ParquetCompression::Uncompressed)
+}
+
+/// Write a spec-compliant Apache Parquet (`PAR1`) file containing a single
+/// `BYTE_ARRAY` UTF-8 text column (`PLAIN` encoding), compressed with `compression`.
+pub fn write_text_parquet_with_compression(
+    path: &Path,
+    column_name: &str,
+    rows: &[&str],
+    compression: ParquetCompression,
+) -> DataResult<()> {
+    write_text_parquet_encoded(path, column_name, rows, compression.codec(), compression)
+}
+
+fn write_text_parquet_encoded(
+    path: &Path,
+    column_name: &str,
+    rows: &[&str],
+    codec: i32,
+    compression: ParquetCompression,
+) -> DataResult<()> {
+    let source = path.display().to_string();
     let mut payload = Vec::new();
     for row in rows {
         let bytes = row.as_bytes();
@@ -884,35 +1100,44 @@ pub fn write_uncompressed_text_parquet(
         payload.extend_from_slice(bytes);
     }
 
-    let payload_len_i32 = i32::try_from(payload.len()).map_err(|_| DataError::Source {
-        source_name: path.display().to_string(),
+    let uncompressed_len_i32 = i32::try_from(payload.len()).map_err(|_| DataError::Source {
+        source_name: source.clone(),
         reason: "Parquet page payload exceeds i32::MAX".into(),
     })?;
     let num_rows_i32 = i32::try_from(rows.len()).map_err(|_| DataError::Source {
-        source_name: path.display().to_string(),
+        source_name: source.clone(),
         reason: "Parquet row count exceeds i32::MAX".into(),
     })?;
+    let compressed_payload = compress_page(&source, compression, &payload)?;
+    let compressed_len_i32 =
+        i32::try_from(compressed_payload.len()).map_err(|_| DataError::Source {
+            source_name: source.clone(),
+            reason: "compressed Parquet page payload exceeds i32::MAX".into(),
+        })?;
     let num_rows_i64 = i64::from(num_rows_i32);
 
-    let page_hdr = encode_data_page_header(payload_len_i32, num_rows_i32);
+    let page_hdr = encode_data_page_header(uncompressed_len_i32, compressed_len_i32, num_rows_i32);
     let data_page_offset = 4i64;
     let total_chunk_size =
-        i64::try_from(page_hdr.len() + payload.len()).map_err(|_| DataError::Source {
-            source_name: path.display().to_string(),
-            reason: "Parquet chunk size exceeds i64::MAX".into(),
+        i64::try_from(page_hdr.len() + compressed_payload.len()).map_err(|_| {
+            DataError::Source {
+                source_name: source.clone(),
+                reason: "Parquet chunk size exceeds i64::MAX".into(),
+            }
         })?;
     let columns = [EncodedColumn {
         name: column_name,
         data_page_offset,
         total_chunk_size,
         num_values: num_rows_i64,
+        codec,
     }];
     let meta = encode_file_metadata(&columns, num_rows_i64);
 
     let mut file = File::create(path)?;
     file.write_all(PARQUET_MAGIC)?;
     file.write_all(&page_hdr)?;
-    file.write_all(&payload)?;
+    file.write_all(&compressed_payload)?;
     file.write_all(&meta)?;
     file.write_all(&(meta.len() as u32).to_le_bytes())?;
     file.write_all(PARQUET_MAGIC)?;
@@ -956,7 +1181,7 @@ mod tests {
             }
             let payload_len = i32::try_from(payload.len()).unwrap();
             let rows_i32 = i32::try_from(rows.len()).unwrap();
-            let page_hdr = encode_data_page_header(payload_len, rows_i32);
+            let page_hdr = encode_data_page_header(payload_len, payload_len, rows_i32);
             let total = i64::try_from(page_hdr.len() + payload.len()).unwrap();
             body.extend_from_slice(&page_hdr);
             body.extend_from_slice(&payload);
@@ -975,6 +1200,7 @@ mod tests {
                 data_page_offset: *offset,
                 total_chunk_size: *total,
                 num_values: *num_values,
+                codec: CODEC_UNCOMPRESSED,
             })
             .collect();
         let meta = encode_file_metadata(&encoded, i64::try_from(num_rows).unwrap());
@@ -1127,5 +1353,211 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    fn write_custom_page_parquet(
+        path: &Path,
+        column: &str,
+        num_rows: i32,
+        codec: i32,
+        header_uncompressed: i32,
+        header_compressed: i32,
+        body: &[u8],
+    ) {
+        let page_hdr = encode_data_page_header(header_uncompressed, header_compressed, num_rows);
+        let data_page_offset = 4i64;
+        let total = i64::try_from(page_hdr.len() + body.len()).unwrap();
+        let columns = [EncodedColumn {
+            name: column,
+            data_page_offset,
+            total_chunk_size: total,
+            num_values: i64::from(num_rows),
+            codec,
+        }];
+        let meta = encode_file_metadata(&columns, i64::from(num_rows));
+
+        let mut raw = Vec::new();
+        raw.extend_from_slice(PARQUET_MAGIC);
+        raw.extend_from_slice(&page_hdr);
+        raw.extend_from_slice(body);
+        raw.extend_from_slice(&meta);
+        raw.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        raw.extend_from_slice(PARQUET_MAGIC);
+        fs::write(path, raw).unwrap();
+    }
+
+    fn plain_byte_array_payload(rows: &[&str]) -> Vec<u8> {
+        let mut payload = Vec::new();
+        for row in rows {
+            payload.extend_from_slice(&(row.len() as u32).to_le_bytes());
+            payload.extend_from_slice(row.as_bytes());
+        }
+        payload
+    }
+
+    #[test]
+    fn compressed_parquet_roundtrips_snappy_and_gzip_rows() {
+        let rows = [
+            "BitOS Intelligence native Rust AI infrastructure.",
+            "ສະບາຍດີ ພາສາລາວ ປັນຍາປະດິດ",
+            "สวัสดีครับ ปัญญาประดิษฐ์แบบกระจายศูนย์ 🚀",
+            "fn main() { println!(\"hello\"); }",
+        ];
+        let uncompressed_path = temp_parquet_path("uncompressed_base");
+        write_uncompressed_text_parquet(&uncompressed_path, "text", &rows).unwrap();
+        let expected = read_parquet_documents(&uncompressed_path, None).unwrap();
+        let _ = fs::remove_file(&uncompressed_path);
+
+        for (label, compression) in [
+            ("snappy", ParquetCompression::Snappy),
+            ("gzip", ParquetCompression::Gzip),
+        ] {
+            let path = temp_parquet_path(label);
+            write_text_parquet_with_compression(&path, "content", &rows, compression).unwrap();
+            assert_eq!(
+                ParquetStream::column_names(&path).unwrap(),
+                vec!["content".to_owned()]
+            );
+            assert_eq!(
+                read_parquet_documents(&path, Some("content")).unwrap(),
+                expected
+            );
+            assert_eq!(read_parquet_documents(&path, None).unwrap(), expected);
+            let records: Vec<TextRecord> = ParquetStream::open(&path, "content")
+                .unwrap()
+                .collect::<DataResult<Vec<_>>>()
+                .unwrap();
+            assert_eq!(records.len(), rows.len());
+            assert_eq!(records[2].text, rows[2]);
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn corrupt_compressed_pages_return_errors_not_panics() {
+        let rows = [
+            "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+            "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+            "cccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccccc",
+        ];
+        for (label, compression) in [
+            ("corrupt_snappy", ParquetCompression::Snappy),
+            ("corrupt_gzip", ParquetCompression::Gzip),
+        ] {
+            let path = temp_parquet_path(label);
+            write_text_parquet_with_compression(&path, "text", &rows, compression).unwrap();
+
+            {
+                let footer = read_parquet_footer(&path).unwrap();
+                let chunk = &footer.metadata.row_groups[0][0];
+                let start = usize::try_from(chunk.data_page_offset).unwrap();
+                let raw = fs::read(&path).unwrap();
+                let source = path.display().to_string();
+                let mut reader = CompactReader::new(&raw[start..], &source);
+                let _ = parse_page_header(&mut reader).unwrap();
+                let payload_start = start + reader.pos;
+                let mut corrupted = raw;
+                corrupted[payload_start] ^= 0xFF;
+                fs::write(&path, corrupted).unwrap();
+            }
+
+            let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("Snappy") || message.contains("GZIP"),
+                "{message}"
+            );
+            let _ = fs::remove_file(&path);
+        }
+    }
+
+    #[test]
+    fn compressed_page_size_mismatch_and_gzip_bomb_are_rejected() {
+        // GZIP payload that expands to 1 MiB but header claims only 16 bytes.
+        let bomb = vec![b'a'; 1024 * 1024];
+        let compressed = compress_page("gzip-bomb", ParquetCompression::Gzip, &bomb).unwrap();
+        assert!(compressed.len() < 4096);
+        let compressed_len = i32::try_from(compressed.len()).unwrap();
+
+        let path = temp_parquet_path("gzip_bomb");
+        write_custom_page_parquet(
+            &path,
+            "text",
+            1,
+            CODEC_GZIP,
+            16,
+            compressed_len,
+            &compressed,
+        );
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("decompressed to"), "{message}");
+        assert!(message.contains("expected 16 bytes"), "{message}");
+        let _ = fs::remove_file(&path);
+
+        // Header uncompressed size above the bounded memory limit is rejected up front.
+        let path = temp_parquet_path("gzip_oversize");
+        write_custom_page_parquet(
+            &path,
+            "text",
+            1,
+            CODEC_GZIP,
+            i32::MAX,
+            compressed_len,
+            &compressed,
+        );
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("exceeds maximum allowed"), "{message}");
+        let _ = fs::remove_file(&path);
+
+        // Snappy payload whose declared/expected sizes disagree is rejected.
+        let payload = plain_byte_array_payload(&["hello world"]);
+        let snappy =
+            compress_page("snappy-mismatch", ParquetCompression::Snappy, &payload).unwrap();
+        let err = decompress_page(CODEC_SNAPPY, &snappy, payload.len() + 1).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("expected"), "{message}");
+        assert!(message.contains("bytes"), "{message}");
+
+        // Truncated/empty compressed payloads produce structured errors.
+        let err = decompress_page(CODEC_GZIP, &compressed[..compressed.len() / 2], bomb.len())
+            .unwrap_err();
+        assert!(err.to_string().contains("GZIP"), "{err}");
+        let err = decompress_page(CODEC_SNAPPY, &snappy[..1], payload.len()).unwrap_err();
+        assert!(err.to_string().contains("Snappy"), "{err}");
+    }
+
+    #[test]
+    fn unsupported_parquet_compression_codec_is_rejected() {
+        let payload = plain_byte_array_payload(&["hello"]);
+        let payload_len = i32::try_from(payload.len()).unwrap();
+        let path = temp_parquet_path("unsupported_codec");
+        write_custom_page_parquet(
+            &path,
+            "text",
+            1,
+            /* ZSTD */ 6,
+            payload_len,
+            payload_len,
+            &payload,
+        );
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("unsupported Parquet compression codec 6"),
+            "{message}"
+        );
+        assert!(
+            message.contains("expected UNCOMPRESSED, SNAPPY, or GZIP"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        let err = decompress_page(6, &payload, payload.len()).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("unsupported Parquet compression codec 6")
+        );
     }
 }
