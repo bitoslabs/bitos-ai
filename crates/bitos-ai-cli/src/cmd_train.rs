@@ -55,15 +55,16 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
     println!("Model parameters: {}", model.num_parameters());
 
     if let Some(rank) = args.lora_rank {
+        let alpha = args.lora_alpha.unwrap_or((rank as f32) * 2.0);
         let mut lora =
-            LoraModel::new(&model, rank).context("failed to initialize LoRA adapters")?;
+            LoraModel::new(&model, rank, alpha).context("failed to initialize LoRA adapters")?;
         let trainable_params: usize = lora
             .trainable_parameters()
             .iter()
             .map(|param| param.data().numel())
             .sum();
         println!(
-            "LoRA rank={rank}, trainable params={trainable_params}, frozen base params={}",
+            "LoRA rank={rank}, alpha={alpha}, trainable params={trainable_params}, frozen base params={}",
             model.num_parameters()
         );
 
@@ -165,6 +166,22 @@ fn validate_train_args(args: &TrainArgs) -> Result<()> {
         }
         if args.adapter_id.trim().is_empty() {
             bail!("--adapter-id must not be empty when --adapter-out is used");
+        }
+    }
+    if let Some(alpha) = args.lora_alpha {
+        if !alpha.is_finite() || alpha <= 0.0 {
+            bail!("--lora-alpha must be finite and greater than 0, got {alpha}");
+        }
+        if args.lora_rank.is_none() {
+            bail!("--lora-alpha requires --lora-rank");
+        }
+    }
+    if let Some(inner_steps) = args.diloco_inner_steps {
+        if inner_steps == 0 {
+            bail!("--diloco-inner-steps must be greater than 0");
+        }
+        if !args.diloco {
+            bail!("--diloco-inner-steps requires --diloco");
         }
     }
     if let Some(rank) = args.lora_rank {
@@ -649,14 +666,14 @@ fn train_diloco(
     }
 
     let config = DilocoConfig {
-        inner_steps: args.max_steps,
+        inner_steps: args.diloco_inner_steps.unwrap_or(args.max_steps),
         seq_len,
         batch_size: 1,
         inner_adamw: adamw_config(args.lr),
         outer_lr: 0.7,
         outer_momentum: 0.9,
         outer_nesterov: true,
-        codec: ActivationCodec::F16,
+        codec: args.diloco_codec.as_activation_codec(),
     };
     config.validate().context("invalid DiLoCo configuration")?;
 
@@ -716,15 +733,16 @@ struct LoraModel<'a> {
     base: &'a TransformerLM,
     adapters: Vec<LoraLayerAdapters>,
     rank: usize,
+    alpha: f32,
     scaling: f32,
 }
 
 impl<'a> LoraModel<'a> {
-    fn new(base: &'a TransformerLM, rank: usize) -> Result<Self> {
+    fn new(base: &'a TransformerLM, rank: usize, alpha: f32) -> Result<Self> {
         let defaults = LoraConfig::default();
         let config = LoraConfig {
             rank,
-            alpha: (rank as f32) * 2.0,
+            alpha,
             target_modules: defaults.target_modules,
         };
         config.validate().context("invalid LoRA configuration")?;
@@ -757,6 +775,7 @@ impl<'a> LoraModel<'a> {
             base,
             adapters,
             rank,
+            alpha,
             scaling,
         })
     }
@@ -911,8 +930,7 @@ impl<'a> LoraModel<'a> {
     /// chosen so that `LoraAdapter::scaling()` equals this model's scaling. `base_model`
     /// is left `None` so adapters can be merged across matching architectures/presets.
     fn to_lora_adapter(&self, id: String) -> Result<LoraAdapter> {
-        let alpha = self.scaling * (self.rank as f32);
-        let mut adapter = LoraAdapter::new(id, None, self.rank, alpha)
+        let mut adapter = LoraAdapter::new(id, None, self.rank, self.alpha)
             .context("failed to initialize exported LoRA adapter")?;
         for (layer_idx, adapters) in self.adapters.iter().enumerate() {
             let attn = &adapters.attn;
@@ -1357,7 +1375,7 @@ mod tests {
     use bitos_ai_net::p2p::{LinearMergeConfig, merge_linear};
 
     use super::*;
-    use crate::cli::{LoraMergeArgs, LoraMergeMethodArg};
+    use crate::cli::{ActivationCodecArg, LoraMergeArgs, LoraMergeMethodArg};
 
     fn tiny_config() -> ModelConfig {
         let tokenizer = ByteLevelTokenizer::new();
@@ -1381,8 +1399,11 @@ mod tests {
             preset: PresetArg::Nano,
             data: None,
             lora_rank: None,
+            lora_alpha: None,
             resume: None,
             diloco: false,
+            diloco_inner_steps: None,
+            diloco_codec: ActivationCodecArg::F16,
             max_steps: 2,
             lr: 1e-2,
             output: None,
@@ -1532,6 +1553,7 @@ mod tests {
         let summary = train_diloco(&mut model, &args, &tokens).unwrap();
 
         assert!(summary.local_final_loss.is_finite());
+        assert_eq!(summary.local_steps, 2);
         assert!(summary.pseudo_grad_norm.is_finite());
         assert!(summary.compressed_bytes > 0);
         assert!(summary.round.mean_pseudo_grad_norm.is_finite());
@@ -1542,6 +1564,47 @@ mod tests {
         assert_ne!(
             before, after,
             "DiLoCo outer round should update model weights"
+        );
+    }
+
+    #[test]
+    fn diloco_respects_inner_steps_and_codec_sizes() {
+        let cfg = tiny_config();
+        let tokenizer = ByteLevelTokenizer::new();
+        let tokens = synthetic_tokens(&tokenizer, cfg.vocab_size, SYNTHETIC_TOKEN_MIN_LEN).unwrap();
+
+        let mut inner_args = base_args(TrainStageArg::Pretrain);
+        inner_args.diloco = true;
+        inner_args.max_steps = 5;
+        inner_args.diloco_inner_steps = Some(3);
+        inner_args.lr = 1e-2;
+        let mut model = TransformerLM::new(cfg.clone(), 42).unwrap();
+        let summary = train_diloco(&mut model, &inner_args, &tokens).unwrap();
+        assert_eq!(summary.local_steps, 3);
+        assert!(summary.local_final_loss.is_finite());
+        assert!(summary.compressed_bytes > 0);
+        assert!(summary.round.outer_update_norm.is_finite());
+
+        let mut bytes_by_codec = Vec::new();
+        for codec in [
+            ActivationCodecArg::F32,
+            ActivationCodecArg::F16,
+            ActivationCodecArg::Int8,
+        ] {
+            let mut args = base_args(TrainStageArg::Pretrain);
+            args.diloco = true;
+            args.max_steps = 2;
+            args.lr = 1e-2;
+            args.diloco_codec = codec;
+            let mut model = TransformerLM::new(cfg.clone(), 42).unwrap();
+            let summary = train_diloco(&mut model, &args, &tokens).unwrap();
+            assert_eq!(summary.local_steps, 2);
+            assert!(summary.local_final_loss.is_finite());
+            bytes_by_codec.push((codec, summary.compressed_bytes));
+        }
+        assert!(
+            bytes_by_codec[0].1 > bytes_by_codec[1].1 && bytes_by_codec[1].1 > bytes_by_codec[2].1,
+            "expected F32 > F16 > Int8 compressed sizes, got {bytes_by_codec:?}"
         );
     }
 
@@ -1575,7 +1638,7 @@ mod tests {
         let original_emb = base.tok_embeddings.weight.data().to_vec_f32().unwrap();
         let base_params = base.num_parameters();
 
-        let mut lora = LoraModel::new(&base, 2).unwrap();
+        let mut lora = LoraModel::new(&base, 2, 4.0).unwrap();
         let trainable_params: usize = lora
             .trainable_parameters()
             .iter()
@@ -1700,7 +1763,7 @@ mod tests {
             },
         ];
 
-        let mut lora = LoraModel::new(&model, 2).unwrap();
+        let mut lora = LoraModel::new(&model, 2, 4.0).unwrap();
         let mut args = base_args(TrainStageArg::Sft);
         args.lora_rank = Some(2);
         args.max_steps = 3;
@@ -1709,13 +1772,13 @@ mod tests {
         assert_eq!(losses.len(), 3);
         assert!(losses.iter().all(|loss| loss.is_finite()));
 
-        assert!(LoraModel::new(&model, 0).is_err());
+        assert!(LoraModel::new(&model, 0, 4.0).is_err());
 
         let bad_sample = vec![SftSample {
             input_ids: vec![1, 2],
             targets: vec![2],
         }];
-        let mut bad_lora = LoraModel::new(&model, 2).unwrap();
+        let mut bad_lora = LoraModel::new(&model, 2, 4.0).unwrap();
         assert!(train_lora_sft(&mut bad_lora, &args, &bad_sample).is_err());
 
         let mut invalid = base_args(TrainStageArg::Pretrain);
@@ -1738,7 +1801,7 @@ mod tests {
     fn lora_adapter_export_names_modules_matches_scaling_and_writes_btla() {
         let cfg = lora_test_config();
         let base = TransformerLM::new(cfg.clone(), 42).unwrap();
-        let mut lora = LoraModel::new(&base, 2).unwrap();
+        let mut lora = LoraModel::new(&base, 2, 4.0).unwrap();
         let tokens: Vec<usize> = (0..48).map(|i| (i % 31) + 1).collect();
         let mut args = base_args(TrainStageArg::Pretrain);
         args.lora_rank = Some(2);
@@ -1828,6 +1891,53 @@ mod tests {
         let _ = fs::remove_dir_all(&out_dir);
     }
 
+    #[test]
+    fn lora_custom_alpha_controls_scaling_and_exported_adapter() {
+        let cfg = lora_test_config();
+        let base = TransformerLM::new(cfg.clone(), 42).unwrap();
+        let mut lora = LoraModel::new(&base, 2, 8.0).unwrap();
+        assert!((lora.alpha - 8.0).abs() < 1e-6);
+        assert!((lora.scaling - 4.0).abs() < 1e-6);
+
+        let tokens: Vec<usize> = (0..48).map(|i| (i % 31) + 1).collect();
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.lora_rank = Some(2);
+        args.lora_alpha = Some(8.0);
+        args.max_steps = 5;
+        args.lr = 1e-2;
+        train_lora_pretrain(&mut lora, &args, &tokens, cfg.max_seq_len).unwrap();
+
+        let adapter = lora.to_lora_adapter("custom-alpha".to_owned()).unwrap();
+        assert_eq!(adapter.rank, 2);
+        assert!((adapter.alpha - 8.0).abs() < 1e-6);
+        assert!((adapter.scaling() - 4.0).abs() < 1e-6);
+
+        // Merged weights must use alpha / rank = 4.0, not the default 2.0 scaling.
+        let mut merged = base.clone();
+        lora.merge_into_model(&mut merged).unwrap();
+        let merged_q = merged.layers[0]
+            .attn
+            .q_proj
+            .weight
+            .data()
+            .to_vec_f32()
+            .unwrap();
+        let expected_scaled = merge_lora_weight(&lora.adapters[0].attn.q, 4.0)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        let default_scaled = merge_lora_weight(&lora.adapters[0].attn.q, 2.0)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        assert_eq!(merged_q, expected_scaled);
+        assert_ne!(merged_q, default_scaled);
+
+        assert!(LoraModel::new(&base, 2, 0.0).is_err());
+        assert!(LoraModel::new(&base, 2, -4.0).is_err());
+        assert!(LoraModel::new(&base, 2, f32::NAN).is_err());
+    }
+
     fn manual_weight_before(base: &TransformerLM, layer_idx: usize, proj: &str) -> Tensor {
         let attn = &base.layers[layer_idx].attn;
         let weight = match proj {
@@ -1881,11 +1991,71 @@ mod tests {
     }
 
     #[test]
+    fn train_validates_lora_alpha_and_diloco_overrides() {
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.lora_rank = Some(2);
+        args.lora_alpha = Some(8.0);
+        assert!(validate_train_args(&args).is_ok());
+
+        for bad_alpha in [0.0_f32, -1.0, f32::NAN, f32::INFINITY] {
+            let mut invalid = base_args(TrainStageArg::Pretrain);
+            invalid.lora_rank = Some(2);
+            invalid.lora_alpha = Some(bad_alpha);
+            let err = validate_train_args(&invalid).unwrap_err();
+            assert!(
+                format!("{err:#}").contains("--lora-alpha"),
+                "expected --lora-alpha error for {bad_alpha}: {err:#}"
+            );
+        }
+
+        let mut alpha_without_rank = base_args(TrainStageArg::Pretrain);
+        alpha_without_rank.lora_alpha = Some(8.0);
+        let err = validate_train_args(&alpha_without_rank).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--lora-alpha requires --lora-rank"),
+            "{err:#}"
+        );
+
+        let mut diloco = base_args(TrainStageArg::Pretrain);
+        diloco.diloco = true;
+        diloco.diloco_inner_steps = Some(3);
+        assert!(validate_train_args(&diloco).is_ok());
+
+        let mut zero_inner = base_args(TrainStageArg::Pretrain);
+        zero_inner.diloco = true;
+        zero_inner.diloco_inner_steps = Some(0);
+        let err = validate_train_args(&zero_inner).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--diloco-inner-steps must be greater than 0"),
+            "{err:#}"
+        );
+
+        let mut inner_without_diloco = base_args(TrainStageArg::Pretrain);
+        inner_without_diloco.diloco_inner_steps = Some(3);
+        let err = validate_train_args(&inner_without_diloco).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--diloco-inner-steps requires --diloco"),
+            "{err:#}"
+        );
+
+        for codec in [
+            ActivationCodecArg::F32,
+            ActivationCodecArg::F16,
+            ActivationCodecArg::Int8,
+        ] {
+            let mut codec_args = base_args(TrainStageArg::Pretrain);
+            codec_args.diloco = true;
+            codec_args.diloco_codec = codec;
+            assert!(validate_train_args(&codec_args).is_ok());
+        }
+    }
+
+    #[test]
     #[allow(clippy::too_many_lines)]
     fn trained_lora_adapter_roundtrips_through_lora_merge_cli() {
         let cfg = lora_test_config();
         let base = TransformerLM::new(cfg.clone(), 42).unwrap();
-        let mut lora = LoraModel::new(&base, 2).unwrap();
+        let mut lora = LoraModel::new(&base, 2, 4.0).unwrap();
         let tokens: Vec<usize> = (0..48).map(|i| (i % 31) + 1).collect();
         let mut args = base_args(TrainStageArg::Pretrain);
         args.lora_rank = Some(2);

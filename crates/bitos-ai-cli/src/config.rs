@@ -16,8 +16,8 @@ use clap::parser::ValueSource;
 use serde::Deserialize;
 
 use crate::cli::{
-    AgentArgs, ChatArgs, Cli, Commands, DataAction, NostrAction, PresetArg, ServeArgs, TrainArgs,
-    TrainStageArg, WorkerArgs,
+    ActivationCodecArg, AgentArgs, ChatArgs, Cli, Commands, DataAction, NostrAction, PresetArg,
+    ServeArgs, TrainArgs, TrainStageArg, WorkerArgs,
 };
 
 const MAX_RATE_LIMIT_RPM: u32 = 1_000_000;
@@ -391,11 +391,24 @@ impl AppConfig {
         if self.lora.enabled && !is_explicit(sub, "lora_rank") {
             args.lora_rank = Some(self.lora.rank);
         }
+        if self.lora.enabled && !is_explicit(sub, "lora_alpha") {
+            args.lora_alpha = Some(self.lora.alpha);
+        }
         if !is_explicit(sub, "max_steps") {
             args.max_steps = self.training.max_steps;
         }
         if !is_explicit(sub, "lr") {
             args.lr = self.training.learning_rate;
+        }
+        if args.diloco {
+            if !is_explicit(sub, "diloco_inner_steps") {
+                args.diloco_inner_steps = Some(self.network.p2p.diloco_inner_steps);
+            }
+            if !is_explicit(sub, "diloco_codec") {
+                args.diloco_codec =
+                    ActivationCodecArg::from_config_str(&self.network.p2p.activation_compression)
+                        .map_err(anyhow::Error::msg)?;
+            }
         }
         Ok(())
     }
@@ -1189,6 +1202,100 @@ mod tests {
             panic!("expected train subcommand");
         };
         assert_eq!(args.lora_rank, None);
+        assert_eq!(args.lora_alpha, None);
+    }
+
+    #[test]
+    fn apply_defaults_fills_train_lora_alpha_from_config() {
+        let mut cfg = custom_config();
+        cfg.lora.alpha = 64.0;
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.lora_rank, Some(8));
+        assert!(
+            args.lora_alpha
+                .is_some_and(|alpha| (alpha - 64.0).abs() < 1e-6),
+            "lora_alpha={:?}",
+            args.lora_alpha
+        );
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train", "--lora-alpha", "12.5"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.lora_rank, Some(8));
+        assert!(
+            args.lora_alpha
+                .is_some_and(|alpha| (alpha - 12.5).abs() < 1e-6),
+            "lora_alpha={:?}",
+            args.lora_alpha
+        );
+    }
+
+    #[test]
+    fn apply_defaults_fills_train_diloco_from_config() {
+        let mut cfg = custom_config();
+        cfg.network.p2p = P2pConfig {
+            diloco_inner_steps: 12,
+            activation_compression: "int8".to_owned(),
+            ..P2pConfig::default()
+        };
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train", "--diloco"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.diloco_inner_steps, Some(12));
+        assert_eq!(args.diloco_codec, ActivationCodecArg::Int8);
+
+        // Config DiLoCo defaults are only applied when `--diloco` is active.
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.diloco_inner_steps, None);
+        assert_eq!(args.diloco_codec, ActivationCodecArg::F16);
+
+        // Explicit flags win over config.
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "train",
+            "--diloco",
+            "--diloco-inner-steps",
+            "5",
+            "--diloco-codec",
+            "f32",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.diloco_inner_steps, Some(5));
+        assert_eq!(args.diloco_codec, ActivationCodecArg::F32);
+
+        // Explicit inner steps without `--diloco` remain set so validation rejects them.
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train", "--diloco-inner-steps", "5"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.diloco_inner_steps, Some(5));
+        assert_eq!(args.diloco_codec, ActivationCodecArg::F16);
+
+        cfg.network.p2p.activation_compression = "none".to_owned();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train", "--diloco"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.diloco_codec, ActivationCodecArg::F32);
     }
 
     #[test]

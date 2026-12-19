@@ -15,8 +15,11 @@
 //! - Supports `UNCOMPRESSED`, `SNAPPY`, and `GZIP` page codecs.
 //! - Supports `PLAIN`, `PLAIN_DICTIONARY`, and `RLE_DICTIONARY` data page encodings, with
 //!   `PLAIN`-encoded dictionary pages. Other encodings return structured errors.
-//! - `DataPageHeaderV2` pages are rejected with a structured error; only legacy V1 data
-//!   pages are supported.
+//! - Supports both legacy V1 data pages and V2 (`DataPageHeaderV2`) data pages. V2 pages
+//!   follow the spec layout: uncompressed, unprefixed repetition/definition level
+//!   sections followed by an independently compressed values section (compressed only
+//!   when `is_compressed` is true and the column codec is not `UNCOMPRESSED`). Flat
+//!   schemas only (`repetition_levels_byte_length == 0`).
 
 use std::collections::HashMap;
 use std::fs::{self, File};
@@ -245,6 +248,39 @@ struct ColumnChunkMeta {
     total_compressed_size: i64,
 }
 
+#[derive(Debug)]
+struct DataPageV2Meta {
+    num_values: i32,
+    num_nulls: i32,
+    num_rows: i32,
+    encoding: i32,
+    definition_levels_byte_length: i32,
+    repetition_levels_byte_length: i32,
+    /// `DataPageHeaderV2.is_compressed` defaults to `true` when omitted.
+    is_compressed: bool,
+}
+
+impl Default for DataPageV2Meta {
+    fn default() -> Self {
+        Self {
+            num_values: 0,
+            num_nulls: 0,
+            num_rows: 0,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 0,
+            is_compressed: true,
+        }
+    }
+}
+
+struct V2PageLayout {
+    num_values: usize,
+    num_nulls: usize,
+    def_len: usize,
+    expected_values_len: usize,
+}
+
 #[derive(Debug, Default)]
 struct DataPageMeta {
     page_type: i32,
@@ -253,6 +289,7 @@ struct DataPageMeta {
     num_values: i32,
     encoding: i32,
     definition_level_encoding: Option<i32>,
+    v2: Option<DataPageV2Meta>,
 }
 
 fn parse_schema_element(r: &mut CompactReader<'_>) -> DataResult<SchemaElement> {
@@ -377,6 +414,25 @@ fn parse_dictionary_page_header(r: &mut CompactReader<'_>) -> DataResult<(i32, i
     Ok((num_values, encoding))
 }
 
+fn parse_data_page_v2_header(r: &mut CompactReader<'_>) -> DataResult<DataPageV2Meta> {
+    let mut v2 = DataPageV2Meta::default();
+    let mut last_id = 0i16;
+    while let Some((fid, ft)) = r.read_field_header(&mut last_id)? {
+        match (fid, ft) {
+            (1, CT_I32) => v2.num_values = r.read_i32()?,
+            (2, CT_I32) => v2.num_nulls = r.read_i32()?,
+            (3, CT_I32) => v2.num_rows = r.read_i32()?,
+            (4, CT_I32) => v2.encoding = r.read_i32()?,
+            (5, CT_I32) => v2.definition_levels_byte_length = r.read_i32()?,
+            (6, CT_I32) => v2.repetition_levels_byte_length = r.read_i32()?,
+            (7, CT_BOOL_TRUE) => v2.is_compressed = true,
+            (7, CT_BOOL_FALSE) => v2.is_compressed = false,
+            _ => r.skip_value(ft)?,
+        }
+    }
+    Ok(v2)
+}
+
 fn parse_page_header(r: &mut CompactReader<'_>) -> DataResult<DataPageMeta> {
     let mut page = DataPageMeta::default();
     let mut last_id = 0i16;
@@ -395,6 +451,12 @@ fn parse_page_header(r: &mut CompactReader<'_>) -> DataResult<DataPageMeta> {
                 let (nv, enc) = parse_dictionary_page_header(r)?;
                 page.num_values = nv;
                 page.encoding = enc;
+            }
+            (8, CT_STRUCT) => {
+                let v2 = parse_data_page_v2_header(r)?;
+                page.num_values = v2.num_values;
+                page.encoding = v2.encoding;
+                page.v2 = Some(v2);
             }
             _ => r.skip_value(ft)?,
         }
@@ -1192,6 +1254,267 @@ impl ParquetStream {
         map_dictionary_indices(&indices, dict, encoding).map_err(|err| self.map_page_error(err))
     }
 
+    fn v2_field_len(&self, value: i32, field: &str) -> DataResult<usize> {
+        if value < 0 {
+            return Err(self.source_error(format!(
+                "invalid negative Parquet DataPageV2 {field} {value}"
+            )));
+        }
+        usize::try_from(value)
+            .map_err(|_| self.source_error(format!("invalid Parquet DataPageV2 {field} {value}")))
+    }
+
+    fn parse_v2_page_layout(
+        &self,
+        page: &DataPageMeta,
+        v2: &DataPageV2Meta,
+        compressed_payload: &[u8],
+    ) -> DataResult<V2PageLayout> {
+        let num_values = self.v2_field_len(v2.num_values, "num_values")?;
+        if v2.num_nulls < 0 || v2.num_nulls > v2.num_values {
+            return Err(self.source_error(format!(
+                "invalid Parquet DataPageV2 num_nulls {} for num_values {}",
+                v2.num_nulls, v2.num_values
+            )));
+        }
+        let num_nulls = usize::try_from(v2.num_nulls).map_err(|_| {
+            self.source_error(format!(
+                "invalid Parquet DataPageV2 num_nulls {}",
+                v2.num_nulls
+            ))
+        })?;
+        if v2.num_rows < 0 {
+            return Err(self.source_error(format!(
+                "invalid negative Parquet DataPageV2 num_rows {}",
+                v2.num_rows
+            )));
+        }
+        let rep_len = self.v2_field_len(
+            v2.repetition_levels_byte_length,
+            "repetition_levels_byte_length",
+        )?;
+        if rep_len != 0 {
+            return Err(self.source_error(format!(
+                "unsupported Parquet DataPageV2 repetition levels ({rep_len} bytes): only flat schemas with max repetition level 0 are supported"
+            )));
+        }
+        let def_len = self.v2_field_len(
+            v2.definition_levels_byte_length,
+            "definition_levels_byte_length",
+        )?;
+        let compressed_len = usize::try_from(page.compressed_size).map_err(|_| {
+            self.source_error(format!(
+                "invalid negative Parquet page compressed size {}",
+                page.compressed_size
+            ))
+        })?;
+        let uncompressed_len = usize::try_from(page.uncompressed_size).map_err(|_| {
+            self.source_error(format!(
+                "invalid negative Parquet page uncompressed size {}",
+                page.uncompressed_size
+            ))
+        })?;
+        if compressed_payload.len() != compressed_len {
+            return Err(self.source_error(format!(
+                "Parquet DataPageV2 compressed payload is {} bytes, header declares {compressed_len} bytes",
+                compressed_payload.len()
+            )));
+        }
+        let level_len = rep_len.checked_add(def_len).ok_or_else(|| {
+            self.source_error("Parquet DataPageV2 repetition/definition level size overflow")
+        })?;
+        if level_len > compressed_len {
+            return Err(self.source_error(format!(
+                "Parquet DataPageV2 repetition/definition level bytes ({level_len}) exceed compressed page size ({compressed_len})"
+            )));
+        }
+        let expected_values_len = uncompressed_len.checked_sub(level_len).ok_or_else(|| {
+            self.source_error(format!(
+                "Parquet DataPageV2 uncompressed page size {uncompressed_len} is smaller than level bytes {level_len}"
+            ))
+        })?;
+        if expected_values_len > MAX_PAGE_UNCOMPRESSED_BYTES {
+            return Err(self.source_error(format!(
+                "Parquet DataPageV2 uncompressed values size {expected_values_len} exceeds maximum allowed {MAX_PAGE_UNCOMPRESSED_BYTES} bytes"
+            )));
+        }
+        Ok(V2PageLayout {
+            num_values,
+            num_nulls,
+            def_len,
+            expected_values_len,
+        })
+    }
+
+    fn decode_v2_non_null_count(
+        &self,
+        num_values: usize,
+        num_nulls: usize,
+        def_bytes: &[u8],
+    ) -> DataResult<usize> {
+        let non_null_count = if self.max_definition_level == 0 {
+            if !def_bytes.is_empty() {
+                return Err(self.source_error(format!(
+                    "invalid Parquet DataPageV2 definition_levels_byte_length {} for required column (expected 0)",
+                    def_bytes.len()
+                )));
+            }
+            num_values
+        } else {
+            if def_bytes.is_empty() && num_values > 0 {
+                return Err(self.source_error(
+                    "Parquet DataPageV2 optional column is missing definition levels",
+                ));
+            }
+            let bit_width = level_bit_width(self.max_definition_level);
+            let (levels, consumed) =
+                decode_rle_bitpacked_hybrid_with_len(def_bytes, bit_width, num_values)
+                    .map_err(|err| self.map_page_error(err))?;
+            if consumed != def_bytes.len() {
+                return Err(self.source_error(format!(
+                    "trailing {} bytes in Parquet DataPageV2 definition levels",
+                    def_bytes.len() - consumed
+                )));
+            }
+            let max_level_u32 = u32::try_from(self.max_definition_level)
+                .map_err(|_| self.source_error("Parquet max definition level exceeds u32::MAX"))?;
+            for (index, &level) in levels.iter().enumerate() {
+                if level > max_level_u32 {
+                    return Err(self.source_error(format!(
+                        "Parquet DataPageV2 definition level {level} at index {index} exceeds max definition level {}",
+                        self.max_definition_level
+                    )));
+                }
+            }
+            levels
+                .iter()
+                .filter(|&&level| level == max_level_u32)
+                .count()
+        };
+        let expected_non_null = num_values.checked_sub(num_nulls).ok_or_else(|| {
+            self.source_error(format!(
+                "Parquet DataPageV2 num_nulls {num_nulls} exceeds num_values {num_values}"
+            ))
+        })?;
+        if non_null_count != expected_non_null {
+            return Err(self.source_error(format!(
+                "Parquet DataPageV2 non-null count {non_null_count} does not match num_values - num_nulls ({expected_non_null}; num_values={num_values}, num_nulls={num_nulls})"
+            )));
+        }
+        Ok(non_null_count)
+    }
+
+    fn decode_v2_values(
+        &self,
+        encoding: i32,
+        values_payload: &[u8],
+        non_null_count: usize,
+        dictionary: Option<&[String]>,
+    ) -> DataResult<Vec<String>> {
+        if encoding == ENCODING_PLAIN {
+            let (values, consumed) = decode_plain_byte_arrays(values_payload, non_null_count)
+                .map_err(|err| self.map_page_error(err))?;
+            if consumed != values_payload.len() {
+                return Err(self.source_error(format!(
+                    "trailing {} bytes in Parquet DataPageV2 data page values payload",
+                    values_payload.len() - consumed
+                )));
+            }
+            return Ok(values);
+        }
+        if non_null_count == 0 {
+            return Ok(Vec::new());
+        }
+        let Some(dict) = dictionary else {
+            return Err(self.source_error(format!(
+                "dictionary-encoded Parquet DataPageV2 data page (encoding {encoding}) requires a dictionary page"
+            )));
+        };
+        if dict.is_empty() {
+            return Err(self.source_error(format!(
+                "dictionary-encoded Parquet DataPageV2 data page has {non_null_count} values but dictionary is empty"
+            )));
+        }
+        let indices = decode_rle_bitpacked_indices(values_payload, non_null_count)
+            .map_err(|err| self.map_page_error(err))?;
+        map_dictionary_indices(&indices, dict, encoding).map_err(|err| self.map_page_error(err))
+    }
+
+    fn decode_data_page_v2_rows(
+        &self,
+        page: &DataPageMeta,
+        codec: i32,
+        compressed_payload: &[u8],
+        dictionary: Option<&[String]>,
+    ) -> DataResult<Vec<String>> {
+        let v2 = page.v2.as_ref().ok_or_else(|| {
+            self.source_error(
+                "Parquet DataPageV2 page is missing DataPageHeaderV2 metadata (PageHeader field 8)",
+            )
+        })?;
+        let encoding = v2.encoding;
+        if !matches!(
+            encoding,
+            ENCODING_PLAIN | ENCODING_PLAIN_DICTIONARY | ENCODING_RLE_DICTIONARY
+        ) {
+            return Err(self.map_page_error(unsupported_page_encoding_error(encoding)));
+        }
+        let layout = self.parse_v2_page_layout(page, v2, compressed_payload)?;
+        let def_bytes = &compressed_payload[..layout.def_len];
+        let non_null_count =
+            self.decode_v2_non_null_count(layout.num_values, layout.num_nulls, def_bytes)?;
+        let values_compressed = &compressed_payload[layout.def_len..];
+        let decompressed_values = if v2.is_compressed && codec != CODEC_UNCOMPRESSED {
+            Some(
+                decompress_page(codec, values_compressed, layout.expected_values_len)
+                    .map_err(|err| self.map_page_error(err))?,
+            )
+        } else {
+            None
+        };
+        let values_payload: &[u8] = if let Some(payload) = decompressed_values.as_deref() {
+            payload
+        } else {
+            if values_compressed.len() != layout.expected_values_len {
+                return Err(self.source_error(format!(
+                    "Parquet DataPageV2 values payload is {} bytes, expected {} bytes",
+                    values_compressed.len(),
+                    layout.expected_values_len
+                )));
+            }
+            values_compressed
+        };
+        self.decode_v2_values(encoding, values_payload, non_null_count, dictionary)
+    }
+
+    fn decode_loaded_page_rows(
+        &self,
+        page: &DataPageMeta,
+        codec: i32,
+        compressed_payload: &[u8],
+        uncompressed_len: usize,
+        dictionary: Option<&[String]>,
+    ) -> DataResult<Vec<String>> {
+        if page.page_type == PAGE_TYPE_DATA_PAGE_V2 {
+            return self.decode_data_page_v2_rows(page, codec, compressed_payload, dictionary);
+        }
+        let payload = decompress_page(codec, compressed_payload, uncompressed_len)
+            .map_err(|err| self.map_page_error(err))?;
+        let page_value_count = usize::try_from(page.num_values).map_err(|_| {
+            self.source_error(format!(
+                "invalid Parquet data page num_values {}",
+                page.num_values
+            ))
+        })?;
+        self.decode_data_page_rows(
+            page.encoding,
+            page_value_count,
+            page.definition_level_encoding,
+            &payload,
+            dictionary,
+        )
+    }
+
     fn read_chunk_bytes(&mut self, start: i64, len: i64) -> DataResult<Vec<u8>> {
         if start < 0 || len < 0 {
             return Err(self.source_error(format!(
@@ -1275,12 +1598,8 @@ impl ParquetStream {
                     continue;
                 }
 
-                if page.page_type == PAGE_TYPE_DATA_PAGE_V2 {
-                    return Err(self.source_error(
-                        "unsupported Parquet DataPageV2 page (only legacy V1 data pages are supported)",
-                    ));
-                }
-                if page.page_type != PAGE_TYPE_DATA_PAGE {
+                if page.page_type != PAGE_TYPE_DATA_PAGE && page.page_type != PAGE_TYPE_DATA_PAGE_V2
+                {
                     let _ = reader.read_bytes(compressed_len)?;
                     continue;
                 }
@@ -1291,19 +1610,17 @@ impl ParquetStream {
                     )));
                 }
                 let compressed_payload = reader.read_bytes(compressed_len)?;
-                let payload = decompress_page(codec, compressed_payload, uncompressed_len)
-                    .map_err(|err| self.map_page_error(err))?;
                 let page_value_count = usize::try_from(page.num_values).map_err(|_| {
                     self.source_error(format!(
                         "invalid Parquet data page num_values {}",
                         page.num_values
                     ))
                 })?;
-                let rows = self.decode_data_page_rows(
-                    page.encoding,
-                    page_value_count,
-                    page.definition_level_encoding,
-                    &payload,
+                let rows = self.decode_loaded_page_rows(
+                    &page,
+                    codec,
+                    compressed_payload,
+                    uncompressed_len,
                     dictionary.as_deref(),
                 )?;
                 self.buffered_rows.extend(rows);
@@ -1605,6 +1922,46 @@ fn encode_dictionary_page_header(
         page_hdr.write_i32(num_values);
         page_hdr.write_field_header(2, &mut d_last, CT_I32);
         page_hdr.write_i32(encoding);
+        page_hdr.write_stop();
+    }
+    page_hdr.write_stop();
+    page_hdr.buf
+}
+
+fn encode_data_page_v2_header(
+    uncompressed_len: i32,
+    compressed_len: i32,
+    v2: &DataPageV2Meta,
+) -> Vec<u8> {
+    let mut page_hdr = CompactWriter::new();
+    let mut last = 0i16;
+    page_hdr.write_field_header(1, &mut last, CT_I32);
+    page_hdr.write_i32(PAGE_TYPE_DATA_PAGE_V2);
+    page_hdr.write_field_header(2, &mut last, CT_I32);
+    page_hdr.write_i32(uncompressed_len);
+    page_hdr.write_field_header(3, &mut last, CT_I32);
+    page_hdr.write_i32(compressed_len);
+    page_hdr.write_field_header(8, &mut last, CT_STRUCT);
+    {
+        let mut v_last = 0i16;
+        page_hdr.write_field_header(1, &mut v_last, CT_I32);
+        page_hdr.write_i32(v2.num_values);
+        page_hdr.write_field_header(2, &mut v_last, CT_I32);
+        page_hdr.write_i32(v2.num_nulls);
+        page_hdr.write_field_header(3, &mut v_last, CT_I32);
+        page_hdr.write_i32(v2.num_rows);
+        page_hdr.write_field_header(4, &mut v_last, CT_I32);
+        page_hdr.write_i32(v2.encoding);
+        page_hdr.write_field_header(5, &mut v_last, CT_I32);
+        page_hdr.write_i32(v2.definition_levels_byte_length);
+        page_hdr.write_field_header(6, &mut v_last, CT_I32);
+        page_hdr.write_i32(v2.repetition_levels_byte_length);
+        let is_compressed_type = if v2.is_compressed {
+            CT_BOOL_TRUE
+        } else {
+            CT_BOOL_FALSE
+        };
+        page_hdr.write_field_header(7, &mut v_last, is_compressed_type);
         page_hdr.write_stop();
     }
     page_hdr.write_stop();
@@ -2255,6 +2612,279 @@ pub fn write_optional_dictionary_text_parquet_with_encoding(
     file.write_all(PARQUET_MAGIC)?;
     file.flush()?;
     Ok(())
+}
+
+/// Encode flat optional-column definition levels (`0`/`1`) as a DataPageV2 level
+/// section: a bare RLE/bit-packed hybrid stream with no 4-byte length prefix.
+fn encode_v2_definition_levels(source: &str, rows: &[Option<&str>]) -> DataResult<Vec<u8>> {
+    let levels: Vec<u32> = rows.iter().map(|row| u32::from(row.is_some())).collect();
+    encode_bit_packed_values(&levels, 1).map_err(|err| match err {
+        DataError::Source { reason, .. } => writer_source_error(source, reason),
+        other => other,
+    })
+}
+
+struct V2FileSpec<'a> {
+    path: &'a Path,
+    column_name: &'a str,
+    optional: bool,
+    num_values: usize,
+    num_nulls: usize,
+    definition_levels: &'a [u8],
+    values_payload: &'a [u8],
+    data_page_encoding: i32,
+    dictionary: Option<&'a [&'a str]>,
+    dictionary_encoding: i32,
+    compression: ParquetCompression,
+}
+
+fn build_v2_dictionary_page(
+    spec: &V2FileSpec<'_>,
+    source: &str,
+) -> DataResult<Option<(Vec<u8>, Vec<u8>)>> {
+    let Some(dictionary) = spec.dictionary else {
+        return Ok(None);
+    };
+    let dict_payload = encode_plain_text_payload(source, dictionary)?;
+    let (dict_uncompressed_len, dict_compressed_len, dict_compressed) =
+        encode_compressed_page(source, spec.compression, &dict_payload, "dictionary page")?;
+    let dict_num_values = i32::try_from(dictionary.len()).map_err(|_| {
+        writer_source_error(source, "Parquet dictionary value count exceeds i32::MAX")
+    })?;
+    let dict_hdr = encode_dictionary_page_header(
+        dict_uncompressed_len,
+        dict_compressed_len,
+        dict_num_values,
+        spec.dictionary_encoding,
+    );
+    Ok(Some((dict_hdr, dict_compressed)))
+}
+
+fn write_v2_parquet_file(spec: &V2FileSpec<'_>) -> DataResult<()> {
+    let source = spec.path.display().to_string();
+    let num_values_i32 = i32::try_from(spec.num_values)
+        .map_err(|_| writer_source_error(&source, "Parquet row count exceeds i32::MAX"))?;
+    let num_nulls_i32 = i32::try_from(spec.num_nulls)
+        .map_err(|_| writer_source_error(&source, "Parquet null count exceeds i32::MAX"))?;
+    let def_len_i32 = i32::try_from(spec.definition_levels.len()).map_err(|_| {
+        writer_source_error(
+            &source,
+            "Parquet definition level payload exceeds i32::MAX bytes",
+        )
+    })?;
+    let num_values_i64 = i64::from(num_values_i32);
+
+    let dictionary_page = build_v2_dictionary_page(spec, &source)?;
+
+    // DataPageV2 compresses only the values section; repetition/definition levels are
+    // stored uncompressed and without length prefixes.
+    let (values_uncompressed_len, values_compressed_len, values_compressed) =
+        encode_compressed_page(
+            &source,
+            spec.compression,
+            spec.values_payload,
+            "data page values",
+        )?;
+    let uncompressed_len = def_len_i32
+        .checked_add(values_uncompressed_len)
+        .ok_or_else(|| {
+            writer_source_error(&source, "Parquet DataPageV2 uncompressed size overflow")
+        })?;
+    let compressed_len = def_len_i32
+        .checked_add(values_compressed_len)
+        .ok_or_else(|| {
+            writer_source_error(&source, "Parquet DataPageV2 compressed size overflow")
+        })?;
+    let v2 = DataPageV2Meta {
+        num_values: num_values_i32,
+        num_nulls: num_nulls_i32,
+        num_rows: num_values_i32,
+        encoding: spec.data_page_encoding,
+        definition_levels_byte_length: def_len_i32,
+        repetition_levels_byte_length: 0,
+        is_compressed: !matches!(spec.compression, ParquetCompression::Uncompressed),
+    };
+    let data_hdr = encode_data_page_v2_header(uncompressed_len, compressed_len, &v2);
+    let mut data_page_body =
+        Vec::with_capacity(spec.definition_levels.len() + values_compressed.len());
+    data_page_body.extend_from_slice(spec.definition_levels);
+    data_page_body.extend_from_slice(&values_compressed);
+
+    let data_page_total = i64::try_from(data_hdr.len() + data_page_body.len())
+        .map_err(|_| writer_source_error(&source, "Parquet data page size exceeds i64::MAX"))?;
+    let (dictionary_page_offset, data_page_offset, total_chunk_size) =
+        if let Some((dict_hdr, dict_compressed)) = &dictionary_page {
+            let dict_page_total =
+                i64::try_from(dict_hdr.len() + dict_compressed.len()).map_err(|_| {
+                    writer_source_error(&source, "Parquet dictionary page size exceeds i64::MAX")
+                })?;
+            let dictionary_page_offset = 4i64;
+            let data_page_offset = dictionary_page_offset
+                .checked_add(dict_page_total)
+                .ok_or_else(|| writer_source_error(&source, "Parquet page offset overflow"))?;
+            let total_chunk_size = dict_page_total
+                .checked_add(data_page_total)
+                .ok_or_else(|| writer_source_error(&source, "Parquet chunk size overflow"))?;
+            (
+                Some(dictionary_page_offset),
+                data_page_offset,
+                total_chunk_size,
+            )
+        } else {
+            (None, 4i64, data_page_total)
+        };
+
+    let columns = [EncodedColumn {
+        name: spec.column_name,
+        data_page_offset,
+        dictionary_page_offset,
+        total_chunk_size,
+        num_values: num_values_i64,
+        codec: spec.compression.codec(),
+        encoding: spec.data_page_encoding,
+        optional: spec.optional,
+    }];
+    let meta = encode_file_metadata(&columns, num_values_i64);
+
+    let mut file = File::create(spec.path)?;
+    file.write_all(PARQUET_MAGIC)?;
+    if let Some((dict_hdr, dict_compressed)) = &dictionary_page {
+        file.write_all(dict_hdr)?;
+        file.write_all(dict_compressed)?;
+    }
+    file.write_all(&data_hdr)?;
+    file.write_all(&data_page_body)?;
+    file.write_all(&meta)?;
+    file.write_all(&(meta.len() as u32).to_le_bytes())?;
+    file.write_all(PARQUET_MAGIC)?;
+    file.flush()?;
+    Ok(())
+}
+
+/// Write a flat `REQUIRED` `BYTE_ARRAY` UTF-8 text column using DataPageV2 pages,
+/// compressed with `compression` (only the values section is compressed; the page has
+/// no repetition/definition levels).
+pub fn write_text_parquet_v2(
+    path: &Path,
+    column_name: &str,
+    rows: &[&str],
+    compression: ParquetCompression,
+) -> DataResult<()> {
+    let source = path.display().to_string();
+    let values_payload = encode_plain_text_payload(&source, rows)?;
+    let spec = V2FileSpec {
+        path,
+        column_name,
+        optional: false,
+        num_values: rows.len(),
+        num_nulls: 0,
+        definition_levels: &[],
+        values_payload: &values_payload,
+        data_page_encoding: ENCODING_PLAIN,
+        dictionary: None,
+        dictionary_encoding: ENCODING_PLAIN,
+        compression,
+    };
+    write_v2_parquet_file(&spec)
+}
+
+/// Write a flat `OPTIONAL` `BYTE_ARRAY` UTF-8 text column using DataPageV2 pages,
+/// compressed with `compression` (uncompressed RLE definition levels followed by
+/// independently compressed `PLAIN` values for non-null rows).
+pub fn write_optional_text_parquet_v2(
+    path: &Path,
+    column_name: &str,
+    rows: &[Option<&str>],
+    compression: ParquetCompression,
+) -> DataResult<()> {
+    let source = path.display().to_string();
+    let definition_levels = encode_v2_definition_levels(&source, rows)?;
+    let present: Vec<&str> = rows.iter().filter_map(|row| *row).collect();
+    let values_payload = encode_plain_text_payload(&source, &present)?;
+    let num_nulls = rows.iter().filter(|row| row.is_none()).count();
+    let spec = V2FileSpec {
+        path,
+        column_name,
+        optional: true,
+        num_values: rows.len(),
+        num_nulls,
+        definition_levels: &definition_levels,
+        values_payload: &values_payload,
+        data_page_encoding: ENCODING_PLAIN,
+        dictionary: None,
+        dictionary_encoding: ENCODING_PLAIN,
+        compression,
+    };
+    write_v2_parquet_file(&spec)
+}
+
+/// Write a flat `REQUIRED` dictionary-encoded Parquet file using DataPageV2 pages with
+/// the chosen data-page `encoding` tag and `compression`.
+pub fn write_dictionary_text_parquet_v2(
+    path: &Path,
+    column_name: &str,
+    rows: &[&str],
+    encoding: ParquetDictionaryEncoding,
+    compression: ParquetCompression,
+) -> DataResult<()> {
+    let source = path.display().to_string();
+    let (dictionary, indices) = build_text_dictionary(&source, rows)?;
+    let bit_width = dictionary_bit_width(&source, dictionary.len())?;
+    let values_payload =
+        encode_dictionary_indices(&indices, bit_width).map_err(|err| match err {
+            DataError::Source { reason, .. } => writer_source_error(&source, reason),
+            other => other,
+        })?;
+    let spec = V2FileSpec {
+        path,
+        column_name,
+        optional: false,
+        num_values: rows.len(),
+        num_nulls: 0,
+        definition_levels: &[],
+        values_payload: &values_payload,
+        data_page_encoding: encoding.id(),
+        dictionary: Some(dictionary.as_slice()),
+        dictionary_encoding: ENCODING_PLAIN,
+        compression,
+    };
+    write_v2_parquet_file(&spec)
+}
+
+/// Write a flat `OPTIONAL` dictionary-encoded Parquet file using DataPageV2 pages with
+/// the chosen data-page `encoding` tag and `compression`.
+pub fn write_optional_dictionary_text_parquet_v2(
+    path: &Path,
+    column_name: &str,
+    rows: &[Option<&str>],
+    encoding: ParquetDictionaryEncoding,
+    compression: ParquetCompression,
+) -> DataResult<()> {
+    let source = path.display().to_string();
+    let definition_levels = encode_v2_definition_levels(&source, rows)?;
+    let present: Vec<&str> = rows.iter().filter_map(|row| *row).collect();
+    let (dictionary, indices) = build_text_dictionary(&source, &present)?;
+    let bit_width = dictionary_bit_width(&source, dictionary.len())?;
+    let values_payload =
+        encode_dictionary_indices(&indices, bit_width).map_err(|err| match err {
+            DataError::Source { reason, .. } => writer_source_error(&source, reason),
+            other => other,
+        })?;
+    let num_nulls = rows.iter().filter(|row| row.is_none()).count();
+    let spec = V2FileSpec {
+        path,
+        column_name,
+        optional: true,
+        num_values: rows.len(),
+        num_nulls,
+        definition_levels: &definition_levels,
+        values_payload: &values_payload,
+        data_page_encoding: encoding.id(),
+        dictionary: Some(dictionary.as_slice()),
+        dictionary_encoding: ENCODING_PLAIN,
+        compression,
+    };
+    write_v2_parquet_file(&spec)
 }
 
 #[cfg(test)]
@@ -3584,6 +4214,818 @@ mod tests {
         assert!(
             message.contains("definition level payload length 255 exceeds remaining 0 bytes"),
             "{message}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    fn build_v2_page(
+        v2: &DataPageV2Meta,
+        header_uncompressed: i32,
+        header_compressed: i32,
+        body: &[u8],
+    ) -> Vec<u8> {
+        let mut page = encode_data_page_v2_header(header_uncompressed, header_compressed, v2);
+        page.extend_from_slice(body);
+        page
+    }
+
+    fn parse_chunk_first_page(path: &Path) -> DataPageMeta {
+        let footer = read_parquet_footer(path).unwrap();
+        let chunk = &footer.metadata.row_groups[0][0];
+        let start = usize::try_from(chunk.data_page_offset).unwrap();
+        let raw = fs::read(path).unwrap();
+        let source = path.display().to_string();
+        let mut reader = CompactReader::new(&raw[start..], &source);
+        parse_page_header(&mut reader).unwrap()
+    }
+
+    fn write_raw_parquet_chunk_full(
+        path: &Path,
+        column: &str,
+        num_values: i64,
+        codec: i32,
+        optional: bool,
+        dictionary_page_offset: Option<i64>,
+        body: &[u8],
+    ) {
+        let data_page_offset = 4i64;
+        let total = i64::try_from(body.len()).unwrap();
+        let columns = [EncodedColumn {
+            name: column,
+            data_page_offset,
+            dictionary_page_offset,
+            total_chunk_size: total,
+            num_values,
+            codec,
+            encoding: ENCODING_PLAIN,
+            optional,
+        }];
+        let meta = encode_file_metadata(&columns, num_values);
+        let mut raw = Vec::new();
+        raw.extend_from_slice(PARQUET_MAGIC);
+        raw.extend_from_slice(body);
+        raw.extend_from_slice(&meta);
+        raw.extend_from_slice(&(meta.len() as u32).to_le_bytes());
+        raw.extend_from_slice(PARQUET_MAGIC);
+        fs::write(path, raw).unwrap();
+    }
+
+    #[test]
+    fn v2_header_parser_defaults_is_compressed_when_field_absent() {
+        let mut writer = CompactWriter::new();
+        let mut last = 0i16;
+        writer.write_field_header(1, &mut last, CT_I32);
+        writer.write_i32(3);
+        writer.write_field_header(2, &mut last, CT_I32);
+        writer.write_i32(1);
+        writer.write_field_header(3, &mut last, CT_I32);
+        writer.write_i32(3);
+        writer.write_field_header(4, &mut last, CT_I32);
+        writer.write_i32(ENCODING_RLE_DICTIONARY);
+        writer.write_field_header(5, &mut last, CT_I32);
+        writer.write_i32(4);
+        writer.write_field_header(6, &mut last, CT_I32);
+        writer.write_i32(0);
+        writer.write_stop();
+
+        let bytes = writer.buf;
+        let mut reader = CompactReader::new(&bytes, "test");
+        let v2 = parse_data_page_v2_header(&mut reader).unwrap();
+        assert_eq!(v2.num_values, 3);
+        assert_eq!(v2.num_nulls, 1);
+        assert_eq!(v2.num_rows, 3);
+        assert_eq!(v2.encoding, ENCODING_RLE_DICTIONARY);
+        assert_eq!(v2.definition_levels_byte_length, 4);
+        assert_eq!(v2.repetition_levels_byte_length, 0);
+        assert!(v2.is_compressed);
+    }
+
+    #[test]
+    fn v2_required_plain_roundtrips_all_compressions_columns_and_empty() {
+        let rows = [
+            "BitOS Intelligence native Rust AI infrastructure.",
+            "ສະບາຍດີ ພາສາລາວ ປັນຍາປະດິດ",
+            "",
+            "   ",
+            "สวัสดีครับ ปัญญาประดิษฐ์แบบกระจายศูนย์ 🚀",
+            "fn main() { println!(\"hello\"); }",
+        ];
+        let expected = vec![
+            "BitOS Intelligence native Rust AI infrastructure.".to_owned(),
+            "ສະບາຍດີ ພາສາລາວ ປັນຍາປະດິດ".to_owned(),
+            "สวัสดีครับ ปัญญาประดิษฐ์แบบกระจายศูนย์ 🚀".to_owned(),
+            "fn main() { println!(\"hello\"); }".to_owned(),
+        ];
+        for (label, compression) in [
+            ("v2_req_uncompressed", ParquetCompression::Uncompressed),
+            ("v2_req_snappy", ParquetCompression::Snappy),
+            ("v2_req_gzip", ParquetCompression::Gzip),
+        ] {
+            let path = temp_parquet_path(label);
+            write_text_parquet_v2(&path, "content", &rows, compression).unwrap();
+            assert_eq!(
+                ParquetStream::column_names(&path).unwrap(),
+                vec!["content".to_owned()]
+            );
+            assert_eq!(
+                read_parquet_documents(&path, Some("content")).unwrap(),
+                expected
+            );
+            assert_eq!(read_parquet_documents(&path, None).unwrap(), expected);
+
+            let page = parse_chunk_first_page(&path);
+            assert_eq!(page.page_type, PAGE_TYPE_DATA_PAGE_V2);
+            let v2 = page.v2.as_ref().unwrap();
+            assert_eq!(v2.num_values, i32::try_from(rows.len()).unwrap());
+            assert_eq!(v2.num_rows, v2.num_values);
+            assert_eq!(v2.num_nulls, 0);
+            assert_eq!(v2.encoding, ENCODING_PLAIN);
+            assert_eq!(v2.definition_levels_byte_length, 0);
+            assert_eq!(v2.repetition_levels_byte_length, 0);
+            assert_eq!(
+                v2.is_compressed,
+                !matches!(compression, ParquetCompression::Uncompressed)
+            );
+            let _ = fs::remove_file(&path);
+        }
+
+        let empty_path = temp_parquet_path("v2_req_empty");
+        write_text_parquet_v2(&empty_path, "text", &[], ParquetCompression::Snappy).unwrap();
+        assert_eq!(
+            read_parquet_documents(&empty_path, None).unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_file(&empty_path);
+
+        let all_empty_path = temp_parquet_path("v2_req_all_empty");
+        write_text_parquet_v2(
+            &all_empty_path,
+            "text",
+            &["", "  ", "\t"],
+            ParquetCompression::Gzip,
+        )
+        .unwrap();
+        assert_eq!(
+            read_parquet_documents(&all_empty_path, None).unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_file(&all_empty_path);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn v2_optional_plain_roundtrips_nulls_unicode_all_compressions() {
+        let rows = [
+            Some("first row"),
+            None,
+            Some("ສະບາຍດີ ພາສາລາວ"),
+            Some(""),
+            Some("   "),
+            None,
+            Some("สวัสดีครับ ปัญญาประดิษฐ์ 🚀"),
+            Some("last row"),
+        ];
+        let expected = vec![
+            "first row".to_owned(),
+            "ສະບາຍດີ ພາສາລາວ".to_owned(),
+            "สวัสดีครับ ปัญญาประดิษฐ์ 🚀".to_owned(),
+            "last row".to_owned(),
+        ];
+        for (label, compression) in [
+            ("v2_opt_uncompressed", ParquetCompression::Uncompressed),
+            ("v2_opt_snappy", ParquetCompression::Snappy),
+            ("v2_opt_gzip", ParquetCompression::Gzip),
+        ] {
+            let path = temp_parquet_path(label);
+            write_optional_text_parquet_v2(&path, "text", &rows, compression).unwrap();
+
+            let footer = read_parquet_footer(&path).unwrap();
+            assert_eq!(footer.metadata.schema.len(), 2);
+            assert_eq!(footer.metadata.schema[0].num_children, Some(1));
+            assert_eq!(
+                footer.metadata.schema[1].repetition_type,
+                Some(REPETITION_OPTIONAL)
+            );
+
+            assert_eq!(
+                read_parquet_documents(&path, Some("text")).unwrap(),
+                expected
+            );
+            assert_eq!(read_parquet_documents(&path, None).unwrap(), expected);
+            let records: Vec<TextRecord> = ParquetStream::open(&path, "text")
+                .unwrap()
+                .collect::<DataResult<Vec<_>>>()
+                .unwrap();
+            assert_eq!(
+                records.iter().map(|r| r.text.as_str()).collect::<Vec<_>>(),
+                vec![
+                    "first row",
+                    "ສະບາຍດີ ພາສາລາວ",
+                    "สวัสดีครับ ปัญญาประดิษฐ์ 🚀",
+                    "last row",
+                ]
+            );
+
+            let page = parse_chunk_first_page(&path);
+            assert_eq!(page.page_type, PAGE_TYPE_DATA_PAGE_V2);
+            let v2 = page.v2.as_ref().unwrap();
+            assert_eq!(v2.num_values, i32::try_from(rows.len()).unwrap());
+            assert_eq!(v2.num_rows, v2.num_values);
+            assert_eq!(v2.num_nulls, 2);
+            assert_eq!(v2.encoding, ENCODING_PLAIN);
+            assert!(v2.definition_levels_byte_length > 0);
+            assert_eq!(v2.repetition_levels_byte_length, 0);
+            assert!(page.compressed_size >= v2.definition_levels_byte_length);
+            assert!(page.uncompressed_size >= v2.definition_levels_byte_length);
+            assert_eq!(
+                v2.is_compressed,
+                !matches!(compression, ParquetCompression::Uncompressed)
+            );
+            let _ = fs::remove_file(&path);
+        }
+
+        for (label, compression) in [
+            (
+                "v2_opt_all_none_uncompressed",
+                ParquetCompression::Uncompressed,
+            ),
+            ("v2_opt_all_none_snappy", ParquetCompression::Snappy),
+            ("v2_opt_all_none_gzip", ParquetCompression::Gzip),
+        ] {
+            let path = temp_parquet_path(label);
+            write_optional_text_parquet_v2(&path, "content", &[None, None, None], compression)
+                .unwrap();
+            assert_eq!(
+                read_parquet_documents(&path, Some("content")).unwrap(),
+                Vec::<String>::new()
+            );
+            assert_eq!(
+                read_parquet_documents(&path, None).unwrap(),
+                Vec::<String>::new()
+            );
+            let page = parse_chunk_first_page(&path);
+            let v2 = page.v2.as_ref().unwrap();
+            assert_eq!(v2.num_values, 3);
+            assert_eq!(v2.num_nulls, 3);
+            let _ = fs::remove_file(&path);
+        }
+
+        let all_some_path = temp_parquet_path("v2_opt_all_some");
+        let all_some = [Some("alpha"), Some("beta"), Some("gamma")];
+        write_optional_text_parquet_v2(
+            &all_some_path,
+            "body",
+            &all_some,
+            ParquetCompression::Snappy,
+        )
+        .unwrap();
+        assert_eq!(
+            read_parquet_documents(&all_some_path, None).unwrap(),
+            vec!["alpha".to_owned(), "beta".to_owned(), "gamma".to_owned()]
+        );
+        let _ = fs::remove_file(&all_some_path);
+
+        let empty_path = temp_parquet_path("v2_opt_empty");
+        write_optional_text_parquet_v2(&empty_path, "text", &[], ParquetCompression::Gzip).unwrap();
+        assert_eq!(
+            read_parquet_documents(&empty_path, None).unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_file(&empty_path);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn v2_dictionary_roundtrips_encodings_and_compressions() {
+        let rows = [
+            "alpha",
+            "beta",
+            "alpha",
+            "สวัสดีครับ",
+            "",
+            "beta",
+            "alpha",
+            "ສະບາຍດີ",
+            "alpha",
+        ];
+        let expected = vec![
+            "alpha".to_owned(),
+            "beta".to_owned(),
+            "alpha".to_owned(),
+            "สวัสดีครับ".to_owned(),
+            "beta".to_owned(),
+            "alpha".to_owned(),
+            "ສະບາຍດີ".to_owned(),
+            "alpha".to_owned(),
+        ];
+        for encoding in [
+            ParquetDictionaryEncoding::PlainDictionary,
+            ParquetDictionaryEncoding::RleDictionary,
+        ] {
+            for compression in [
+                ParquetCompression::Uncompressed,
+                ParquetCompression::Snappy,
+                ParquetCompression::Gzip,
+            ] {
+                let path = temp_parquet_path("v2_dict_required");
+                write_dictionary_text_parquet_v2(&path, "body", &rows, encoding, compression)
+                    .unwrap();
+                assert_eq!(
+                    read_parquet_documents(&path, Some("body")).unwrap(),
+                    expected
+                );
+                assert_eq!(read_parquet_documents(&path, None).unwrap(), expected);
+                let page = parse_chunk_first_page(&path);
+                assert_eq!(page.page_type, PAGE_TYPE_DATA_PAGE_V2);
+                let v2 = page.v2.as_ref().unwrap();
+                assert_eq!(v2.encoding, encoding.id());
+                assert_eq!(v2.num_values, i32::try_from(rows.len()).unwrap());
+                assert_eq!(v2.num_nulls, 0);
+                let _ = fs::remove_file(&path);
+            }
+        }
+
+        let optional_rows = [
+            Some("alpha"),
+            None,
+            Some("beta"),
+            Some("alpha"),
+            None,
+            Some("สวัสดีครับ"),
+            Some("alpha"),
+            None,
+        ];
+        let optional_expected = vec![
+            "alpha".to_owned(),
+            "beta".to_owned(),
+            "alpha".to_owned(),
+            "สวัสดีครับ".to_owned(),
+            "alpha".to_owned(),
+        ];
+        for encoding in [
+            ParquetDictionaryEncoding::PlainDictionary,
+            ParquetDictionaryEncoding::RleDictionary,
+        ] {
+            for compression in [
+                ParquetCompression::Uncompressed,
+                ParquetCompression::Snappy,
+                ParquetCompression::Gzip,
+            ] {
+                let path = temp_parquet_path("v2_dict_optional");
+                write_optional_dictionary_text_parquet_v2(
+                    &path,
+                    "text",
+                    &optional_rows,
+                    encoding,
+                    compression,
+                )
+                .unwrap();
+                assert_eq!(
+                    read_parquet_documents(&path, Some("text")).unwrap(),
+                    optional_expected
+                );
+                assert_eq!(
+                    read_parquet_documents(&path, None).unwrap(),
+                    optional_expected
+                );
+                let page = parse_chunk_first_page(&path);
+                assert_eq!(page.page_type, PAGE_TYPE_DATA_PAGE_V2);
+                let v2 = page.v2.as_ref().unwrap();
+                assert_eq!(v2.encoding, encoding.id());
+                assert_eq!(v2.num_values, i32::try_from(optional_rows.len()).unwrap());
+                assert_eq!(v2.num_nulls, 3);
+                assert!(v2.definition_levels_byte_length > 0);
+                let _ = fs::remove_file(&path);
+            }
+        }
+
+        for (label, compression) in [
+            (
+                "v2_dict_all_none_uncompressed",
+                ParquetCompression::Uncompressed,
+            ),
+            ("v2_dict_all_none_snappy", ParquetCompression::Snappy),
+            ("v2_dict_all_none_gzip", ParquetCompression::Gzip),
+        ] {
+            let path = temp_parquet_path(label);
+            write_optional_dictionary_text_parquet_v2(
+                &path,
+                "text",
+                &[None, None],
+                ParquetDictionaryEncoding::RleDictionary,
+                compression,
+            )
+            .unwrap();
+            assert_eq!(
+                read_parquet_documents(&path, Some("text")).unwrap(),
+                Vec::<String>::new()
+            );
+            let _ = fs::remove_file(&path);
+        }
+
+        let empty_path = temp_parquet_path("v2_dict_empty");
+        write_dictionary_text_parquet_v2(
+            &empty_path,
+            "text",
+            &[],
+            ParquetDictionaryEncoding::RleDictionary,
+            ParquetCompression::Gzip,
+        )
+        .unwrap();
+        assert_eq!(
+            read_parquet_documents(&empty_path, None).unwrap(),
+            Vec::<String>::new()
+        );
+        let _ = fs::remove_file(&empty_path);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn malformed_v2_pages_return_structured_errors() {
+        // Nonzero repetition levels are unsupported for flat schemas.
+        let path = temp_parquet_path("v2_bad_rep_levels");
+        let values = plain_byte_array_payload(&["hello"]);
+        let mut body = vec![0u8];
+        body.extend_from_slice(&values);
+        let body_len = i32::try_from(body.len()).unwrap();
+        let v2 = DataPageV2Meta {
+            num_values: 1,
+            num_nulls: 0,
+            num_rows: 1,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 1,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, body_len, body_len, &body);
+        write_raw_parquet_chunk_full(&path, "text", 1, CODEC_UNCOMPRESSED, false, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("unsupported Parquet DataPageV2 repetition levels"),
+            "{message}"
+        );
+        assert!(message.contains("repetition"), "{message}");
+        let _ = fs::remove_file(&path);
+
+        // Level bytes exceed the declared compressed page size.
+        let path = temp_parquet_path("v2_levels_exceed_compressed");
+        let v2 = DataPageV2Meta {
+            num_values: 2,
+            num_nulls: 0,
+            num_rows: 2,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 2,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 2, 1, &[0]);
+        write_raw_parquet_chunk_full(&path, "text", 2, CODEC_UNCOMPRESSED, true, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("level bytes (2) exceed compressed page size (1)"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Uncompressed page size is smaller than the level sections.
+        let path = temp_parquet_path("v2_levels_exceed_uncompressed");
+        let v2 = DataPageV2Meta {
+            num_values: 1,
+            num_nulls: 0,
+            num_rows: 1,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 2,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 1, 2, &[3, 0]);
+        write_raw_parquet_chunk_full(&path, "text", 1, CODEC_UNCOMPRESSED, true, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("uncompressed page size 1 is smaller than level bytes 2"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Raw values payload length disagrees with uncompressed size minus levels.
+        let path = temp_parquet_path("v2_values_size_mismatch");
+        let v2 = DataPageV2Meta {
+            num_values: 1,
+            num_nulls: 0,
+            num_rows: 1,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 10, 5, &[0, 0, 0, 0, 0]);
+        write_raw_parquet_chunk_full(&path, "text", 1, CODEC_UNCOMPRESSED, false, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("values payload is 5 bytes, expected 10 bytes"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Compressed values whose decompressed size disagrees with header expected size.
+        let path = temp_parquet_path("v2_compressed_size_mismatch");
+        let values = plain_byte_array_payload(&["hello"]);
+        let compressed = compress_page("test", ParquetCompression::Snappy, &values).unwrap();
+        let compressed_len = i32::try_from(compressed.len()).unwrap();
+        let v2 = DataPageV2Meta {
+            num_values: 1,
+            num_nulls: 0,
+            num_rows: 1,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 0,
+            is_compressed: true,
+        };
+        let page = build_v2_page(&v2, 20, compressed_len, &compressed);
+        write_raw_parquet_chunk_full(&path, "text", 1, CODEC_SNAPPY, false, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(message.contains("Snappy"), "{message}");
+        assert!(message.contains("expected 20 bytes"), "{message}");
+        let _ = fs::remove_file(&path);
+
+        // Required column must not carry definition level bytes.
+        let path = temp_parquet_path("v2_required_def_levels");
+        let v2 = DataPageV2Meta {
+            num_values: 1,
+            num_nulls: 0,
+            num_rows: 1,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 1,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 1, 1, &[0]);
+        write_raw_parquet_chunk_full(&path, "text", 1, CODEC_UNCOMPRESSED, false, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("definition_levels_byte_length 1 for required column"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Optional column without definition levels is rejected.
+        let path = temp_parquet_path("v2_optional_missing_levels");
+        let v2 = DataPageV2Meta {
+            num_values: 2,
+            num_nulls: 0,
+            num_rows: 2,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 0, 0, &[]);
+        write_raw_parquet_chunk_full(&path, "text", 2, CODEC_UNCOMPRESSED, true, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        assert!(
+            err.to_string().contains("missing definition levels"),
+            "{err}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Truncated bit-packed definition level run.
+        let path = temp_parquet_path("v2_truncated_def_bitpacked");
+        let v2 = DataPageV2Meta {
+            num_values: 9,
+            num_nulls: 0,
+            num_rows: 9,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 1,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 1, 1, &[3]);
+        write_raw_parquet_chunk_full(&path, "text", 9, CODEC_UNCOMPRESSED, true, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        assert!(
+            err.to_string().contains("truncated bit-packed run"),
+            "{err}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Definition level stream truncated before all values are decoded.
+        let path = temp_parquet_path("v2_truncated_def_varint");
+        let v2 = DataPageV2Meta {
+            num_values: 9,
+            num_nulls: 0,
+            num_rows: 9,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 2,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 2, 2, &[3, 0]);
+        write_raw_parquet_chunk_full(&path, "text", 9, CODEC_UNCOMPRESSED, true, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        assert!(err.to_string().contains("truncated varint"), "{err}");
+        let _ = fs::remove_file(&path);
+
+        // Definition level above max_definition_level (crafted RLE value 3 at width 1).
+        let path = temp_parquet_path("v2_out_of_range_def");
+        let v2 = DataPageV2Meta {
+            num_values: 2,
+            num_nulls: 0,
+            num_rows: 2,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 2,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 2, 2, &[4, 3]);
+        write_raw_parquet_chunk_full(&path, "text", 2, CODEC_UNCOMPRESSED, true, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("definition level 3 at index 0 exceeds max definition level 1"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Trailing bytes inside the declared definition level section.
+        let path = temp_parquet_path("v2_trailing_def");
+        let v2 = DataPageV2Meta {
+            num_values: 2,
+            num_nulls: 0,
+            num_rows: 2,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 3,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 3, 3, &[3, 3, 0]);
+        write_raw_parquet_chunk_full(&path, "text", 2, CODEC_UNCOMPRESSED, true, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("trailing 1 bytes in Parquet DataPageV2 definition levels"),
+            "{err}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Decoded non-null count does not match num_values - num_nulls.
+        let path = temp_parquet_path("v2_null_count_mismatch");
+        let v2 = DataPageV2Meta {
+            num_values: 2,
+            num_nulls: 1,
+            num_rows: 2,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 2,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let mut body = vec![3u8, 3];
+        body.extend_from_slice(&plain_byte_array_payload(&["a", "b"]));
+        let body_len = i32::try_from(body.len()).unwrap();
+        let page = build_v2_page(&v2, body_len, body_len, &body);
+        write_raw_parquet_chunk_full(&path, "text", 2, CODEC_UNCOMPRESSED, true, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("non-null count 2 does not match num_values - num_nulls (1"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Required page claiming nulls is rejected.
+        let path = temp_parquet_path("v2_required_null_count");
+        let v2 = DataPageV2Meta {
+            num_values: 1,
+            num_nulls: 1,
+            num_rows: 1,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let body = plain_byte_array_payload(&["a"]);
+        let body_len = i32::try_from(body.len()).unwrap();
+        let page = build_v2_page(&v2, body_len, body_len, &body);
+        write_raw_parquet_chunk_full(&path, "text", 1, CODEC_UNCOMPRESSED, false, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("non-null count 1 does not match num_values - num_nulls (0"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Out-of-range num_nulls is rejected.
+        let path = temp_parquet_path("v2_num_nulls_range");
+        let v2 = DataPageV2Meta {
+            num_values: 1,
+            num_nulls: 2,
+            num_rows: 1,
+            encoding: ENCODING_PLAIN,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let body = plain_byte_array_payload(&["a"]);
+        let body_len = i32::try_from(body.len()).unwrap();
+        let page = build_v2_page(&v2, body_len, body_len, &body);
+        write_raw_parquet_chunk_full(&path, "text", 1, CODEC_UNCOMPRESSED, false, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("invalid Parquet DataPageV2 num_nulls 2 for num_values 1"),
+            "{err}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Unsupported V2 data page encoding.
+        let path = temp_parquet_path("v2_unsupported_encoding");
+        let v2 = DataPageV2Meta {
+            num_values: 1,
+            num_nulls: 0,
+            num_rows: 1,
+            encoding: 7,
+            definition_levels_byte_length: 0,
+            repetition_levels_byte_length: 0,
+            is_compressed: false,
+        };
+        let page = build_v2_page(&v2, 0, 0, &[]);
+        write_raw_parquet_chunk_full(&path, "text", 1, CODEC_UNCOMPRESSED, false, None, &page);
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        let message = err.to_string();
+        assert!(
+            message.contains("unsupported Parquet page encoding 7"),
+            "{message}"
+        );
+        assert!(
+            message.contains("expected PLAIN, PLAIN_DICTIONARY, or RLE_DICTIONARY"),
+            "{message}"
+        );
+        let _ = fs::remove_file(&path);
+
+        // Corrupted compressed values section fails decompression.
+        let long_a = "a".repeat(128);
+        let long_b = "b".repeat(128);
+        let values = plain_byte_array_payload(&[&long_a, &long_b]);
+        let uncompressed_len = i32::try_from(values.len()).unwrap();
+        for (label, compression) in [
+            ("v2_corrupt_snappy", ParquetCompression::Snappy),
+            ("v2_corrupt_gzip", ParquetCompression::Gzip),
+        ] {
+            let mut compressed = compress_page(label, compression, &values).unwrap();
+            compressed[0] ^= 0xFF;
+            let compressed_len = i32::try_from(compressed.len()).unwrap();
+            let v2 = DataPageV2Meta {
+                num_values: 2,
+                num_nulls: 0,
+                num_rows: 2,
+                encoding: ENCODING_PLAIN,
+                definition_levels_byte_length: 0,
+                repetition_levels_byte_length: 0,
+                is_compressed: true,
+            };
+            let page = build_v2_page(&v2, uncompressed_len, compressed_len, &compressed);
+            let path = temp_parquet_path(label);
+            write_raw_parquet_chunk_full(&path, "text", 2, compression.codec(), false, None, &page);
+            let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("Snappy") || message.contains("GZIP"),
+                "{message}"
+            );
+            let _ = fs::remove_file(&path);
+        }
+
+        // DataPageV2 PageHeader without DataPageHeaderV2 metadata is rejected.
+        let path = temp_parquet_path("v2_missing_header");
+        let mut header = CompactWriter::new();
+        let mut last = 0i16;
+        header.write_field_header(1, &mut last, CT_I32);
+        header.write_i32(PAGE_TYPE_DATA_PAGE_V2);
+        header.write_field_header(2, &mut last, CT_I32);
+        header.write_i32(0);
+        header.write_field_header(3, &mut last, CT_I32);
+        header.write_i32(0);
+        header.write_stop();
+        write_raw_parquet_chunk_full(
+            &path,
+            "text",
+            1,
+            CODEC_UNCOMPRESSED,
+            false,
+            None,
+            &header.buf,
+        );
+        let err = read_parquet_documents(&path, Some("text")).unwrap_err();
+        assert!(
+            err.to_string()
+                .contains("missing DataPageHeaderV2 metadata"),
+            "{err}"
         );
         let _ = fs::remove_file(&path);
     }

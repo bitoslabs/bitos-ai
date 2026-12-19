@@ -5,6 +5,7 @@
 
 use std::path::PathBuf;
 
+use bitos_ai_net::p2p::tensor_wire::ActivationCodec;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
 /// BitOS Intelligence — Open Intelligence Infrastructure (Native Rust + Nostr + QUIC P2P).
@@ -231,6 +232,47 @@ pub enum PresetArg {
     Large,
 }
 
+/// Activation/pseudo-gradient compression codec for DiLoCo.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ActivationCodecArg {
+    /// Lossless 32-bit float (config: `none` or `f32`).
+    #[value(name = "f32")]
+    F32,
+    /// IEEE-754 16-bit half precision (config: `fp16` or `f16`).
+    #[value(name = "f16")]
+    F16,
+    /// Symmetric per-tensor 8-bit quantization (config: `int8`).
+    #[value(name = "int8")]
+    Int8,
+}
+
+impl ActivationCodecArg {
+    /// Parse a config `activation_compression` value.
+    ///
+    /// Accepts `none`/`f32` -> [`Self::F32`], `fp16`/`f16` -> [`Self::F16`],
+    /// and `int8` -> [`Self::Int8`].
+    pub fn from_config_str(value: &str) -> Result<Self, String> {
+        match value.trim().to_ascii_lowercase().as_str() {
+            "none" | "f32" => Ok(Self::F32),
+            "fp16" | "f16" => Ok(Self::F16),
+            "int8" => Ok(Self::Int8),
+            other => Err(format!(
+                "unknown activation compression codec `{other}` (expected none | fp16 | int8)"
+            )),
+        }
+    }
+
+    /// Convert this CLI value into the wire [`ActivationCodec`].
+    #[must_use]
+    pub const fn as_activation_codec(self) -> ActivationCodec {
+        match self {
+            Self::F32 => ActivationCodec::F32,
+            Self::F16 => ActivationCodec::F16,
+            Self::Int8 => ActivationCodec::Int8,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 pub struct TrainArgs {
     #[arg(long, env = "BITOS_AI_TRAIN_STAGE", value_enum, default_value_t = TrainStageArg::Pretrain)]
@@ -241,10 +283,24 @@ pub struct TrainArgs {
     pub data: Option<PathBuf>,
     #[arg(long, env = "BITOS_AI_LORA_RANK")]
     pub lora_rank: Option<usize>,
+    /// Optional LoRA scaling alpha (defaults to 2 * rank when omitted).
+    #[arg(long, env = "BITOS_AI_LORA_ALPHA")]
+    pub lora_alpha: Option<f32>,
     #[arg(long, env = "BITOS_AI_RESUME")]
     pub resume: Option<PathBuf>,
     #[arg(long, env = "BITOS_AI_DILOCO", default_value_t = false)]
     pub diloco: bool,
+    /// Number of local AdamW steps per DiLoCo round (defaults to --max-steps when omitted).
+    #[arg(long, env = "BITOS_AI_DILOCO_INNER_STEPS")]
+    pub diloco_inner_steps: Option<usize>,
+    /// Activation/pseudo-gradient compression codec for DiLoCo (f32|f16|int8; default f16).
+    #[arg(
+        long,
+        env = "BITOS_AI_DILOCO_CODEC",
+        value_enum,
+        default_value_t = ActivationCodecArg::F16
+    )]
+    pub diloco_codec: ActivationCodecArg,
     #[arg(long, env = "BITOS_AI_MAX_STEPS", default_value_t = 100)]
     pub max_steps: usize,
     #[arg(long, env = "BITOS_AI_LR", default_value_t = 3e-4)]
@@ -2000,6 +2056,87 @@ mod tests {
         };
         assert_eq!(args.adapter_out, Some(PathBuf::from("out/adapter.btla")));
         assert_eq!(args.adapter_id, "community-lora");
+    }
+
+    #[test]
+    fn parses_train_lora_alpha_and_diloco_flags_and_defaults() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "train"]).unwrap();
+        let Commands::Train(args) = defaults.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.lora_alpha, None);
+        assert_eq!(args.diloco_inner_steps, None);
+        assert_eq!(args.diloco_codec, ActivationCodecArg::F16);
+        assert_eq!(
+            args.diloco_codec.as_activation_codec(),
+            ActivationCodec::F16
+        );
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "train",
+            "--lora-rank",
+            "8",
+            "--lora-alpha",
+            "64",
+            "--diloco",
+            "--diloco-inner-steps",
+            "12",
+            "--diloco-codec",
+            "int8",
+        ])
+        .unwrap();
+        let Commands::Train(args) = parsed.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.lora_rank, Some(8));
+        assert!(
+            args.lora_alpha
+                .is_some_and(|alpha| (alpha - 64.0).abs() < 1e-6),
+            "lora_alpha={:?}",
+            args.lora_alpha
+        );
+        assert!(args.diloco);
+        assert_eq!(args.diloco_inner_steps, Some(12));
+        assert_eq!(args.diloco_codec, ActivationCodecArg::Int8);
+        assert_eq!(
+            args.diloco_codec.as_activation_codec(),
+            ActivationCodec::Int8
+        );
+
+        let f32_codec =
+            Cli::try_parse_from(["bitos-ai", "train", "--diloco-codec", "f32"]).unwrap();
+        assert!(matches!(
+            f32_codec.command,
+            Commands::Train(ref args) if args.diloco_codec == ActivationCodecArg::F32
+        ));
+
+        assert_eq!(
+            ActivationCodecArg::from_config_str("none").unwrap(),
+            ActivationCodecArg::F32
+        );
+        assert_eq!(
+            ActivationCodecArg::from_config_str("f32").unwrap(),
+            ActivationCodecArg::F32
+        );
+        assert_eq!(
+            ActivationCodecArg::from_config_str("fp16").unwrap(),
+            ActivationCodecArg::F16
+        );
+        assert_eq!(
+            ActivationCodecArg::from_config_str("f16").unwrap(),
+            ActivationCodecArg::F16
+        );
+        assert_eq!(
+            ActivationCodecArg::from_config_str("int8").unwrap(),
+            ActivationCodecArg::Int8
+        );
+        assert!(ActivationCodecArg::from_config_str("zstd").is_err());
+
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "train", "--diloco-codec", "zstd"]).is_err(),
+            "invalid --diloco-codec must be rejected"
+        );
     }
 
     #[test]

@@ -327,7 +327,8 @@ mod tests {
     #[cfg(feature = "parquet")]
     use bitos_ai_data::{
         ParquetCompression, write_dictionary_text_parquet, write_optional_text_parquet,
-        write_text_parquet_with_compression, write_uncompressed_text_parquet,
+        write_optional_text_parquet_v2, write_text_parquet_v2, write_text_parquet_with_compression,
+        write_uncompressed_text_parquet,
     };
 
     use super::*;
@@ -617,6 +618,53 @@ mod tests {
                 .provenance
                 .contains(&format!("source={};", input.display()))
         );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(feature = "parquet")]
+    #[test]
+    fn parquet_data_page_v2_files_prepare_shard() {
+        let dir = temp_dir("parquet-v2");
+        let required = dir.join("required.parquet");
+        write_text_parquet_v2(
+            &required,
+            "text",
+            &[PARQUET_ROW_ONE, PARQUET_ROW_TWO],
+            ParquetCompression::Snappy,
+        )
+        .unwrap();
+        assert_eq!(
+            read_documents_with_parquet_column(&required, None).unwrap(),
+            vec![PARQUET_ROW_ONE.to_owned(), PARQUET_ROW_TWO.to_owned()]
+        );
+        let required_out = dir.join("out-required");
+        run_data_prepare(&required, &required_out, None, "en", "off").unwrap();
+        let shard = MmapShard::open(&required_out.join("train.bin"), true).unwrap();
+        assert!(shard.meta().token_count > 0);
+
+        let optional = dir.join("optional.parquet");
+        let rows = [
+            Some(PARQUET_ROW_ONE),
+            None,
+            Some(PARQUET_ROW_TWO),
+            None,
+            Some(PARQUET_ROW_THREE),
+        ];
+        write_optional_text_parquet_v2(&optional, "text", &rows, ParquetCompression::Gzip).unwrap();
+        let expected = vec![
+            PARQUET_ROW_ONE.to_owned(),
+            PARQUET_ROW_TWO.to_owned(),
+            PARQUET_ROW_THREE.to_owned(),
+        ];
+        let auto = read_documents_with_parquet_column(&optional, None).unwrap();
+        assert_eq!(auto, expected);
+        let explicit = read_documents_with_parquet_column(&optional, Some("text")).unwrap();
+        assert_eq!(explicit, expected);
+        let optional_out = dir.join("out-optional");
+        run_data_prepare(&optional, &optional_out, None, "en", "off").unwrap();
+        let shard = MmapShard::open(&optional_out.join("train.bin"), true).unwrap();
+        assert!(shard.meta().token_count > 0);
 
         let _ = fs::remove_dir_all(&dir);
     }
