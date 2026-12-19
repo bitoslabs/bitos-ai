@@ -94,6 +94,11 @@ pub trait P2pTransport: Send + Sync {
 
     /// Receive the next binary tensor frame addressed to `local_id` on `stream_id`.
     fn recv_frame(&self, local_id: &str, stream_id: u64) -> NetResult<Vec<u8>>;
+
+    /// Optional fault-detection hook: peers the transport currently considers unreachable.
+    fn unreachable_peers(&self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 type PeerFrameQueues = HashMap<(String, u64), VecDeque<Vec<u8>>>;

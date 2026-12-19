@@ -2,7 +2,7 @@
 
 **Open Intelligence Infrastructure** — *Local-First · Native Rust · Decentralized Compute (Nostr + P2P)*
 
-- **Repository:** `bitoslabs/bitos-intelligence`
+- **Repository:** `bitoslabs/bitos-ai`
 - **License:** Apache-2.0 (source code; models & datasets carry separate provenance/licenses per ADR-006)
 - **CLI Binary:** `bitos-ai`
 

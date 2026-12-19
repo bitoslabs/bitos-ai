@@ -1,4 +1,4 @@
-# Master Plan & Roadmap — BitOS Intelligence (`bitoslabs/bitos-intelligence`)
+# Master Plan & Roadmap — BitOS Intelligence (`bitoslabs/bitos-ai`)
 
 **BitOS Intelligence** is an open-source, **Local-First · Native Rust · Decentralized Compute** AI infrastructure designed for both **research** (building native LLMs from scratch) and **production** (running private local models, OpenAI-compatible servers, Raspberry Pi / idle-compute clusters, and Nostr-coordinated AI networks).
 
@@ -9,7 +9,7 @@ See [`docs/adr/ADR.md`](./adr/ADR.md) for architectural decisions and [`docs/EPI
 ## 1. Repository & Workspace Structure
 
 ```text
-bitos-intelligence/
+bitos-ai/
 ├── Cargo.toml                  # 11-crate Cargo Workspace (Apache-2.0)
 ├── README.md
 ├── CONTRIBUTING.md

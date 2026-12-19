@@ -288,6 +288,19 @@ impl<R: RelayTransport, B: BlossomTransport> HubClient<R, B> {
         Ok(results)
     }
 
+    /// Download and SHA-256 verify every file referenced by an already-discovered `manifest`.
+    pub fn download_manifest(
+        &self,
+        manifest: &HubArtifactManifest,
+    ) -> NetResult<Vec<(String, Vec<u8>)>> {
+        let mut downloaded = Vec::with_capacity(manifest.files.len());
+        for file in &manifest.files {
+            let bytes = self.blossom.download_verified(&file.sha256)?;
+            downloaded.push((file.filename.clone(), bytes));
+        }
+        Ok(downloaded)
+    }
+
     /// Pull an artifact by ID (`"bitos/nano-v1"`), `"id@version"`, or any file's SHA-256 hash,
     /// downloading and verifying every file against its manifest SHA-256 digest.
     pub fn pull_verified(&self, id_or_hash: &str) -> NetResult<PulledArtifact> {
@@ -303,11 +316,7 @@ impl<R: RelayTransport, B: BlossomTransport> HubClient<R, B> {
                 NetError::Nostr(format!("hub artifact `{id_or_hash}` not found on relays"))
             })?;
 
-        let mut downloaded = Vec::with_capacity(manifest.files.len());
-        for file in &manifest.files {
-            let bytes = self.blossom.download_verified(&file.sha256)?;
-            downloaded.push((file.filename.clone(), bytes));
-        }
+        let downloaded = self.download_manifest(&manifest)?;
 
         Ok(PulledArtifact {
             manifest,

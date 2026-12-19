@@ -1,9 +1,29 @@
-//! P2P binary tensor data plane and Distributed Pipeline Parallelism (T-10.3 & T-10.4).
+//! P2P binary tensor data plane, Distributed Pipeline Parallelism, DiLoCo training,
+//! LoRA Swarm merging, and fault-tolerant failover (T-10.3, T-10.4, T-10.5 & T-10.6).
 
+pub mod diloco;
+pub mod fault_tolerance;
+pub mod lora_swarm;
 pub mod pipeline;
 pub mod tensor_wire;
 pub mod transport;
 
+pub use diloco::{
+    DilocoConfig, DilocoCoordinator, LocalRoundOutcome, P2pGradientSync, PseudoGradient,
+    RoundOutcome, run_local_diloco_steps,
+};
+#[cfg(feature = "nostr")]
+pub use diloco::{DilocoSyncClient, KIND_DILOCO_PSEUDO_GRAD, PseudoGradientAnnouncement};
+pub use fault_tolerance::{
+    ClusterCheckpointer, FailoverForward, FaultTolerantPipeline, HeartbeatConfig, HeartbeatMonitor,
+    NodeFailure, NodeHealth, NodeHeartbeatStatus, RecoveredCheckpoint,
+};
+pub use lora_swarm::{
+    DareConfig, LinearMergeConfig, LoraAdapter, LoraMergeMethod, MergedLoraDelta, TiesConfig,
+    merge_dare, merge_linear, merge_lora_adapters, merge_ties,
+};
+#[cfg(feature = "nostr")]
+pub use lora_swarm::{LoraHubMetadata, LoraSwarmClient};
 pub use pipeline::{DistributedPipeline, PipelineStage, StageInput};
 pub use tensor_wire::{ActivationCodec, TensorFrame};
 pub use transport::{

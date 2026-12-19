@@ -18,7 +18,7 @@ members = [
 version = "0.1.0"
 edition = "2024"
 license = "Apache-2.0"
-repository = "https://github.com/bitoslabs/bitos-intelligence"
+repository = "https://github.com/bitoslabs/bitos-ai"
 
 [workspace.dependencies]
 # Workspace crates

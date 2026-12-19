@@ -1,4 +1,4 @@
-# AGENTS.md — BitOS Intelligence (`bitoslabs/bitos-intelligence`)
+# AGENTS.md — BitOS Intelligence (`bitoslabs/bitos-ai`)
 
 Instructions and engineering rules for AI coding agents and human contributors working on **BitOS Intelligence**.
 

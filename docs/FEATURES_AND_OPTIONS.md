@@ -1,6 +1,6 @@
 # System Features, CLI Commands & Configuration Reference — BitOS Intelligence
 
-Developer reference for all **Cargo Feature Flags**, **CLI Commands & Options**, **Configuration Schema**, and **Runtime Modes** in `bitos-intelligence` (`bitos-ai`).
+Developer reference for all **Cargo Feature Flags**, **CLI Commands & Options**, **Configuration Schema**, and **Runtime Modes** in `bitos-ai`.
 
 ---
 

@@ -36,6 +36,18 @@ pub enum NetError {
     #[error("blob store error: {0}")]
     BlobStore(String),
 
+    /// DiLoCo distributed training configuration, pseudo-gradient, or round error.
+    #[error("DiLoCo error: {0}")]
+    Diloco(String),
+
+    /// LoRA adapter encoding, merge, or swarm discovery error.
+    #[error("LoRA swarm error: {0}")]
+    LoraSwarm(String),
+
+    /// Cluster heartbeat, pipeline failover, or checkpoint recovery error.
+    #[error("cluster fault tolerance error: {0}")]
+    FaultTolerance(String),
+
     /// Network operation timed out.
     #[error("network operation timed out after {timeout_ms} ms")]
     Timeout { timeout_ms: u64 },

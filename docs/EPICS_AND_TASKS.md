@@ -1,6 +1,6 @@
 # Full System Epics & Developer Task Backlog — BitOS Intelligence
 
-Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..`EPIC-11`). Every task has a unique ID, priority (`P0`/`P1`/`P2`), target crate, and concrete **Definition of Done (DoD)**.
+Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-11`). Every task has a unique ID, priority (`P0`/`P1`/`P2`), target crate, and concrete **Definition of Done (DoD)**.
 
 - **Priority:** `P0` = Core MVP | `P1` = Production / real-world usage | `P2` = Advanced / scale-out / ecosystem
 - **Status:** `[ ]` Todo | `[/]` In Progress | `[x]` Done
@@ -230,9 +230,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Two peers behind separate NATs stream binary tensor payloads directly.
 - [x] **T-10.4 [P1]** **Distributed Inference (Pipeline Parallelism)**: split Transformer layers across weighted nodes with compressed (`INT8`/`FP16`) activations.
   - *DoD:* 2+ nodes running split layers match single-node inference output.
-- [ ] **T-10.5 [P2]** **DiLoCo Distributed Training** (local AdamW for $H$ steps → compressed pseudo-gradient sync via QUIC/Blossom + Nostr → outer Nesterov Momentum) and **LoRA Swarm Merging** (Linear/TIES/DARE).
+- [x] **T-10.5 [P2]** **DiLoCo Distributed Training** (local AdamW for $H$ steps → compressed pseudo-gradient sync via QUIC/Blossom + Nostr → outer Nesterov Momentum) and **LoRA Swarm Merging** (Linear/TIES/DARE).
   - *DoD:* 2–4 internet workers collaboratively reduce validation loss and merge community LoRA adapters.
-- [ ] **T-10.6 [P2]** Fault tolerance & dynamic rebalancing (heartbeat timeouts, pipeline rerouting, automatic checkpoint recovery).
+- [x] **T-10.6 [P2]** Fault tolerance & dynamic rebalancing (heartbeat timeouts, pipeline rerouting, automatic checkpoint recovery).
   - *DoD:* Killing a worker mid-session triggers automatic failover without hanging the cluster.
 
 ---

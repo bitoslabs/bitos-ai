@@ -121,4 +121,23 @@ impl WeightedScheduler {
             .collect();
         Self::assign_layers(&updated, total_layers)
     }
+
+    /// Rebalance layer assignments while excluding every node in `failed_node_ids`.
+    pub fn rebalance_on_failure(
+        nodes: &[ClusterNode],
+        failed_node_ids: &[String],
+        total_layers: usize,
+    ) -> NetResult<Vec<LayerAssignment>> {
+        let updated: Vec<ClusterNode> = nodes
+            .iter()
+            .cloned()
+            .map(|mut n| {
+                if failed_node_ids.iter().any(|id| id == &n.node_id) {
+                    n.available = false;
+                }
+                n
+            })
+            .collect();
+        Self::assign_layers(&updated, total_layers)
+    }
 }
