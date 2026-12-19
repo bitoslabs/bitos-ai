@@ -2,15 +2,24 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod batching;
 pub mod engine;
 pub mod error;
 pub mod sampler;
+pub mod speculative;
 pub mod stream;
 pub mod structured;
 
+pub use batching::{
+    BatchCompletion, BatchRequest, BatchStepEvent, ContinuousBatchScheduler, PrefixCache,
+    PrefixCacheStats,
+};
 pub use engine::{GenerationEngine, GenerationOutput, StopReason};
 pub use error::{InferError, InferResult};
 pub use sampler::{Sampler, SamplingConfig, StandardSampler};
+pub use speculative::{
+    SpeculativeConfig, SpeculativeDecoder, SpeculativeMetrics, SpeculativeOutput,
+};
 pub use stream::{StreamChunk, TokenStream, Utf8StreamDecoder, generate_stream};
 pub use structured::{
     ConstrainedDecoder, JsonGrammarState, JsonSchema, ToolCall, ToolDefinition,

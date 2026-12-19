@@ -45,6 +45,30 @@ impl LayerKvCache {
         self.values.clear();
     }
 
+    /// Truncate cached sequence length to `new_seq_len` (used to roll back rejected speculative tokens).
+    pub fn truncate(&mut self, new_seq_len: usize) {
+        if new_seq_len >= self.seq_len {
+            return;
+        }
+        if new_seq_len == 0 {
+            self.clear();
+            return;
+        }
+        let bh = self.batch_size * self.n_kv_heads;
+        let old_stride = self.seq_len * self.head_dim;
+        let new_stride = new_seq_len * self.head_dim;
+        let mut next_k = Vec::with_capacity(bh * new_stride);
+        let mut next_v = Vec::with_capacity(bh * new_stride);
+        for idx in 0..bh {
+            let start = idx * old_stride;
+            next_k.extend_from_slice(&self.keys[start..start + new_stride]);
+            next_v.extend_from_slice(&self.values[start..start + new_stride]);
+        }
+        self.keys = next_k;
+        self.values = next_v;
+        self.seq_len = new_seq_len;
+    }
+
     /// Append new post-RoPE `new_k` and `new_v` tensors of shape `[B, n_kv_heads, T_new, head_dim]`
     /// and return full concatenated `(k_all, v_all)` tensors of shape `[B, n_kv_heads, T_total, head_dim]`.
     pub fn append(&mut self, new_k: &Tensor, new_v: &Tensor) -> ModelResult<(Tensor, Tensor)> {
@@ -158,6 +182,13 @@ impl ModelKvCache {
     pub fn clear(&mut self) {
         for layer in &mut self.layers {
             layer.clear();
+        }
+    }
+
+    /// Truncate all layers to `new_seq_len` cached tokens (speculative rollback).
+    pub fn truncate(&mut self, new_seq_len: usize) {
+        for layer in &mut self.layers {
+            layer.truncate(new_seq_len);
         }
     }
 }

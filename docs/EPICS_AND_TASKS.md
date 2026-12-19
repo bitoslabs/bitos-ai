@@ -168,9 +168,9 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Reduces model RAM 4x–8x with minimal perplexity impact.
 - [x] **T-07.5 [P2]** Add structured output / constrained decoding (JSON Schema / regex grammar mask) and tool-calling parser.
   - *DoD:* Guarantees 100% schema-valid JSON output when enabled.
-- [ ] **T-07.6 [P2]** Add Continuous Batching and Prefix Caching for concurrent server workloads.
+- [x] **T-07.6 [P2]** Add Continuous Batching and Prefix Caching for concurrent server workloads.
   - *DoD:* Shares system-prompt KV-Cache across concurrent requests.
-- [ ] **T-07.7 [P2]** Implement **Speculative Decoding** (local `Nano` draft model + remote/large target model verification).
+- [x] **T-07.7 [P2]** Implement **Speculative Decoding** (local `Nano` draft model + remote/large target model verification).
   - *DoD:* Achieves 2x–4x speedup with identical target distribution.
 
 ---
