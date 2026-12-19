@@ -51,13 +51,13 @@ cargo build --release -p bitos-ai-cli --features "cuda,candle,http,ws,nostr,nost
 | `bitos-ai data prepare` | Clean, deduplicate, and shard text into checksummed `mmap` `.bin` files | `--input <src>`, `--output <dir\|file.bin>`, `--tokenizer <file>`, `--lang en,th,lo`, `--dedup minhash\|off\|minhash:0.9` |
 | `bitos-ai data nostr-sync` | Ingest public notes/articles from live WebSocket Nostr relays (WoT-filtered) into a `.bin` shard | `--relays <urls>`, `--wot-seed <npub>`, `--output <dir\|file.bin>` |
 | `bitos-ai train` | Run Pre-training, SFT, DPO, local DiLoCo rounds, or LoRA adapter fine-tuning (pretrain/SFT) and optionally save `.safetensors` weights | `--stage pretrain\|sft\|dpo`, `--preset nano\|small\|base\|large`, `--data <dir\|shard.bin>`, `--resume <ckpt>`, `--output <model.safetensors>`, `--max-steps`, `--lr`, `--lora-rank <r>`, `--diloco` |
-| `bitos-ai eval` | Run Perplexity, TH/EN, Reasoning, Hallucination & throughput eval | `--model <path>`, `--suite all\|ppl\|th-en\|reasoning\|hallucination` |
+| `bitos-ai eval` | Run Perplexity, TH/EN/LO, Reasoning, Hallucination & throughput eval on `.safetensors` weights | `--model <model.safetensors>`, `--tokenizer <file>`, `--suite all\|ppl\|en\|th\|lo\|th-en\|reasoning\|hallucination` |
 | `bitos-ai quantize` | Quantize safetensors weights to INT8 (`Q8_0`) or INT4 (`Q4_0`/`Q4_K`) `.btq` artifacts | `--input <model.safetensors>`, `--output <model.btq>`, `--method q8_0\|q4_0\|q4_k` |
-| `bitos-ai chat` | Interactive streaming chat client in terminal | `--mode local\|remote\|nostr`, `--model <path>`, `--endpoint <url>`, `--relays <urls>`, `--npub <pubkey>`, `--temp 0.7`, `--top-p 0.9` |
-| `bitos-ai serve` | Start OpenAI-compatible HTTP/SSE & WebSocket API server | `--bind 0.0.0.0:8080`, `--model <path>`, `--api-key <key>`, `--nip98-auth` |
-| `bitos-ai nostr dvm` | Run a Nostr NIP-90 AI provider node over live WebSocket relays (NIP-44 E2EE requests/results, PoW/Zap/Cashu gate) | `--relays <urls>`, `--nsec <key>`, `--model <path>`, `--require-nip44`, `--pow-bits 16`, `--price-msats 1000`, `--max-jobs`, `--poll-ms 250` |
+| `bitos-ai chat` | Interactive streaming chat client in terminal | `--mode local\|remote\|nostr`, `--model <path>`, `--tokenizer <file>`, `--endpoint <url>`, `--relays <urls>`, `--npub <pubkey>`, `--temp 0.7`, `--top-p 0.9` |
+| `bitos-ai serve` | Start OpenAI-compatible HTTP/SSE & WebSocket API server | `--bind 0.0.0.0:8080`, `--model <path>`, `--tokenizer <file>`, `--api-key <key>`, `--nip98-auth` |
+| `bitos-ai nostr dvm` | Run a Nostr NIP-90 AI provider node over live WebSocket relays (NIP-44 E2EE requests/results, PoW/Zap/Cashu gate) | `--relays <urls>`, `--nsec <key>`, `--model <path>`, `--tokenizer <file>`, `--require-nip44`, `--pow-bits 16`, `--price-msats 1000`, `--max-jobs`, `--poll-ms 250` |
 | `bitos-ai worker` | Join a LAN (`mDNS`) or Internet (`QUIC/Nostr`) compute cluster | `--role auto\|inference\|trainer\|draft`, `--layers auto\|0..6`, `--cluster-npub <npub>`, `--lan-mdns`, `--idle-only`, `--max-cpu 50`, `--max-ram 2048`, `--max-temp 70`, `--pause-on-battery` |
-| `bitos-ai agent` | Run AI Agent runtime with tool/function calling & memory | `--model <path>`, `--tools <list>`, `--mode local\|remote\|nostr`, `--relays <urls>`, `--task`, `--workspace`, `--memory` |
+| `bitos-ai agent` | Run AI Agent runtime with tool/function calling & memory | `--model <path>`, `--tokenizer <file>`, `--tools <list>`, `--mode local\|remote\|nostr`, `--relays <urls>`, `--task`, `--workspace`, `--memory` |
 
 ---
 

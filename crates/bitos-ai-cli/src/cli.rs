@@ -141,6 +141,9 @@ pub struct TrainArgs {
 pub struct EvalArgs {
     #[arg(long, env = "BITOS_AI_MODEL")]
     pub model: PathBuf,
+    /// Optional tokenizer JSON (`bitos-bpe-v1` or HuggingFace `tokenizer.json`).
+    #[arg(long, env = "BITOS_AI_TOKENIZER")]
+    pub tokenizer: Option<PathBuf>,
     #[arg(long, env = "BITOS_AI_EVAL_SUITE", default_value = "all")]
     pub suite: String,
 }
@@ -175,6 +178,9 @@ pub struct ChatArgs {
     pub mode: RuntimeModeArg,
     #[arg(long, env = "BITOS_AI_MODEL")]
     pub model: Option<PathBuf>,
+    /// Optional tokenizer JSON (`bitos-bpe-v1` or HuggingFace `tokenizer.json`).
+    #[arg(long, env = "BITOS_AI_TOKENIZER")]
+    pub tokenizer: Option<PathBuf>,
     #[arg(long, env = "BITOS_AI_ENDPOINT")]
     pub endpoint: Option<String>,
     #[arg(long, env = "BITOS_AI_NPUB")]
@@ -196,6 +202,9 @@ pub struct ServeArgs {
     pub bind: String,
     #[arg(long, env = "BITOS_AI_MODEL")]
     pub model: Option<PathBuf>,
+    /// Optional tokenizer JSON (`bitos-bpe-v1` or HuggingFace `tokenizer.json`).
+    #[arg(long, env = "BITOS_AI_TOKENIZER")]
+    pub tokenizer: Option<PathBuf>,
     #[arg(long, env = "BITOS_AI_API_KEY")]
     pub api_key: Option<String>,
     #[arg(long, env = "BITOS_AI_NIP98_AUTH", default_value_t = false)]
@@ -254,6 +263,9 @@ pub struct AgentArgs {
     /// Model path or identifier label (local demo model or remote/DVM model name).
     #[arg(long, env = "BITOS_AI_MODEL")]
     pub model: Option<PathBuf>,
+    /// Optional tokenizer JSON (`bitos-bpe-v1` or HuggingFace `tokenizer.json`).
+    #[arg(long, env = "BITOS_AI_TOKENIZER")]
+    pub tokenizer: Option<PathBuf>,
     /// Comma-separated tools: file,shell,web,nostr and/or JSON MCP tool spec files (`.json`).
     #[arg(long, env = "BITOS_AI_AGENT_TOOLS", default_value = "file")]
     pub tools: String,

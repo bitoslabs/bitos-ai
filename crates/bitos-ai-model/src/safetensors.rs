@@ -17,6 +17,9 @@ use crate::ModelConfig;
 use crate::error::{ModelError, ModelResult};
 use crate::transformer::TransformerLM;
 
+/// Safetensors `__metadata__` key storing the JSON-serialized [`ModelConfig`].
+pub const MODEL_CONFIG_METADATA_KEY: &str = "bitos.model_config";
+
 /// Tensor entry parsed from a `.safetensors` JSON header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SafetensorInfo {
@@ -322,6 +325,234 @@ fn load_checked(st: &MmapSafetensors, name: &str, expected_shape: &[usize]) -> M
     Ok(Var::param(tensor))
 }
 
+/// Candidate attention head dimensions, ordered from largest to smallest.
+const HEAD_DIM_CANDIDATES: [usize; 9] = [128, 96, 64, 48, 32, 16, 8, 4, 2];
+
+fn tensor_shape<'a>(st: &'a MmapSafetensors, name: &str) -> ModelResult<&'a [usize]> {
+    st.tensors()
+        .get(name)
+        .map(|info| info.shape.as_slice())
+        .ok_or_else(|| ModelError::MissingWeight {
+            name: name.to_owned(),
+        })
+}
+
+fn expect_shape(st: &MmapSafetensors, name: &str, expected: &[usize]) -> ModelResult<()> {
+    let actual = tensor_shape(st, name)?;
+    if actual != expected {
+        return Err(ModelError::WeightShapeMismatch {
+            name: name.to_owned(),
+            expected: expected.to_vec(),
+            actual: actual.to_vec(),
+        });
+    }
+    Ok(())
+}
+
+fn expect_rank2_positive(st: &MmapSafetensors, name: &str) -> ModelResult<[usize; 2]> {
+    let shape = tensor_shape(st, name)?;
+    if shape.len() != 2 || shape[0] == 0 || shape[1] == 0 {
+        return Err(ModelError::UnsupportedFormat(format!(
+            "tensor `{name}` must be rank-2 with positive dims, got {shape:?}"
+        )));
+    }
+    Ok([shape[0], shape[1]])
+}
+
+#[allow(clippy::too_many_lines)]
+fn infer_config_from_store(st: &MmapSafetensors) -> ModelResult<ModelConfig> {
+    let [vocab_size, d_model] = expect_rank2_positive(st, "model.embed_tokens.weight")?;
+
+    let mut q_layers = std::collections::BTreeSet::new();
+    for name in st.tensors().keys() {
+        if let Some(rest) = name.strip_prefix("model.layers.")
+            && let Some((idx_str, "self_attn.q_proj.weight")) = rest.split_once('.')
+        {
+            let idx: usize = idx_str.parse().map_err(|_| {
+                ModelError::UnsupportedFormat(format!("invalid layer index in tensor `{name}`"))
+            })?;
+            q_layers.insert(idx);
+        }
+    }
+    if q_layers.is_empty() {
+        return Err(ModelError::UnsupportedFormat(
+            "no transformer layers found in safetensors checkpoint".into(),
+        ));
+    }
+    let n_layers = q_layers.len();
+    for i in 0..n_layers {
+        if !q_layers.contains(&i) {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "transformer layers must be contiguous: missing layer {i} of {n_layers}"
+            )));
+        }
+    }
+
+    expect_shape(
+        st,
+        "model.layers.0.self_attn.q_proj.weight",
+        &[d_model, d_model],
+    )?;
+    let k0 = expect_rank2_positive(st, "model.layers.0.self_attn.k_proj.weight")?;
+    if k0[1] != d_model {
+        return Err(ModelError::WeightShapeMismatch {
+            name: "model.layers.0.self_attn.k_proj.weight".to_owned(),
+            expected: vec![k0[0], d_model],
+            actual: k0.to_vec(),
+        });
+    }
+    let v0 = expect_rank2_positive(st, "model.layers.0.self_attn.v_proj.weight")?;
+    if v0 != k0 {
+        return Err(ModelError::WeightShapeMismatch {
+            name: "model.layers.0.self_attn.v_proj.weight".to_owned(),
+            expected: k0.to_vec(),
+            actual: v0.to_vec(),
+        });
+    }
+    let kv_dim = k0[0];
+    if kv_dim > d_model {
+        return Err(ModelError::InvalidConfig(format!(
+            "kv_dim ({kv_dim}) exceeds d_model ({d_model})"
+        )));
+    }
+    expect_shape(
+        st,
+        "model.layers.0.self_attn.o_proj.weight",
+        &[d_model, d_model],
+    )?;
+
+    let gate0 = expect_rank2_positive(st, "model.layers.0.mlp.gate_proj.weight")?;
+    if gate0[1] != d_model {
+        return Err(ModelError::WeightShapeMismatch {
+            name: "model.layers.0.mlp.gate_proj.weight".to_owned(),
+            expected: vec![gate0[0], d_model],
+            actual: gate0.to_vec(),
+        });
+    }
+    let up0 = expect_rank2_positive(st, "model.layers.0.mlp.up_proj.weight")?;
+    if up0 != gate0 {
+        return Err(ModelError::WeightShapeMismatch {
+            name: "model.layers.0.mlp.up_proj.weight".to_owned(),
+            expected: gate0.to_vec(),
+            actual: up0.to_vec(),
+        });
+    }
+    let ffn_dim = gate0[0];
+    expect_shape(
+        st,
+        "model.layers.0.mlp.down_proj.weight",
+        &[d_model, ffn_dim],
+    )?;
+    expect_shape(st, "model.layers.0.input_layernorm.weight", &[d_model])?;
+    expect_shape(
+        st,
+        "model.layers.0.post_attention_layernorm.weight",
+        &[d_model],
+    )?;
+
+    let head_dim = HEAD_DIM_CANDIDATES
+        .into_iter()
+        .find(|&hd| d_model.is_multiple_of(hd) && kv_dim.is_multiple_of(hd))
+        .ok_or_else(|| {
+            ModelError::InvalidConfig(format!(
+                "cannot infer an even head_dim dividing d_model ({d_model}) and kv_dim ({kv_dim})"
+            ))
+        })?;
+    let n_heads = d_model / head_dim;
+    let n_kv_heads = kv_dim / head_dim;
+
+    for i in 0..n_layers {
+        let layer = format!("model.layers.{i}");
+        expect_shape(st, &format!("{layer}.input_layernorm.weight"), &[d_model])?;
+        expect_shape(
+            st,
+            &format!("{layer}.post_attention_layernorm.weight"),
+            &[d_model],
+        )?;
+        expect_shape(
+            st,
+            &format!("{layer}.self_attn.q_proj.weight"),
+            &[d_model, d_model],
+        )?;
+        expect_shape(
+            st,
+            &format!("{layer}.self_attn.k_proj.weight"),
+            &[kv_dim, d_model],
+        )?;
+        expect_shape(
+            st,
+            &format!("{layer}.self_attn.v_proj.weight"),
+            &[kv_dim, d_model],
+        )?;
+        expect_shape(
+            st,
+            &format!("{layer}.self_attn.o_proj.weight"),
+            &[d_model, d_model],
+        )?;
+        expect_shape(
+            st,
+            &format!("{layer}.mlp.gate_proj.weight"),
+            &[ffn_dim, d_model],
+        )?;
+        expect_shape(
+            st,
+            &format!("{layer}.mlp.up_proj.weight"),
+            &[ffn_dim, d_model],
+        )?;
+        expect_shape(
+            st,
+            &format!("{layer}.mlp.down_proj.weight"),
+            &[d_model, ffn_dim],
+        )?;
+    }
+
+    expect_shape(st, "model.norm.weight", &[d_model])?;
+
+    let tie_embeddings = if st.tensors().contains_key("lm_head.weight") {
+        expect_shape(st, "lm_head.weight", &[vocab_size, d_model])?;
+        false
+    } else {
+        true
+    };
+
+    let config = ModelConfig {
+        vocab_size,
+        d_model,
+        n_layers,
+        n_heads,
+        n_kv_heads,
+        ffn_dim,
+        max_seq_len: 512,
+        rope_theta: 10_000.0,
+        rms_norm_eps: 1e-5,
+        tie_embeddings,
+    };
+    config.validate()?;
+    Ok(config)
+}
+
+/// Infer a [`ModelConfig`] from safetensors tensor shapes
+/// (used when [`crate::MODEL_CONFIG_METADATA_KEY`] is absent).
+pub fn infer_model_config(path: &Path) -> ModelResult<ModelConfig> {
+    let st = MmapSafetensors::open(path)?;
+    infer_config_from_store(&st)
+}
+
+/// Load a [`TransformerLM`] from safetensors using embedded
+/// [`crate::MODEL_CONFIG_METADATA_KEY`] config when present, otherwise
+/// [`infer_model_config`]. Returns `(config, model)`.
+pub fn load_safetensors_auto(path: &Path) -> ModelResult<(ModelConfig, TransformerLM)> {
+    let config = {
+        let st = MmapSafetensors::open(path)?;
+        match ModelConfig::from_safetensors_metadata(st.metadata())? {
+            Some(cfg) => cfg,
+            None => infer_config_from_store(&st)?,
+        }
+    };
+    let model = TransformerLM::load_safetensors(&config, path)?;
+    Ok((config, model))
+}
+
 impl TransformerLM {
     /// Save all model weights to a HuggingFace-compatible `.safetensors` file.
     pub fn save_safetensors(
@@ -460,9 +691,21 @@ impl TransformerLM {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
     use bitos_ai_core::Device;
 
     use super::*;
+    use crate::MODEL_CONFIG_METADATA_KEY;
+
+    fn temp_path(tag: &str) -> std::path::PathBuf {
+        static COUNTER: AtomicU64 = AtomicU64::new(0);
+        let n = COUNTER.fetch_add(1, Ordering::Relaxed);
+        std::env::temp_dir().join(format!(
+            "bitos_ai_{tag}_{}_{n}.safetensors",
+            std::process::id()
+        ))
+    }
 
     #[test]
     fn transformer_safetensors_save_and_mmap_load_are_bit_identical() {
@@ -503,6 +746,161 @@ mod tests {
             logits_before.data().as_f32_slice().unwrap(),
             logits_after.data().as_f32_slice().unwrap()
         );
+    }
+
+    #[test]
+    fn model_config_metadata_roundtrip_and_auto_load_preserves_logits() {
+        let cfg = ModelConfig {
+            vocab_size: 48,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 32,
+            rope_theta: 50_000.0,
+            rms_norm_eps: 1e-6,
+            tie_embeddings: false,
+        };
+        cfg.validate().unwrap();
+
+        let json = cfg.to_metadata_json().unwrap();
+        let mut meta = BTreeMap::new();
+        cfg.insert_safetensors_metadata(&mut meta).unwrap();
+        assert_eq!(
+            meta.get(MODEL_CONFIG_METADATA_KEY).map(String::as_str),
+            Some(json.as_str())
+        );
+
+        let empty = BTreeMap::new();
+        assert!(
+            ModelConfig::from_safetensors_metadata(&empty)
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            ModelConfig::from_safetensors_metadata(&meta)
+                .unwrap()
+                .unwrap(),
+            cfg
+        );
+
+        let mut bad_json = BTreeMap::new();
+        bad_json.insert(MODEL_CONFIG_METADATA_KEY.to_owned(), "not-json".to_owned());
+        assert!(ModelConfig::from_safetensors_metadata(&bad_json).is_err());
+
+        let mut invalid = BTreeMap::new();
+        let invalid_cfg = ModelConfig {
+            n_heads: 0,
+            ..cfg.clone()
+        };
+        invalid.insert(
+            MODEL_CONFIG_METADATA_KEY.to_owned(),
+            invalid_cfg.to_metadata_json().unwrap(),
+        );
+        assert!(matches!(
+            ModelConfig::from_safetensors_metadata(&invalid),
+            Err(ModelError::InvalidConfig(_))
+        ));
+
+        let model = TransformerLM::new(cfg.clone(), 77).unwrap();
+        let tokens = [3usize, 9, 27];
+        let logits_before = model.forward(&tokens, 1, tokens.len()).unwrap();
+
+        let path = temp_path("metadata_auto_load");
+        model.save_safetensors(&path, &meta).unwrap();
+        let (loaded_cfg, reloaded) = load_safetensors_auto(&path).unwrap();
+        assert_eq!(loaded_cfg, cfg);
+        let logits_after = reloaded.forward(&tokens, 1, tokens.len()).unwrap();
+        assert_eq!(
+            logits_before.data().as_f32_slice().unwrap(),
+            logits_after.data().as_f32_slice().unwrap()
+        );
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn auto_loader_infers_config_when_metadata_absent_and_loads_tied_and_untied() {
+        let tied_cfg = ModelConfig {
+            vocab_size: 32,
+            d_model: 16,
+            n_layers: 2,
+            n_heads: 2,
+            n_kv_heads: 1,
+            ffn_dim: 32,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+
+        let tied_path = temp_path("infer_tied");
+        TransformerLM::new(tied_cfg.clone(), 5)
+            .unwrap()
+            .save_safetensors(&tied_path, &BTreeMap::new())
+            .unwrap();
+
+        let inferred = infer_model_config(&tied_path).unwrap();
+        assert_eq!(inferred.vocab_size, 32);
+        assert_eq!(inferred.d_model, 16);
+        assert_eq!(inferred.n_layers, 2);
+        assert_eq!(inferred.ffn_dim, 32);
+        assert_eq!(inferred.max_seq_len, 512);
+        assert!((inferred.rope_theta - 10_000.0).abs() < f32::EPSILON);
+        assert!((inferred.rms_norm_eps - 1e-5).abs() < 1e-9);
+        assert!(inferred.tie_embeddings);
+        assert!(inferred.n_heads >= 1);
+        assert!(inferred.n_kv_heads >= 1);
+        assert!(inferred.n_heads.is_multiple_of(inferred.n_kv_heads));
+        inferred.validate().unwrap();
+
+        let (loaded_cfg, model) = load_safetensors_auto(&tied_path).unwrap();
+        assert_eq!(loaded_cfg, inferred);
+        let logits = model.forward(&[1, 2, 3], 1, 3).unwrap();
+        assert_eq!(logits.dims(), &[1, 3, 32]);
+        assert!(
+            logits
+                .data()
+                .as_f32_slice()
+                .unwrap()
+                .iter()
+                .all(|v| v.is_finite())
+        );
+
+        let untied_cfg = ModelConfig {
+            tie_embeddings: false,
+            ..tied_cfg.clone()
+        };
+        let untied_path = temp_path("infer_untied");
+        TransformerLM::new(untied_cfg, 11)
+            .unwrap()
+            .save_safetensors(&untied_path, &BTreeMap::new())
+            .unwrap();
+
+        let inferred_untied = infer_model_config(&untied_path).unwrap();
+        assert!(!inferred_untied.tie_embeddings);
+        let (cfg_untied, model_untied) = load_safetensors_auto(&untied_path).unwrap();
+        assert!(!cfg_untied.tie_embeddings);
+        assert_eq!(cfg_untied.vocab_size, 32);
+        let logits_untied = model_untied.forward(&[1, 2, 3], 1, 3).unwrap();
+        assert_eq!(logits_untied.dims(), &[1, 3, 32]);
+
+        let corrupt_path = temp_path("corrupt_meta");
+        let mut corrupt_meta = BTreeMap::new();
+        corrupt_meta.insert(MODEL_CONFIG_METADATA_KEY.to_owned(), "{not json".to_owned());
+        TransformerLM::new(tied_cfg, 3)
+            .unwrap()
+            .save_safetensors(&corrupt_path, &corrupt_meta)
+            .unwrap();
+        assert!(load_safetensors_auto(&corrupt_path).is_err());
+
+        let missing = temp_path("missing_file");
+        assert!(load_safetensors_auto(&missing).is_err());
+        assert!(infer_model_config(&missing).is_err());
+
+        let _ = std::fs::remove_file(&tied_path);
+        let _ = std::fs::remove_file(&untied_path);
+        let _ = std::fs::remove_file(&corrupt_path);
     }
 
     #[test]

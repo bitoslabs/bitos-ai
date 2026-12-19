@@ -13,16 +13,16 @@ use bitos_ai_infer::agent::runtime::{AgentConfig, AgentModel, AgentRunResult, Ag
 use bitos_ai_infer::agent::sandbox::SandboxPolicy;
 use bitos_ai_infer::agent::tools::{ToolRegistry, register_json_tools};
 use bitos_ai_infer::sampler::SamplingConfig;
-use bitos_ai_model::{ModelConfig, TransformerLM};
 use bitos_ai_net::nostr::agent_model::NostrAgentModel;
 use bitos_ai_net::nostr::agent_tool::NostrTool;
 use bitos_ai_net::nostr::{
     DvmClient, InMemoryRelayBus, NostrKeypair, RelayPool, WebSocketRelayTransport,
 };
-use bitos_ai_tokenizer::{ByteLevelTokenizer, ChatMessage, Tokenizer};
+use bitos_ai_tokenizer::ChatMessage;
 
 use crate::chat::{ChatBackend, RemoteChatBackend};
 use crate::cli::{AgentArgs, RuntimeModeArg};
+use crate::model_io::{LoadedTokenizer, load_local_model};
 
 /// Adapts an existing streaming [`ChatBackend`] (remote OpenAI-compatible endpoint) to [`AgentModel`].
 struct ChatBackendAgentModel<B: ChatBackend + Send> {
@@ -231,21 +231,12 @@ fn build_tool_runtime(args: &AgentArgs) -> Result<AgentRuntime> {
         .context("failed to initialize agent runtime")
 }
 
-fn build_local_model(args: &AgentArgs) -> Result<LocalAgentModel> {
-    let tokenizer = ByteLevelTokenizer::new();
-    let cfg = ModelConfig {
-        vocab_size: tokenizer.vocab_size(),
-        d_model: 64,
-        n_layers: 2,
-        n_heads: 4,
-        n_kv_heads: 2,
-        ffn_dim: 128,
-        max_seq_len: 512,
-        rope_theta: 10_000.0,
-        rms_norm_eps: 1e-5,
-        tie_embeddings: true,
-    };
-    let model = TransformerLM::new(cfg, 42).context("failed to initialize local TransformerLM")?;
+fn build_local_model(args: &AgentArgs) -> Result<LocalAgentModel<LoadedTokenizer>> {
+    let loaded = load_local_model(
+        args.model.as_deref(),
+        args.tokenizer.as_deref(),
+        "bitos-nano-local",
+    )?;
     let sampling = SamplingConfig {
         temperature: 0.0,
         top_p: 0.9,
@@ -253,7 +244,7 @@ fn build_local_model(args: &AgentArgs) -> Result<LocalAgentModel> {
         seed: 42,
         ..SamplingConfig::default()
     };
-    LocalAgentModel::new(model, tokenizer, sampling)
+    LocalAgentModel::new(loaded.model, loaded.tokenizer, sampling)
         .context("failed to initialize local agent model")
 }
 
@@ -444,6 +435,7 @@ mod tests {
     fn base_args(workspace: &Path) -> AgentArgs {
         AgentArgs {
             model: None,
+            tokenizer: None,
             tools: "file".to_owned(),
             mode: RuntimeModeArg::Local,
             task: None,

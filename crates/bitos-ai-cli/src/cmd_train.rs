@@ -270,7 +270,11 @@ fn save_model_output(model: &TransformerLM, args: &TrainArgs) -> Result<()> {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("failed to create output directory {}", parent.display()))?;
     }
-    let metadata = write_metadata(args);
+    let mut metadata = write_metadata(args);
+    model
+        .config()
+        .insert_safetensors_metadata(&mut metadata)
+        .context("failed to embed model config metadata")?;
     model
         .save_safetensors(path, &metadata)
         .with_context(|| format!("failed to save model weights to {}", path.display()))?;

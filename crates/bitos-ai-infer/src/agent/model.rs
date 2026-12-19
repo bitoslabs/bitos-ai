@@ -1,7 +1,9 @@
 //! Local TransformerLM-backed [`AgentModel`] adapter (T-11.3).
 
 use bitos_ai_model::TransformerLM;
-use bitos_ai_tokenizer::{ByteLevelTokenizer, ChatMessage, ChatTemplate};
+use bitos_ai_tokenizer::{
+    ByteLevelTokenizer, ChatMessage, ChatTemplate, SpecialTokenLookup, Tokenizer,
+};
 
 use crate::engine::GenerationEngine;
 use crate::error::{InferError, InferResult};
@@ -10,19 +12,18 @@ use crate::sampler::SamplingConfig;
 use super::runtime::AgentModel;
 
 /// Local TransformerLM-backed [`AgentModel`] using ChatTemplate + KV-Cache generation.
-pub struct LocalAgentModel {
+pub struct LocalAgentModel<T = ByteLevelTokenizer> {
     model: TransformerLM,
-    tokenizer: ByteLevelTokenizer,
+    tokenizer: T,
     sampling: SamplingConfig,
 }
 
-impl LocalAgentModel {
+impl<T> LocalAgentModel<T>
+where
+    T: Tokenizer + SpecialTokenLookup + Send + Sync + 'static,
+{
     /// Validate `sampling` and wrap the local model/tokenizer.
-    pub fn new(
-        model: TransformerLM,
-        tokenizer: ByteLevelTokenizer,
-        sampling: SamplingConfig,
-    ) -> InferResult<Self> {
+    pub fn new(model: TransformerLM, tokenizer: T, sampling: SamplingConfig) -> InferResult<Self> {
         sampling.validate()?;
         Ok(Self {
             model,
@@ -39,7 +40,7 @@ impl LocalAgentModel {
 
     /// Borrow the tokenizer used to encode/decode chat turns.
     #[must_use]
-    pub const fn tokenizer(&self) -> &ByteLevelTokenizer {
+    pub const fn tokenizer(&self) -> &T {
         &self.tokenizer
     }
 
@@ -50,7 +51,10 @@ impl LocalAgentModel {
     }
 }
 
-impl AgentModel for LocalAgentModel {
+impl<T> AgentModel for LocalAgentModel<T>
+where
+    T: Tokenizer + SpecialTokenLookup + Send + Sync + 'static,
+{
     fn complete(&mut self, messages: &[ChatMessage], max_new_tokens: usize) -> InferResult<String> {
         let mut sampling = self.sampling.clone();
         sampling.max_new_tokens = max_new_tokens;
@@ -90,6 +94,29 @@ mod tests {
     use bitos_ai_tokenizer::Tokenizer;
 
     use super::*;
+
+    #[derive(Debug, Clone)]
+    struct WrappedTokenizer(ByteLevelTokenizer);
+
+    impl Tokenizer for WrappedTokenizer {
+        fn encode(&self, text: &str) -> bitos_ai_tokenizer::TokenizerResult<Vec<u32>> {
+            self.0.encode(text)
+        }
+
+        fn decode(&self, tokens: &[u32]) -> bitos_ai_tokenizer::TokenizerResult<String> {
+            self.0.decode(tokens)
+        }
+
+        fn vocab_size(&self) -> usize {
+            self.0.vocab_size()
+        }
+    }
+
+    impl SpecialTokenLookup for WrappedTokenizer {
+        fn lookup_special_token(&self, token: &str) -> Option<u32> {
+            self.0.lookup_special_token(token)
+        }
+    }
 
     fn tiny_model(max_seq_len: usize) -> (TransformerLM, ByteLevelTokenizer, SamplingConfig) {
         let tokenizer = ByteLevelTokenizer::new();
@@ -147,5 +174,17 @@ mod tests {
             ..SamplingConfig::greedy(4)
         };
         assert!(LocalAgentModel::new(model, tokenizer, invalid).is_err());
+    }
+
+    #[test]
+    fn local_agent_model_supports_custom_tokenizer_types() {
+        let (model, tokenizer, sampling) = tiny_model(32);
+        let mut agent = LocalAgentModel::new(model, WrappedTokenizer(tokenizer), sampling).unwrap();
+        assert_eq!(
+            agent.tokenizer().vocab_size(),
+            agent.model().config().vocab_size
+        );
+        let messages = vec![ChatMessage::user("Hello")];
+        assert!(agent.complete(&messages, 2).is_ok());
     }
 }

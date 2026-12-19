@@ -2,6 +2,8 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+use std::collections::BTreeMap;
+
 pub mod attention;
 pub mod block;
 pub mod error;
@@ -32,11 +34,14 @@ pub use paged_kv::{
 };
 pub use registry::{ModelManifestEntry, ModelRegistry, compute_file_sha256};
 pub use rope::{RopeScaling, RotaryEmbedding};
-pub use safetensors::{MmapSafetensors, SafetensorInfo, save_safetensors};
+pub use safetensors::{
+    MODEL_CONFIG_METADATA_KEY, MmapSafetensors, SafetensorInfo, infer_model_config,
+    load_safetensors_auto, save_safetensors,
+};
 pub use transformer::TransformerLM;
 
 /// Hyperparameters for a decoder-only Transformer (RoPE, GQA, SwiGLU, Pre-Norm RMSNorm).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModelConfig {
     pub vocab_size: usize,
     pub d_model: usize,
@@ -184,6 +189,42 @@ impl ModelConfig {
             )));
         }
         Ok(())
+    }
+
+    /// Serialize this config to compact JSON for safetensors metadata.
+    pub fn to_metadata_json(&self) -> ModelResult<String> {
+        serde_json::to_string(self).map_err(|err| {
+            ModelError::UnsupportedFormat(format!("failed to serialize model config: {err}"))
+        })
+    }
+
+    /// Insert the JSON config into a safetensors metadata map.
+    pub fn insert_safetensors_metadata(
+        &self,
+        metadata: &mut BTreeMap<String, String>,
+    ) -> ModelResult<()> {
+        metadata.insert(
+            MODEL_CONFIG_METADATA_KEY.to_owned(),
+            self.to_metadata_json()?,
+        );
+        Ok(())
+    }
+
+    /// Extract and validate config from safetensors metadata; `Ok(None)` if the key is absent.
+    /// Returns `Err` if the key is present but invalid JSON or fails [`Self::validate`].
+    pub fn from_safetensors_metadata(
+        metadata: &BTreeMap<String, String>,
+    ) -> ModelResult<Option<Self>> {
+        let Some(raw) = metadata.get(MODEL_CONFIG_METADATA_KEY) else {
+            return Ok(None);
+        };
+        let cfg: Self = serde_json::from_str(raw).map_err(|err| {
+            ModelError::UnsupportedFormat(format!(
+                "invalid model config JSON in `{MODEL_CONFIG_METADATA_KEY}`: {err}"
+            ))
+        })?;
+        cfg.validate()?;
+        Ok(Some(cfg))
     }
 }
 

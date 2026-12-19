@@ -12,16 +12,15 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bitos_ai_infer::{Sampler, SamplingConfig, StandardSampler, Utf8StreamDecoder};
-use bitos_ai_model::{ModelConfig, TransformerLM};
 use bitos_ai_net::nostr::{
     DvmClient, InMemoryRelayBus, NostrKeypair, RelayPool, RelayTransport, WebSocketRelayTransport,
 };
 use bitos_ai_tokenizer::{
-    ByteLevelTokenizer, ChatMessage, ChatRole, ChatTemplate, SpecialTokenLookup, SpecialTokens,
-    Tokenizer,
+    ChatMessage, ChatRole, ChatTemplate, SpecialTokenLookup, SpecialTokens, Tokenizer,
 };
 
 use crate::cli::{ChatArgs, RuntimeModeArg};
+use crate::model_io::{LoadedTokenizer, load_local_model};
 
 const DEFAULT_SYSTEM_PROMPT: &str =
     "You are BitOS Intelligence, a helpful local-first AI assistant.";
@@ -45,33 +44,19 @@ pub trait ChatBackend {
 /// Local in-process autoregressive streaming backend (`--mode local`).
 pub struct LocalChatBackend {
     model_name: String,
-    model: TransformerLM,
-    tokenizer: ByteLevelTokenizer,
+    model: bitos_ai_model::TransformerLM,
+    tokenizer: LoadedTokenizer,
     sampling: SamplingConfig,
 }
 
 impl LocalChatBackend {
     /// Initialize a local demo/edge `TransformerLM` chat backend from [`ChatArgs`].
     pub fn from_args(args: &ChatArgs) -> Result<Self> {
-        let tokenizer = ByteLevelTokenizer::new();
-        let cfg = ModelConfig {
-            vocab_size: tokenizer.vocab_size(),
-            d_model: 64,
-            n_layers: 2,
-            n_heads: 4,
-            n_kv_heads: 2,
-            ffn_dim: 128,
-            max_seq_len: 512,
-            rope_theta: 10_000.0,
-            rms_norm_eps: 1e-5,
-            tie_embeddings: true,
-        };
-        let model =
-            TransformerLM::new(cfg, 42).context("failed to initialize local TransformerLM")?;
-        let model_name = args.model.as_ref().map_or_else(
-            || "bitos-nano-local".to_owned(),
-            |p| p.display().to_string(),
-        );
+        let loaded = load_local_model(
+            args.model.as_deref(),
+            args.tokenizer.as_deref(),
+            "bitos-nano-local",
+        )?;
         let sampling = SamplingConfig {
             temperature: args.temp,
             top_p: args.top_p,
@@ -80,9 +65,9 @@ impl LocalChatBackend {
             ..SamplingConfig::default()
         };
         Ok(Self {
-            model_name,
-            model,
-            tokenizer,
+            model_name: loaded.model_name,
+            model: loaded.model,
+            tokenizer: loaded.tokenizer,
             sampling,
         })
     }
@@ -737,6 +722,7 @@ mod tests {
             endpoint: None,
             npub: None,
             relays: None,
+            tokenizer: None,
             temp: 0.0,
             top_p: 0.9,
             max_tokens: 6,
@@ -890,6 +876,7 @@ mod tests {
             endpoint: None,
             npub: None,
             relays: Some("not-a-relay".to_owned()),
+            tokenizer: None,
             temp: 0.7,
             top_p: 0.9,
             max_tokens: 16,

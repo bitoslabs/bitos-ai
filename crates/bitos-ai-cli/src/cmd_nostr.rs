@@ -10,13 +10,12 @@ use bitos_ai_data::{
     NostrCorpusCollector, NostrNoteRecord, ShardWriter, WebOfTrustGraph, WotConfig,
 };
 use bitos_ai_infer::{GenerationEngine, SamplingConfig};
-use bitos_ai_model::{ModelConfig, TransformerLM};
 use bitos_ai_net::nostr::{
     DvmProvider, DvmTextRequest, GateDecision, GatePolicy, KIND_CASHU_NUTZAP,
     KIND_DVM_TEXT_GEN_REQUEST, KIND_ZAP_RECEIPT, NostrEvent, NostrFilter, NostrKeypair,
     ProviderGate, RelayPool, RelayTransport, WebSocketRelayTransport,
 };
-use bitos_ai_tokenizer::{ByteLevelTokenizer, SpecialTokenLookup, SpecialTokens, Tokenizer};
+use bitos_ai_tokenizer::{ByteLevelTokenizer, SpecialTokenLookup, SpecialTokens};
 
 /// Parse a comma-separated relay URL list, trimming whitespace and dropping empty entries.
 fn parse_relays(relays: &str) -> Result<Vec<String>> {
@@ -168,22 +167,6 @@ fn resolve_provider_keys(nsec: Option<&str>) -> Result<NostrKeypair> {
     Ok(NostrKeypair::generate_seeded(77))
 }
 
-fn build_demo_model(tokenizer: &ByteLevelTokenizer) -> Result<TransformerLM> {
-    let config = ModelConfig {
-        vocab_size: tokenizer.vocab_size(),
-        d_model: 64,
-        n_layers: 2,
-        n_heads: 4,
-        n_kv_heads: 2,
-        ffn_dim: 128,
-        max_seq_len: 512,
-        rope_theta: 10_000.0,
-        rms_norm_eps: 1e-5,
-        tie_embeddings: true,
-    };
-    TransformerLM::new(config, 42).context("failed to initialize DVM TransformerLM")
-}
-
 fn build_provider_gate(
     pow_bits: u8,
     price_msats: u64,
@@ -281,9 +264,8 @@ pub fn run_nostr_dvm(
         .context("failed to initialize Nostr relay pool")?;
     let provider = DvmProvider::new(provider_keys.clone(), pool).with_require_nip44(require_nip44);
 
-    let tokenizer = ByteLevelTokenizer::new();
-    let transformer = build_demo_model(&tokenizer)?;
-    let engine = GenerationEngine::new(&transformer, &tokenizer);
+    let loaded = crate::model_io::load_local_model(model, None, "bitos-nano-dvm")?;
+    let engine = GenerationEngine::new(&loaded.model, &loaded.tokenizer);
     let mut gate = build_provider_gate(pow_bits, price_msats, &pubkey_hex);
 
     let mut handled = 0usize;
