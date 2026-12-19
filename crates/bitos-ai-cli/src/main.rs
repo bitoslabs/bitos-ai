@@ -7,6 +7,7 @@ mod cmd_data;
 mod cmd_hub;
 mod cmd_marketplace;
 mod cmd_nostr;
+mod cmd_p2p;
 mod cmd_quantize;
 mod cmd_train;
 mod cmd_worker;
@@ -183,6 +184,39 @@ fn build_serve_security(args: &cli::ServeArgs) -> Result<bitos_ai_api::SecurityC
 }
 
 #[cfg(feature = "http")]
+fn build_serve_tls(args: &cli::ServeArgs) -> Result<Option<bitos_ai_api::TlsConfig>> {
+    use bitos_ai_api::TlsConfig;
+
+    if args.tls_cert.is_empty() && args.tls_key.is_none() {
+        return Ok(None);
+    }
+    if args.tls_cert.is_empty() {
+        bail!("--tls-cert is required when --tls-key is provided");
+    }
+    let Some(key_path) = args.tls_key.as_ref() else {
+        bail!("--tls-key is required when --tls-cert is provided");
+    };
+    let mut chain = Vec::with_capacity(args.tls_cert.len());
+    for path in &args.tls_cert {
+        let bytes = std::fs::read(path)
+            .with_context(|| format!("failed to read TLS certificate {}", path.display()))?;
+        if bytes.is_empty() {
+            bail!("TLS certificate file {} is empty", path.display());
+        }
+        chain.push(bytes);
+    }
+    let key_bytes = std::fs::read(key_path)
+        .with_context(|| format!("failed to read TLS private key {}", key_path.display()))?;
+    if key_bytes.is_empty() {
+        bail!("TLS private key file {} is empty", key_path.display());
+    }
+    let tls = TlsConfig::from_der(chain, key_bytes);
+    tls.validate()
+        .context("invalid TLS certificate/key material (expected DER chain + PKCS#8 key)")?;
+    Ok(Some(tls))
+}
+
+#[cfg(feature = "http")]
 fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     use std::sync::Arc;
 
@@ -221,17 +255,35 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
         security.request_timeout_secs
     );
 
+    let tls = build_serve_tls(args)?;
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    if let Some(tls) = tls.as_ref() {
+        println!(
+            "TLS: enabled ({} DER certificate(s), PKCS#8 and key redacted)",
+            tls.cert_chain_der.len()
+        );
+    }
     println!(
-        "Starting BitOS Intelligence OpenAI API server on http://{}",
+        "Starting BitOS Intelligence OpenAI API server on {scheme}://{}",
         args.bind
     );
     let rt = tokio::runtime::Runtime::new().context("failed to start tokio runtime")?;
-    rt.block_on(bitos_ai_api::serve_with_security(
-        &args.bind,
-        AppState::new(svc),
-        security,
-    ))
-    .context("HTTP server failed")
+    if let Some(tls) = tls {
+        rt.block_on(bitos_ai_api::serve_tls_with_security(
+            &args.bind,
+            AppState::new(svc),
+            security,
+            tls,
+        ))
+        .context("HTTPS server failed")
+    } else {
+        rt.block_on(bitos_ai_api::serve_with_security(
+            &args.bind,
+            AppState::new(svc),
+            security,
+        ))
+        .context("HTTP server failed")
+    }
 }
 
 #[cfg(not(feature = "http"))]
@@ -445,6 +497,7 @@ fn main() -> Result<()> {
         Commands::Worker(args) => cmd_worker::run_worker(args)?,
         Commands::Agent(args) => agent::run_agent(args)?,
         Commands::Marketplace(args) => cmd_marketplace::run_marketplace(args)?,
+        Commands::P2p { action } => cmd_p2p::run_p2p_action(action)?,
     }
 
     Ok(())
@@ -542,6 +595,8 @@ mod serve_security_tests {
             nip98_auth: false,
             rate_limit_rpm: None,
             request_timeout_secs: 120,
+            tls_cert: Vec::new(),
+            tls_key: None,
         }
     }
 
@@ -599,6 +654,96 @@ mod serve_security_tests {
         short.request_timeout_secs = 30;
         let cfg = build_serve_security(&short).unwrap();
         assert_eq!(cfg.request_timeout_secs, 30);
+    }
+
+    fn tls_fixture(name: &str) -> std::path::PathBuf {
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("tests/fixtures")
+            .join(name)
+    }
+
+    #[test]
+    fn build_serve_tls_returns_none_without_flags() {
+        let args = serve_args(None);
+        assert!(build_serve_tls(&args).unwrap().is_none());
+    }
+
+    #[test]
+    fn build_serve_tls_requires_cert_and_key_together() {
+        let cert = tls_fixture("server_cert.der");
+        let key = tls_fixture("server_key_pkcs8.der");
+
+        let mut cert_only = serve_args(None);
+        cert_only.tls_cert = vec![cert.clone()];
+        assert!(build_serve_tls(&cert_only).is_err());
+
+        let mut key_only = serve_args(None);
+        key_only.tls_key = Some(key);
+        assert!(build_serve_tls(&key_only).is_err());
+    }
+
+    #[test]
+    fn build_serve_tls_reads_and_validates_der_chain_and_key() {
+        let cert = tls_fixture("server_cert.der");
+        let ca = tls_fixture("ca_cert.der");
+        let key = tls_fixture("server_key_pkcs8.der");
+
+        let mut args = serve_args(None);
+        args.tls_cert = vec![cert.clone(), ca];
+        args.tls_key = Some(key);
+        let tls = build_serve_tls(&args).unwrap().unwrap();
+        assert_eq!(tls.cert_chain_der.len(), 2);
+        assert_ne!(tls.private_key_der.len(), 0);
+        let debug = format!("{tls:?}");
+        assert!(debug.contains("<redacted>"), "{debug}");
+        assert!(!debug.contains(&format!("{:?}", tls.private_key_der)));
+
+        let mut missing_cert = serve_args(None);
+        missing_cert.tls_cert = vec![std::path::PathBuf::from("/nonexistent/bitos-cert.der")];
+        missing_cert.tls_key = Some(tls_fixture("server_key_pkcs8.der"));
+        assert!(build_serve_tls(&missing_cert).is_err());
+
+        let mut empty_cert = serve_args(None);
+        let tmp =
+            std::env::temp_dir().join(format!("bitos-ai-empty-cert-{}.der", std::process::id()));
+        std::fs::write(&tmp, []).unwrap();
+        empty_cert.tls_cert = vec![tmp.clone()];
+        empty_cert.tls_key = Some(tls_fixture("server_key_pkcs8.der"));
+        assert!(build_serve_tls(&empty_cert).is_err());
+        let _ = std::fs::remove_file(&tmp);
+
+        let mut invalid_key = serve_args(None);
+        invalid_key.tls_cert = vec![cert];
+        let bad_key =
+            std::env::temp_dir().join(format!("bitos-ai-bad-key-{}.der", std::process::id()));
+        std::fs::write(&bad_key, b"not-a-key").unwrap();
+        invalid_key.tls_key = Some(bad_key.clone());
+        assert!(build_serve_tls(&invalid_key).is_err());
+        let _ = std::fs::remove_file(&bad_key);
+    }
+
+    #[test]
+    fn cli_parses_serve_tls_flags() {
+        use clap::Parser;
+
+        let cli = Cli::try_parse_from([
+            "bitos-ai",
+            "serve",
+            "--tls-cert",
+            "leaf.der,ca.der",
+            "--tls-key",
+            "key.der",
+        ])
+        .unwrap();
+        match cli.command {
+            Commands::Serve(s) => {
+                assert_eq!(s.tls_cert.len(), 2);
+                assert_eq!(s.tls_cert[0], std::path::PathBuf::from("leaf.der"));
+                assert_eq!(s.tls_cert[1], std::path::PathBuf::from("ca.der"));
+                assert_eq!(s.tls_key, Some(std::path::PathBuf::from("key.der")));
+            }
+            _ => panic!("expected serve command"),
+        }
     }
 }
 

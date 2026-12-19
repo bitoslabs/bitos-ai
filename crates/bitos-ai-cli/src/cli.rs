@@ -65,6 +65,50 @@ pub enum Commands {
     Agent(AgentArgs),
     /// Interact with the Compute Marketplace HTTP API (workers, jobs, escrow, tick).
     Marketplace(MarketplaceArgs),
+    /// QUIC P2P cluster certificate utilities.
+    P2p {
+        #[command(subcommand)]
+        action: P2pAction,
+    },
+}
+
+/// P2P subcommands for the QUIC P2P stack.
+#[derive(Debug, Subcommand)]
+pub enum P2pAction {
+    /// Generate a cluster CA and DER node certificates for `worker --p2p-cert/--p2p-key/--p2p-ca`.
+    Keygen(P2pKeygenArgs),
+}
+
+/// Arguments for `bitos-ai p2p keygen`.
+#[derive(Debug, Args)]
+pub struct P2pKeygenArgs {
+    /// Output directory for generated DER certificate/key files (created if missing).
+    #[arg(long, env = "BITOS_AI_P2P_OUTPUT", value_name = "DIR")]
+    pub output: PathBuf,
+    /// Number of node certificates to generate (1..=64).
+    #[arg(long, env = "BITOS_AI_P2P_NODES", default_value_t = 1)]
+    pub nodes: usize,
+    /// Certificate common name for generated node certificates.
+    #[arg(long, env = "BITOS_AI_P2P_COMMON_NAME", default_value = "localhost")]
+    pub common_name: String,
+    /// Comma-separated DNS subject alternative names (e.g. `localhost,node.local`).
+    #[arg(long, env = "BITOS_AI_P2P_DNS", default_value = "localhost")]
+    pub dns: String,
+    /// Comma-separated IP subject alternative names (e.g. `127.0.0.1`).
+    #[arg(long, env = "BITOS_AI_P2P_IP", default_value = "127.0.0.1")]
+    pub ip: String,
+    /// Certificate validity in days (1..=36500) for the CA and node certificates.
+    #[arg(long, env = "BITOS_AI_P2P_DAYS", default_value_t = 3_650)]
+    pub days: u32,
+    /// Common name for the generated cluster CA certificate.
+    #[arg(long, env = "BITOS_AI_P2P_CA_NAME", default_value = "BitOS Cluster CA")]
+    pub ca_name: String,
+    /// Overwrite existing certificate/key files in the output directory.
+    #[arg(long, default_value_t = false)]
+    pub force: bool,
+    /// Print a pretty JSON summary of the written files instead of human-readable output.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 #[derive(Debug, Subcommand)]
@@ -223,6 +267,12 @@ pub struct ServeArgs {
     /// Per-request execution timeout in seconds (0 disables timeout).
     #[arg(long, env = "BITOS_AI_REQUEST_TIMEOUT_SECS", default_value_t = 120)]
     pub request_timeout_secs: u64,
+    /// DER-encoded TLS certificate chain files (leaf first; comma-separated or repeated) to serve HTTPS.
+    #[arg(long, env = "BITOS_AI_TLS_CERT", value_delimiter = ',')]
+    pub tls_cert: Vec<PathBuf>,
+    /// DER-encoded PKCS#8 private key file for native HTTPS (required with `--tls-cert`).
+    #[arg(long, env = "BITOS_AI_TLS_KEY")]
+    pub tls_key: Option<PathBuf>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -747,6 +797,68 @@ mod tests {
                 "bitos-p2p://b?direct=127.0.0.1:2".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn parses_p2p_keygen_subcommand_and_defaults() {
+        let defaults =
+            Cli::try_parse_from(["bitos-ai", "p2p", "keygen", "--output", "certs"]).unwrap();
+        let Commands::P2p { action } = defaults.command else {
+            panic!("expected p2p subcommand");
+        };
+        let P2pAction::Keygen(args) = action;
+        assert_eq!(args.output, PathBuf::from("certs"));
+        assert_eq!(args.nodes, 1);
+        assert_eq!(args.common_name, "localhost");
+        assert_eq!(args.dns, "localhost");
+        assert_eq!(args.ip, "127.0.0.1");
+        assert_eq!(args.days, 3_650);
+        assert_eq!(args.ca_name, "BitOS Cluster CA");
+        assert!(!args.force);
+        assert!(!args.json);
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "p2p",
+            "keygen",
+            "--output",
+            "out",
+            "--nodes",
+            "2",
+            "--common-name",
+            "node.example",
+            "--dns",
+            "localhost,node.local",
+            "--ip",
+            "127.0.0.1,::1",
+            "--days",
+            "30",
+            "--ca-name",
+            "Test CA",
+            "--force",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            parsed.command,
+            Commands::P2p {
+                action: P2pAction::Keygen(ref p)
+            } if p.output.as_path() == std::path::Path::new("out")
+                && p.nodes == 2
+                && p.common_name == "node.example"
+                && p.dns == "localhost,node.local"
+                && p.ip == "127.0.0.1,::1"
+                && p.days == 30
+                && p.ca_name == "Test CA"
+                && p.force
+                && p.json
+        ));
+
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "p2p", "keygen"]).is_err(),
+            "missing --output must be rejected"
+        );
+        assert!(Cli::try_parse_from(["bitos-ai", "p2p", "bogus"]).is_err());
     }
 
     #[test]

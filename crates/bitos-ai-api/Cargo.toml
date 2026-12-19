@@ -13,6 +13,7 @@ http = [
     "dep:serde",
     "dep:serde_json",
     "dep:futures-util",
+    "dep:tokio-rustls",
 ]
 ws = ["http", "axum/ws"]
 
@@ -24,10 +25,11 @@ bitos-ai-tokenizer.workspace = true
 thiserror.workspace = true
 
 axum = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true, features = ["time", "io-util"] }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

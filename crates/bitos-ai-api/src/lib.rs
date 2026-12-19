@@ -12,6 +12,8 @@ pub mod routes;
 #[cfg(feature = "http")]
 pub mod security;
 pub mod service;
+#[cfg(feature = "http")]
+pub mod tls;
 #[cfg(feature = "ws")]
 pub mod ws;
 
@@ -26,6 +28,8 @@ pub use routes::{AppState, build_router, build_router_with_security, serve, serv
 #[cfg(feature = "http")]
 pub use security::{KIND_NIP98_HTTP_AUTH, RateLimiter, SecurityConfig, SecurityState};
 pub use service::{InferenceService, LocalInferenceService, ServiceChatMessage};
+#[cfg(feature = "http")]
+pub use tls::{TlsConfig, TlsListener, serve_tls, serve_tls_with_security};
 #[cfg(feature = "ws")]
 pub use ws::{WsClientMessage, WsServerMessage, drive_ws_session, ws_chat_handler};
 

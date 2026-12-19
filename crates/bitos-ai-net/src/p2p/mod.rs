@@ -1,6 +1,8 @@
 //! P2P binary tensor data plane, Distributed Pipeline Parallelism, DiLoCo training,
 //! LoRA Swarm merging, and fault-tolerant failover (T-10.3, T-10.4, T-10.5 & T-10.6).
 
+#[cfg(feature = "p2p-quic")]
+pub mod cert;
 pub mod diloco;
 pub mod fault_tolerance;
 pub mod lora_swarm;
@@ -12,6 +14,10 @@ pub mod signaling;
 pub mod tensor_wire;
 pub mod transport;
 
+#[cfg(feature = "p2p-quic")]
+pub use cert::{
+    ClusterCertBundle, NodeCertBundle, NodeCertSpec, generate_cluster, validate_node_spec,
+};
 #[cfg(feature = "p2p-quic")]
 pub use quic_transport::{QuicP2pTransport, QuicTransportConfig};
 #[cfg(feature = "nostr")]
