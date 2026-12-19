@@ -279,7 +279,7 @@ pub fn run_nostr_dvm(
         .context("failed to initialize Nostr WebSocket relay transport")?;
     let pool = RelayPool::new(relay_urls, transport.clone())
         .context("failed to initialize Nostr relay pool")?;
-    let provider = DvmProvider::new(provider_keys, pool);
+    let provider = DvmProvider::new(provider_keys.clone(), pool).with_require_nip44(require_nip44);
 
     let tokenizer = ByteLevelTokenizer::new();
     let transformer = build_demo_model(&tokenizer)?;
@@ -321,6 +321,18 @@ pub fn run_nostr_dvm(
                     continue;
                 }
             };
+
+            if require_nip44 && !request.encrypted {
+                println!(
+                    "Rejected DVM request {}: provider requires NIP-44 encrypted requests",
+                    request.event_id
+                );
+                handled += 1;
+                if reached_job_limit(handled, max_jobs) {
+                    return Ok(());
+                }
+                continue;
+            }
 
             if let Some(gate) = gate.as_mut() {
                 let decision = evaluate_request_gate(
@@ -380,7 +392,11 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use bitos_ai_data::MmapShard;
-    use bitos_ai_net::nostr::{KIND_DVM_JOB_FEEDBACK, KIND_DVM_TEXT_GEN_RESULT, leading_zero_bits};
+    use bitos_ai_net::nostr::keys::to_hex;
+    use bitos_ai_net::nostr::{
+        KIND_DVM_JOB_FEEDBACK, KIND_DVM_TEXT_GEN_RESULT, Nip44Cipher, leading_zero_bits,
+        x25519_pubkey,
+    };
     use tungstenite::Message;
 
     use super::*;
@@ -774,6 +790,125 @@ mod tests {
                 .iter()
                 .all(|event| event.kind != KIND_DVM_TEXT_GEN_RESULT)
         );
+    }
+
+    #[test]
+    fn nostr_dvm_require_nip44_rejects_plaintext_request_and_terminates() {
+        let provider_keys = NostrKeypair::generate_seeded(811);
+        let client_keys = NostrKeypair::generate_seeded(812);
+        let provider_nsec = provider_keys.nsec().unwrap();
+        let provider_pubkey = provider_keys.pubkey_hex();
+
+        let request = DvmTextRequest::build_event(
+            &client_keys,
+            "plaintext prompt",
+            Some("bitos-nano"),
+            Some(4),
+            Some(&provider_pubkey),
+        )
+        .unwrap();
+        let request_id = request.id.clone();
+
+        let relay = MockWsRelay::start(vec![request]);
+        run_nostr_dvm(
+            &relay.url(),
+            Some(&provider_nsec),
+            None,
+            true,
+            0,
+            0,
+            Some(1),
+            0,
+        )
+        .unwrap();
+
+        let events = relay.events();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].id, request_id);
+        assert_eq!(events[0].kind, KIND_DVM_TEXT_GEN_REQUEST);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind != KIND_DVM_JOB_FEEDBACK
+                    && event.kind != KIND_DVM_TEXT_GEN_RESULT)
+        );
+    }
+
+    #[test]
+    fn nostr_dvm_processes_encrypted_request_and_publishes_ciphertext() {
+        let provider_keys = NostrKeypair::generate_seeded(821);
+        let client_keys = NostrKeypair::generate_seeded(822);
+        let provider_nsec = provider_keys.nsec().unwrap();
+        let provider_x25519_bytes = x25519_pubkey(&provider_keys);
+        let provider_x25519_hex = to_hex(&provider_x25519_bytes);
+
+        let request = DvmTextRequest::build_encrypted_event(
+            &client_keys,
+            &provider_x25519_hex,
+            "SECRET PROMPT",
+            Some("bitos-nano"),
+            Some(4),
+            Some(&provider_keys.pubkey_hex()),
+        )
+        .unwrap();
+
+        let relay = MockWsRelay::start(vec![request]);
+        run_nostr_dvm(
+            &relay.url(),
+            Some(&provider_nsec),
+            None,
+            true,
+            0,
+            0,
+            Some(1),
+            0,
+        )
+        .unwrap();
+
+        let events = relay.events();
+        let request_event = events
+            .iter()
+            .find(|event| event.kind == KIND_DVM_TEXT_GEN_REQUEST)
+            .unwrap();
+        assert!(!request_event.content.contains("SECRET PROMPT"));
+        assert!(
+            request_event
+                .tags
+                .iter()
+                .flatten()
+                .all(|value| !value.contains("SECRET PROMPT"))
+        );
+
+        let cipher = Nip44Cipher::between(&client_keys, &provider_x25519_bytes);
+        let feedbacks: Vec<&NostrEvent> = events
+            .iter()
+            .filter(|event| event.kind == KIND_DVM_JOB_FEEDBACK)
+            .collect();
+        assert_ne!(feedbacks.len(), 0);
+        for feedback in &feedbacks {
+            assert!(!feedback.content.contains("SECRET PROMPT"));
+            if !feedback.content.is_empty() {
+                assert!(cipher.decrypt(&feedback.content).is_ok());
+            }
+        }
+
+        let results: Vec<&NostrEvent> = events
+            .iter()
+            .filter(|event| event.kind == KIND_DVM_TEXT_GEN_RESULT)
+            .collect();
+        assert_eq!(results.len(), 1);
+        let result = results[0];
+        assert_eq!(result.first_tag_value("encrypted"), Some("nip44"));
+        assert_eq!(
+            result.first_tag_value("x25519"),
+            Some(provider_x25519_hex.as_str())
+        );
+        assert_ne!(result.content, "");
+        assert!(!result.content.contains("SECRET PROMPT"));
+        let decrypted = cipher
+            .decrypt(&result.content)
+            .expect("encrypted DVM result must decrypt for the client");
+        assert_ne!(decrypted, "");
     }
 
     #[test]

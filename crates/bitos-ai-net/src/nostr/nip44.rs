@@ -9,10 +9,16 @@
 //! Relays only observe opaque Base64 ciphertext; only the client and target provider
 //! holding the matching secret key can decrypt prompts or responses (Rule #13).
 
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
+
 use sha2::{Digest, Sha256};
 
 use crate::error::{NetError, NetResult};
 use crate::nostr::keys::NostrKeypair;
+
+/// Monotonic per-process nonce counter mixed into every generated nonce.
+static NONCE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
 /// NIP-44 protocol version byte.
 pub const NIP44_VERSION: u8 = 2;
@@ -558,6 +564,28 @@ impl Nip44Cipher {
         Self::from_conversation_key(derive_conversation_key(local, peer_x25519_pub))
     }
 
+    /// Derive a unique 32-byte nonce from this conversation key, process-local counter,
+    /// current time, and process ID.
+    fn fresh_nonce(&self) -> [u8; 32] {
+        let counter = NONCE_COUNTER.fetch_add(1, Ordering::Relaxed);
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.as_nanos());
+        let pid = u64::from(std::process::id());
+        let mut hasher = Sha256::new();
+        hasher.update(self.conversation_key);
+        hasher.update(counter.to_le_bytes());
+        hasher.update(nanos.to_le_bytes());
+        hasher.update(pid.to_le_bytes());
+        hasher.finalize().into()
+    }
+
+    /// Encrypt UTF-8 `plaintext` with a fresh unique 32-byte nonce, returning Base64 NIP-44 v2 payload.
+    pub fn encrypt(&self, plaintext: &str) -> NetResult<String> {
+        let nonce = self.fresh_nonce();
+        self.encrypt_with_nonce(plaintext, &nonce)
+    }
+
     /// Encrypt UTF-8 `plaintext` with an explicit 32-byte `nonce`, returning Base64 NIP-44 v2 payload.
     pub fn encrypt_with_nonce(&self, plaintext: &str, nonce: &[u8; 32]) -> NetResult<String> {
         let padded = pad_plaintext(plaintext.as_bytes())?;
@@ -606,5 +634,33 @@ impl Nip44Cipher {
         let plaintext = unpad_plaintext(&padded)?;
         String::from_utf8(plaintext)
             .map_err(|err| NetError::Nostr(format!("decrypted NIP-44 payload is not UTF-8: {err}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn encrypt_uses_fresh_nonce_and_rejects_tampered_payload() {
+        let client = NostrKeypair::generate_seeded(7_101);
+        let provider = NostrKeypair::generate_seeded(7_102);
+        let client_cipher = Nip44Cipher::between(&client, &x25519_pubkey(&provider));
+        let provider_cipher = Nip44Cipher::between(&provider, &x25519_pubkey(&client));
+
+        let first = client_cipher.encrypt("same").unwrap();
+        let second = client_cipher.encrypt("same").unwrap();
+
+        // Fresh unique nonces must produce distinct ciphertexts.
+        assert_ne!(first, second);
+        assert_eq!(provider_cipher.decrypt(&first).unwrap(), "same");
+        assert_eq!(provider_cipher.decrypt(&second).unwrap(), "same");
+
+        // Tampering with the final Base64 character must fail authentication.
+        let mut tampered = first.into_bytes();
+        let last = tampered.len() - 1;
+        tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
+        let tampered = String::from_utf8(tampered).unwrap();
+        assert!(provider_cipher.decrypt(&tampered).is_err());
     }
 }
