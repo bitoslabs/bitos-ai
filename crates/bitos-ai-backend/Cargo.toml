@@ -11,13 +11,16 @@ cpu = ["dep:rayon"]
 simd = []
 metal = []
 cuda = []
-wgpu = []
+wgpu = ["dep:wgpu", "dep:bytemuck", "dep:pollster"]
 candle = []
 burn = []
 
 [dependencies]
 bitos-ai-core.workspace = true
 rayon = { workspace = true, optional = true }
+wgpu = { version = "24.0.5", optional = true }
+bytemuck = { version = "1.25", features = ["derive"], optional = true }
+pollster = { version = "0.4", optional = true }
 
 [dev-dependencies]
 criterion.workspace = true
