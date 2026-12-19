@@ -353,7 +353,21 @@ const fn role_str(role: ChatRole) -> &'static str {
 fn insert_sampling(payload: &mut Map<String, Value>, config: &SamplingConfig, stream: bool) {
     payload.insert("max_tokens".to_owned(), json!(config.max_new_tokens));
     payload.insert("temperature".to_owned(), json!(config.temperature));
+    payload.insert("top_k".to_owned(), json!(config.top_k));
     payload.insert("top_p".to_owned(), json!(config.top_p));
+    payload.insert("min_p".to_owned(), json!(config.min_p));
+    payload.insert(
+        "repetition_penalty".to_owned(),
+        json!(config.repetition_penalty),
+    );
+    payload.insert(
+        "frequency_penalty".to_owned(),
+        json!(config.frequency_penalty),
+    );
+    payload.insert(
+        "presence_penalty".to_owned(),
+        json!(config.presence_penalty),
+    );
     payload.insert("seed".to_owned(), json!(config.seed));
     payload.insert("stream".to_owned(), Value::Bool(stream));
     if !config.stop_sequences.is_empty() {
@@ -1467,7 +1481,12 @@ mod tests {
         assert_eq!(body["messages"][1]["content"], "hi");
         assert_eq!(body["max_tokens"], 7);
         assert!((body["temperature"].as_f64().unwrap() - 0.25).abs() < 1e-6);
+        assert_eq!(body["top_k"], 40);
         assert!((body["top_p"].as_f64().unwrap() - 0.8).abs() < 1e-6);
+        assert!((body["min_p"].as_f64().unwrap() - 0.05).abs() < 1e-6);
+        assert!((body["repetition_penalty"].as_f64().unwrap() - 1.1).abs() < 1e-6);
+        assert!((body["frequency_penalty"].as_f64().unwrap()).abs() < 1e-6);
+        assert!((body["presence_penalty"].as_f64().unwrap()).abs() < 1e-6);
         assert_eq!(body["seed"], 42);
         assert_eq!(body["stream"], false);
         assert_eq!(body["stop"][0], "</s>");
@@ -1480,11 +1499,15 @@ mod tests {
         let mut client = ServerClient::new(server.base_url()).with_model("bitos-test");
         let config = SamplingConfig {
             temperature: 0.5,
+            top_k: 24,
             top_p: 0.95,
+            min_p: 0.12,
+            repetition_penalty: 1.25,
+            frequency_penalty: 0.3,
+            presence_penalty: 0.4,
             max_new_tokens: 12,
             seed: 7,
             stop_sequences: Vec::new(),
-            ..SamplingConfig::default()
         };
         let reply = client.complete("Hello", &config).unwrap();
         assert_eq!(reply.text, " world");
@@ -1499,6 +1522,11 @@ mod tests {
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["prompt"], "Hello");
         assert_eq!(body["max_tokens"], 12);
+        assert_eq!(body["top_k"], 24);
+        assert!((body["min_p"].as_f64().unwrap() - 0.12).abs() < 1e-6);
+        assert!((body["repetition_penalty"].as_f64().unwrap() - 1.25).abs() < 1e-6);
+        assert!((body["frequency_penalty"].as_f64().unwrap() - 0.3).abs() < 1e-6);
+        assert!((body["presence_penalty"].as_f64().unwrap() - 0.4).abs() < 1e-6);
         assert_eq!(body["stream"], false);
         assert_eq!(body["model"], "bitos-test");
         assert!(body.get("stop").is_none());
@@ -1544,6 +1572,12 @@ mod tests {
         assert_eq!(request.header("content-type"), Some("application/json"));
         let body: Value = serde_json::from_slice(&request.body).unwrap();
         assert_eq!(body["stream"], true);
+        assert_eq!(body["top_k"], 40);
+        assert!((body["min_p"].as_f64().unwrap() - 0.05).abs() < 1e-6);
+        assert!((body["repetition_penalty"].as_f64().unwrap() - 1.1).abs() < 1e-6);
+        assert!((body["frequency_penalty"].as_f64().unwrap()).abs() < 1e-6);
+        assert!((body["presence_penalty"].as_f64().unwrap()).abs() < 1e-6);
+        assert_eq!(body["stop"][0], "</s>");
         assert_eq!(body["messages"][0]["role"], "user");
         assert_eq!(body["messages"][0]["content"], "hi");
     }

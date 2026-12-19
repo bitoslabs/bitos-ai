@@ -33,6 +33,9 @@ const DEFAULT_SYSTEM_PROMPT: &str =
 const DRAFT_K_MIN: usize = 1;
 const DRAFT_K_MAX: usize = 16;
 const DEFAULT_TOP_P: f32 = 0.9;
+const DEFAULT_TOP_K: usize = 40;
+const DEFAULT_MIN_P: f32 = 0.05;
+const DEFAULT_REPETITION_PENALTY: f32 = 1.1;
 
 /// Narrow port trait for interactive chat backends (ISP).
 pub trait ChatBackend {
@@ -69,6 +72,9 @@ impl LocalChatBackend {
         let sampling = SamplingConfig {
             temperature: args.temp,
             top_p: args.top_p,
+            top_k: args.top_k,
+            min_p: args.min_p,
+            repetition_penalty: args.repetition_penalty,
             max_new_tokens: args.max_tokens,
             seed: 42,
             ..SamplingConfig::default()
@@ -79,6 +85,13 @@ impl LocalChatBackend {
             tokenizer: loaded.tokenizer,
             sampling,
         })
+    }
+
+    /// Borrow the resolved sampling configuration (used by unit tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn sampling(&self) -> &SamplingConfig {
+        &self.sampling
     }
 }
 
@@ -419,6 +432,9 @@ pub struct RemoteChatBackend {
     model_name: String,
     temperature: f32,
     top_p: f32,
+    top_k: usize,
+    min_p: f32,
+    repetition_penalty: f32,
     max_tokens: usize,
     api_key: Option<String>,
     tls_roots: Vec<Vec<u8>>,
@@ -427,11 +443,15 @@ pub struct RemoteChatBackend {
 impl RemoteChatBackend {
     /// Construct a new remote `OpenAI`-compatible chat client targeting `endpoint`.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub fn new(
         endpoint: String,
         model_name: String,
         temperature: f32,
         top_p: f32,
+        top_k: usize,
+        min_p: f32,
+        repetition_penalty: f32,
         max_tokens: usize,
         api_key: Option<String>,
     ) -> Self {
@@ -440,10 +460,20 @@ impl RemoteChatBackend {
             model_name,
             temperature,
             top_p,
+            top_k,
+            min_p,
+            repetition_penalty,
             max_tokens,
             api_key,
             tls_roots: Vec::new(),
         }
+    }
+
+    /// Borrow extended sampling overrides (used by unit tests).
+    #[cfg(test)]
+    #[must_use]
+    pub(crate) const fn extended_sampling(&self) -> (usize, f32, f32) {
+        (self.top_k, self.min_p, self.repetition_penalty)
     }
 
     /// Add a DER-encoded root certificate trusted for `https://` endpoints.
@@ -661,6 +691,9 @@ impl ChatBackend for RemoteChatBackend {
             "stream": true,
             "temperature": self.temperature,
             "top_p": self.top_p,
+            "top_k": self.top_k,
+            "min_p": self.min_p,
+            "repetition_penalty": self.repetition_penalty,
             "max_tokens": self.max_tokens,
             "messages": messages.iter().map(|m| serde_json::json!({
                 "role": role_label(m.role),
@@ -1030,6 +1063,19 @@ fn parse_relay_csv(raw: Option<&str>) -> Vec<String> {
         .collect()
 }
 
+/// Validate sampling flags shared by `chat` and `agent`.
+///
+/// `top_k == 0` disables Top-K filtering and is accepted; any `usize` is valid.
+pub(crate) fn validate_sampling_args(min_p: f32, repetition_penalty: f32) -> Result<()> {
+    if !min_p.is_finite() || !(0.0..1.0).contains(&min_p) {
+        bail!("`--min-p` must be finite and within [0.0, 1.0) (got {min_p})");
+    }
+    if !repetition_penalty.is_finite() || repetition_penalty <= 0.0 {
+        bail!("`--repetition-penalty` must be finite and > 0.0 (got {repetition_penalty})");
+    }
+    Ok(())
+}
+
 fn validate_draft_args(args: &ChatArgs) -> Result<()> {
     if !(DRAFT_K_MIN..=DRAFT_K_MAX).contains(&args.draft_k) {
         bail!(
@@ -1048,6 +1094,21 @@ fn validate_draft_args(args: &ChatArgs) -> Result<()> {
             "`--top-p` is not supported with `--draft-model` (speculative decoding uses temperature and seed only)"
         );
     }
+    if args.top_k != DEFAULT_TOP_K {
+        bail!(
+            "`--top-k` is not supported with `--draft-model` (speculative decoding uses temperature and seed only)"
+        );
+    }
+    if (args.min_p - DEFAULT_MIN_P).abs() > 1e-6 {
+        bail!(
+            "`--min-p` is not supported with `--draft-model` (speculative decoding uses temperature and seed only)"
+        );
+    }
+    if (args.repetition_penalty - DEFAULT_REPETITION_PENALTY).abs() > 1e-6 {
+        bail!(
+            "`--repetition-penalty` is not supported with `--draft-model` (speculative decoding uses temperature and seed only)"
+        );
+    }
     Ok(())
 }
 
@@ -1063,6 +1124,7 @@ fn nostr_keys_from_env() -> Result<NostrKeypair> {
 
 /// Entry point for `bitos-ai chat` wired from `main.rs`.
 pub fn run_chat(args: &ChatArgs) -> Result<()> {
+    validate_sampling_args(args.min_p, args.repetition_penalty)?;
     validate_draft_args(args)?;
     let stdin = io::stdin();
     let mut stdout = io::stdout();
@@ -1094,6 +1156,9 @@ pub fn run_chat(args: &ChatArgs) -> Result<()> {
                 model_name,
                 args.temp,
                 args.top_p,
+                args.top_k,
+                args.min_p,
+                args.repetition_penalty,
                 args.max_tokens,
                 api_key,
             );
@@ -1386,6 +1451,9 @@ mod tests {
             tokenizer: None,
             temp: 0.0,
             top_p: 0.9,
+            top_k: 40,
+            min_p: 0.05,
+            repetition_penalty: 1.1,
             max_tokens: 6,
             draft_model: None,
             draft_k: 4,
@@ -1429,11 +1497,41 @@ mod tests {
     fn remote_mode_streams_openai_sse_chunks() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let captured_server = Arc::clone(&captured);
 
         let server = thread::spawn(move || {
             let (mut sock, _) = listener.accept().unwrap();
-            let mut buf = [0u8; 2048];
-            let _ = io::Read::read(&mut sock, &mut buf);
+            let mut buf = Vec::new();
+            let mut tmp = [0u8; 1024];
+            let mut header_end = None;
+            let mut content_length = 0_usize;
+            loop {
+                let n = io::Read::read(&mut sock, &mut tmp).unwrap();
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&tmp[..n]);
+                if header_end.is_none()
+                    && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                {
+                    let head = String::from_utf8_lossy(&buf[..pos]);
+                    for line in head.lines() {
+                        if let Some((name, value)) = line.split_once(':')
+                            && name.eq_ignore_ascii_case("content-length")
+                        {
+                            content_length = value.trim().parse().unwrap_or(0);
+                        }
+                    }
+                    header_end = Some(pos + 4);
+                }
+                if let Some(end) = header_end
+                    && buf.len() >= end + content_length
+                {
+                    break;
+                }
+            }
+            *captured_server.lock().unwrap() = buf;
 
             let sse = concat!(
                 "HTTP/1.1 200 OK\r\n",
@@ -1451,6 +1549,9 @@ mod tests {
             "bitos-remote-7b".to_owned(),
             0.7,
             0.9,
+            17,
+            0.07,
+            1.25,
             64,
             None,
         );
@@ -1465,6 +1566,83 @@ mod tests {
         server.join().unwrap();
         assert_eq!(chunks, vec!["ສະບາຍດີ ", "BitOS!"]);
         assert_eq!(reply, "ສະບາຍດີ BitOS!");
+
+        let raw = captured.lock().unwrap();
+        let body_start = raw
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
+            .map_or(0, |pos| pos + 4);
+        let body: serde_json::Value = serde_json::from_slice(&raw[body_start..]).unwrap();
+        assert!((body["temperature"].as_f64().unwrap() - 0.7).abs() < 1e-6);
+        assert!((body["top_p"].as_f64().unwrap() - 0.9).abs() < 1e-6);
+        assert_eq!(body["top_k"], 17);
+        assert!((body["min_p"].as_f64().unwrap() - 0.07).abs() < 1e-6);
+        assert!((body["repetition_penalty"].as_f64().unwrap() - 1.25).abs() < 1e-6);
+        assert_eq!(body["max_tokens"], 64);
+        assert_eq!(body["messages"][0]["content"], "Hi");
+    }
+
+    #[test]
+    fn local_backend_applies_extended_sampling_options() {
+        let default_args = local_args(None, None, 8, 4);
+        let backend = LocalChatBackend::from_args(&default_args).unwrap();
+        let sampling = backend.sampling();
+        assert!(sampling.temperature.abs() < 1e-6);
+        assert!((sampling.top_p - 0.9).abs() < 1e-6);
+        assert_eq!(sampling.top_k, 40);
+        assert!((sampling.min_p - 0.05).abs() < 1e-6);
+        assert!((sampling.repetition_penalty - 1.1).abs() < 1e-6);
+        assert_eq!(sampling.max_new_tokens, 8);
+
+        let mut custom = local_args(None, None, 6, 4);
+        custom.top_k = 0;
+        custom.min_p = 0.1;
+        custom.repetition_penalty = 1.3;
+        let backend = LocalChatBackend::from_args(&custom).unwrap();
+        let sampling = backend.sampling();
+        assert_eq!(sampling.top_k, 0);
+        assert!((sampling.min_p - 0.1).abs() < 1e-6);
+        assert!((sampling.repetition_penalty - 1.3).abs() < 1e-6);
+        assert_eq!(sampling.max_new_tokens, 6);
+    }
+
+    #[test]
+    fn sampling_validation_rejects_invalid_values_and_allows_top_k_zero() {
+        assert!(validate_sampling_args(0.0, 1.0).is_ok());
+        assert!(validate_sampling_args(0.999, 1.0001).is_ok());
+
+        for bad in [-0.1_f32, 1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = validate_sampling_args(bad, 1.1).unwrap_err();
+            let message = err.to_string();
+            assert!(message.contains("--min-p"), "unexpected error: {message}");
+        }
+        for bad in [0.0_f32, -1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            let err = validate_sampling_args(0.05, bad).unwrap_err();
+            let message = err.to_string();
+            assert!(
+                message.contains("--repetition-penalty"),
+                "unexpected error: {message}"
+            );
+        }
+
+        let mut args = local_args(None, None, 8, 4);
+        args.min_p = -0.1;
+        let err = run_chat(&args).unwrap_err();
+        assert!(err.to_string().contains("--min-p"), "{err}");
+        args.min_p = 1.0;
+        assert!(run_chat(&args).is_err());
+
+        let mut args = local_args(None, None, 8, 4);
+        args.repetition_penalty = 0.0;
+        let err = run_chat(&args).unwrap_err();
+        assert!(err.to_string().contains("--repetition-penalty"), "{err}");
+        args.repetition_penalty = -1.0;
+        assert!(run_chat(&args).is_err());
+
+        // top_k = 0 disables Top-K filtering and is allowed.
+        let mut args = local_args(None, None, 8, 4);
+        args.top_k = 0;
+        assert!(validate_sampling_args(args.min_p, args.repetition_penalty).is_ok());
     }
 
     #[test]
@@ -1476,6 +1654,9 @@ mod tests {
             "https-model".to_owned(),
             0.0,
             0.9,
+            40,
+            0.05,
+            1.1,
             16,
             Some("test-key".to_owned()),
         )
@@ -1517,6 +1698,9 @@ mod tests {
             "json-model".to_owned(),
             0.2,
             0.8,
+            40,
+            0.05,
+            1.1,
             32,
             Some("test-key".to_owned()),
         )
@@ -1550,6 +1734,9 @@ mod tests {
             "https-model".to_owned(),
             0.0,
             0.9,
+            40,
+            0.05,
+            1.1,
             16,
             Some("test-key".to_owned()),
         );
@@ -1575,6 +1762,9 @@ mod tests {
             "https-model".to_owned(),
             0.0,
             0.9,
+            40,
+            0.05,
+            1.1,
             16,
             None,
         )
@@ -1592,8 +1782,18 @@ mod tests {
     #[test]
     fn remote_endpoint_parsing_accepts_http_https_and_rejects_invalid() {
         let parse = |endpoint: &str| {
-            RemoteChatBackend::new(endpoint.to_owned(), "m".to_owned(), 0.0, 0.9, 16, None)
-                .parse_endpoint()
+            RemoteChatBackend::new(
+                endpoint.to_owned(),
+                "m".to_owned(),
+                0.0,
+                0.9,
+                40,
+                0.05,
+                1.1,
+                16,
+                None,
+            )
+            .parse_endpoint()
         };
 
         assert_eq!(
@@ -1725,6 +1925,9 @@ mod tests {
             tokenizer: None,
             temp: 0.7,
             top_p: 0.9,
+            top_k: 40,
+            min_p: 0.05,
+            repetition_penalty: 1.1,
             max_tokens: 16,
             draft_model: None,
             draft_k: 4,
@@ -1794,6 +1997,9 @@ mod tests {
             tokenizer: None,
             temp: 0.0,
             top_p: 0.9,
+            top_k: 40,
+            min_p: 0.05,
+            repetition_penalty: 1.1,
             max_tokens,
             draft_model,
             draft_k,
@@ -2030,6 +2236,31 @@ mod tests {
         let mut args = local_args(None, None, 8, 4);
         args.top_p = 0.8;
         assert!(validate_draft_args(&args).is_ok());
+
+        let mut args = local_args(None, Some(PathBuf::from("draft.safetensors")), 8, 4);
+        assert!(validate_draft_args(&args).is_ok());
+        args.top_k = 12;
+        let err = validate_draft_args(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("--top-k"),
+            "unexpected error: {err}"
+        );
+        args.top_k = DEFAULT_TOP_K;
+        args.min_p = 0.1;
+        let err = validate_draft_args(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("--min-p"),
+            "unexpected error: {err}"
+        );
+        args.min_p = DEFAULT_MIN_P;
+        args.repetition_penalty = 1.3;
+        let err = validate_draft_args(&args).unwrap_err();
+        assert!(
+            err.to_string().contains("--repetition-penalty"),
+            "unexpected error: {err}"
+        );
+        args.repetition_penalty = DEFAULT_REPETITION_PENALTY;
+        assert!(validate_draft_args(&args).is_ok());
     }
 
     #[test]
@@ -2047,5 +2278,18 @@ mod tests {
         args.top_p = 0.5;
         let err = run_chat(&args).unwrap_err();
         assert!(err.to_string().contains("--top-p"));
+
+        let mut args = local_args(None, Some(PathBuf::from("draft.safetensors")), 8, 4);
+        args.top_k = 12;
+        let err = run_chat(&args).unwrap_err();
+        assert!(err.to_string().contains("--top-k"), "{err}");
+        args.top_k = DEFAULT_TOP_K;
+        args.min_p = 0.1;
+        let err = run_chat(&args).unwrap_err();
+        assert!(err.to_string().contains("--min-p"), "{err}");
+        args.min_p = DEFAULT_MIN_P;
+        args.repetition_penalty = 1.3;
+        let err = run_chat(&args).unwrap_err();
+        assert!(err.to_string().contains("--repetition-penalty"), "{err}");
     }
 }

@@ -551,12 +551,27 @@ class BitosClient:
         seed: Optional[int],
         stop: Optional[List[str]],
         model: Optional[str],
+        top_k: Optional[int] = None,
+        min_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
     ) -> None:
         payload["max_tokens"] = max_tokens
         if temperature is not None:
             payload["temperature"] = temperature
         if top_p is not None:
             payload["top_p"] = top_p
+        if top_k is not None:
+            payload["top_k"] = top_k
+        if min_p is not None:
+            payload["min_p"] = min_p
+        if repetition_penalty is not None:
+            payload["repetition_penalty"] = repetition_penalty
+        if frequency_penalty is not None:
+            payload["frequency_penalty"] = frequency_penalty
+        if presence_penalty is not None:
+            payload["presence_penalty"] = presence_penalty
         if seed is not None:
             payload["seed"] = seed
         if stop is not None:
@@ -704,11 +719,27 @@ class BitosClient:
         seed: Optional[int] = None,
         stop: Optional[List[str]] = None,
         model: Optional[str] = None,
+        top_k: Optional[int] = None,
+        min_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
     ) -> ChatReply:
         normalized = _normalize_messages(messages)
         payload: Dict[str, Any] = {"messages": _message_dicts(normalized), "stream": False}
         self._apply_generation_options(
-            payload, max_tokens, temperature, top_p, seed, stop, model
+            payload,
+            max_tokens,
+            temperature,
+            top_p,
+            seed,
+            stop,
+            model,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
         )
         data = self._request_json("POST", "/v1/chat/completions", payload)
         return _parse_chat_reply(data)
@@ -723,12 +754,28 @@ class BitosClient:
         seed: Optional[int] = None,
         stop: Optional[List[str]] = None,
         model: Optional[str] = None,
+        top_k: Optional[int] = None,
+        min_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
     ) -> CompletionReply:
         if not isinstance(prompt, str) or not prompt.strip():
             raise SdkError("prompt must be a non-empty string")
         payload: Dict[str, Any] = {"prompt": prompt, "stream": False}
         self._apply_generation_options(
-            payload, max_tokens, temperature, top_p, seed, stop, model
+            payload,
+            max_tokens,
+            temperature,
+            top_p,
+            seed,
+            stop,
+            model,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
         )
         data = self._request_json("POST", "/v1/completions", payload)
         return _parse_completion_reply(data)
@@ -744,11 +791,27 @@ class BitosClient:
         stop: Optional[List[str]] = None,
         model: Optional[str] = None,
         on_chunk: Optional[Callable[[str], None]] = None,
+        top_k: Optional[int] = None,
+        min_p: Optional[float] = None,
+        repetition_penalty: Optional[float] = None,
+        frequency_penalty: Optional[float] = None,
+        presence_penalty: Optional[float] = None,
     ) -> ChatReply:
         normalized = _normalize_messages(messages)
         payload: Dict[str, Any] = {"messages": _message_dicts(normalized), "stream": True}
         self._apply_generation_options(
-            payload, max_tokens, temperature, top_p, seed, stop, model
+            payload,
+            max_tokens,
+            temperature,
+            top_p,
+            seed,
+            stop,
+            model,
+            top_k=top_k,
+            min_p=min_p,
+            repetition_penalty=repetition_penalty,
+            frequency_penalty=frequency_penalty,
+            presence_penalty=presence_penalty,
         )
         parts: List[str] = []
         captured_model: Optional[str] = None

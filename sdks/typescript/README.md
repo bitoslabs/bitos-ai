@@ -71,6 +71,39 @@ await client.marketplaceDeregisterWorker("worker-1");
 
 The other helpers are `marketplaceFailJob`, `marketplaceCancelJob`, and `marketplaceTick`. Request bodies use the API's snake_case wire fields; `now_ms` is omitted when not provided. Worker and job path ids are percent-encoded, and empty ids throw `SdkError` before any request is sent. Errors from the API surface as `SdkError` with `status`.
 
+## Chat and completion options
+
+`client.chat`, `client.complete`, and `client.streamChat` accept an optional `ChatOptions` object:
+
+| Option | Wire field | Type | Notes |
+| --- | --- | --- | --- |
+| `maxTokens` | `max_tokens` | `number` | Defaults to `256` |
+| `temperature` | `temperature` | `number` | Omitted unless set |
+| `topP` | `top_p` | `number` | Omitted unless set |
+| `topK` | `top_k` | `number` | Omitted unless set; `0` disables top-k filtering server-side |
+| `minP` | `min_p` | `number` | Omitted unless set; range `[0, 1)` |
+| `repetitionPenalty` | `repetition_penalty` | `number` | Omitted unless set; must be `> 0` |
+| `frequencyPenalty` | `frequency_penalty` | `number` | Omitted unless set |
+| `presencePenalty` | `presence_penalty` | `number` | Omitted unless set |
+| `seed` | `seed` | `number` | Omitted unless set |
+| `stop` | `stop` | `string[]` | Omitted unless set |
+| `model` | `model` | `string` | Defaults to the client's model |
+
+All fields are optional; unset fields are omitted from the JSON request body so server defaults apply.
+
+```ts
+const reply = await client.chat("Hi", {
+  maxTokens: 64,
+  temperature: 0.7,
+  topP: 0.9,
+  topK: 40,
+  minP: 0.05,
+  repetitionPenalty: 1.1,
+  frequencyPenalty: 0.2,
+  presencePenalty: 0.3,
+});
+```
+
 ## Nostr NIP-90 DVM client
 
 ```ts

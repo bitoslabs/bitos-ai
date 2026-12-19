@@ -258,6 +258,15 @@ pub struct ChatArgs {
     pub temp: f32,
     #[arg(long, env = "BITOS_AI_TOP_P", default_value_t = 0.9)]
     pub top_p: f32,
+    /// Top-K token filtering (`0` disables Top-K filtering).
+    #[arg(long, env = "BITOS_AI_TOP_K", default_value_t = 40)]
+    pub top_k: usize,
+    /// Min-P threshold in `[0.0, 1.0)` relative to the top token probability.
+    #[arg(long, env = "BITOS_AI_MIN_P", default_value_t = 0.05)]
+    pub min_p: f32,
+    /// Multiplicative repetition penalty (`1.0` disables; must be `> 0.0`).
+    #[arg(long, env = "BITOS_AI_REPETITION_PENALTY", default_value_t = 1.1)]
+    pub repetition_penalty: f32,
     #[arg(long, env = "BITOS_AI_MAX_TOKENS", default_value_t = 256)]
     pub max_tokens: usize,
     /// Optional draft model (`.safetensors`) for lossless speculative decoding in `--mode local`.
@@ -744,6 +753,15 @@ pub struct AgentArgs {
     /// Maximum new tokens per model turn.
     #[arg(long, env = "BITOS_AI_AGENT_MAX_TOKENS", default_value_t = 256)]
     pub max_tokens: usize,
+    /// Top-K token filtering (`0` disables Top-K filtering).
+    #[arg(long, env = "BITOS_AI_TOP_K", default_value_t = 40)]
+    pub top_k: usize,
+    /// Min-P threshold in `[0.0, 1.0)` relative to the top token probability.
+    #[arg(long, env = "BITOS_AI_MIN_P", default_value_t = 0.05)]
+    pub min_p: f32,
+    /// Multiplicative repetition penalty (`1.0` disables; must be `> 0.0`).
+    #[arg(long, env = "BITOS_AI_REPETITION_PENALTY", default_value_t = 1.1)]
+    pub repetition_penalty: f32,
     /// Sandbox workspace root for file/shell tools (defaults to current directory).
     #[arg(long, env = "BITOS_AI_AGENT_WORKSPACE")]
     pub workspace: Option<PathBuf>,
@@ -1819,5 +1837,60 @@ mod tests {
         };
         assert_eq!(args.draft_model, Some(PathBuf::from("draft.safetensors")));
         assert_eq!(args.draft_k, 6);
+    }
+
+    #[test]
+    fn parses_chat_and_agent_extended_sampling_flags_and_defaults() {
+        let chat_defaults = Cli::try_parse_from(["bitos-ai", "chat"]).unwrap();
+        let Commands::Chat(chat) = chat_defaults.command else {
+            panic!("expected chat subcommand");
+        };
+        assert_eq!(chat.top_k, 40);
+        assert!((chat.min_p - 0.05).abs() < 1e-6);
+        assert!((chat.repetition_penalty - 1.1).abs() < 1e-6);
+
+        let chat_parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "chat",
+            "--top-k",
+            "17",
+            "--min-p",
+            "0.07",
+            "--repetition-penalty",
+            "1.25",
+        ])
+        .unwrap();
+        let Commands::Chat(chat) = chat_parsed.command else {
+            panic!("expected chat subcommand");
+        };
+        assert_eq!(chat.top_k, 17);
+        assert!((chat.min_p - 0.07).abs() < 1e-6);
+        assert!((chat.repetition_penalty - 1.25).abs() < 1e-6);
+
+        let agent_defaults = Cli::try_parse_from(["bitos-ai", "agent"]).unwrap();
+        let Commands::Agent(agent) = agent_defaults.command else {
+            panic!("expected agent subcommand");
+        };
+        assert_eq!(agent.top_k, 40);
+        assert!((agent.min_p - 0.05).abs() < 1e-6);
+        assert!((agent.repetition_penalty - 1.1).abs() < 1e-6);
+
+        let agent_parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "agent",
+            "--top-k",
+            "0",
+            "--min-p",
+            "0.0",
+            "--repetition-penalty",
+            "1.0",
+        ])
+        .unwrap();
+        let Commands::Agent(agent) = agent_parsed.command else {
+            panic!("expected agent subcommand");
+        };
+        assert_eq!(agent.top_k, 0);
+        assert!(agent.min_p.abs() < 1e-6);
+        assert!((agent.repetition_penalty - 1.0).abs() < 1e-6);
     }
 }

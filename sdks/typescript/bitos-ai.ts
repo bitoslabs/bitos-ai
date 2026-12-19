@@ -13,6 +13,11 @@ export interface ChatOptions {
   maxTokens?: number;
   temperature?: number;
   topP?: number;
+  topK?: number;
+  minP?: number;
+  repetitionPenalty?: number;
+  frequencyPenalty?: number;
+  presencePenalty?: number;
   seed?: number;
   stop?: string[];
   model?: string;
@@ -272,6 +277,21 @@ export class BitosClient {
     }
     if (opts.topP !== undefined) {
       body.top_p = opts.topP;
+    }
+    if (opts.topK !== undefined) {
+      body.top_k = opts.topK;
+    }
+    if (opts.minP !== undefined) {
+      body.min_p = opts.minP;
+    }
+    if (opts.repetitionPenalty !== undefined) {
+      body.repetition_penalty = opts.repetitionPenalty;
+    }
+    if (opts.frequencyPenalty !== undefined) {
+      body.frequency_penalty = opts.frequencyPenalty;
+    }
+    if (opts.presencePenalty !== undefined) {
+      body.presence_penalty = opts.presencePenalty;
     }
     if (opts.seed !== undefined) {
       body.seed = opts.seed;

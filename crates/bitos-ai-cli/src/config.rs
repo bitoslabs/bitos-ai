@@ -417,6 +417,15 @@ impl AppConfig {
         if !is_explicit(sub, "top_p") {
             args.top_p = self.inference.top_p;
         }
+        if !is_explicit(sub, "top_k") {
+            args.top_k = self.inference.top_k;
+        }
+        if !is_explicit(sub, "min_p") {
+            args.min_p = self.inference.min_p;
+        }
+        if !is_explicit(sub, "repetition_penalty") {
+            args.repetition_penalty = self.inference.repetition_penalty;
+        }
         if !is_explicit(sub, "max_tokens") {
             args.max_tokens = self.inference.max_new_tokens;
         }
@@ -515,6 +524,15 @@ impl AppConfig {
         let sub = subcommand(matches, "agent")?;
         if !is_explicit(sub, "max_tokens") {
             args.max_tokens = self.inference.max_new_tokens;
+        }
+        if !is_explicit(sub, "top_k") {
+            args.top_k = self.inference.top_k;
+        }
+        if !is_explicit(sub, "min_p") {
+            args.min_p = self.inference.min_p;
+        }
+        if !is_explicit(sub, "repetition_penalty") {
+            args.repetition_penalty = self.inference.repetition_penalty;
         }
         if !is_explicit(sub, "relays") && !self.network.nostr.relays.is_empty() {
             args.relays = Some(self.network.nostr.relays.join(","));
@@ -887,7 +905,10 @@ mod tests {
             },
             inference: InferenceConfig {
                 temperature: 0.2,
+                top_k: 12,
                 top_p: 0.8,
+                min_p: 0.1,
+                repetition_penalty: 1.3,
                 max_new_tokens: 99,
                 ..InferenceConfig::default()
             },
@@ -1199,6 +1220,9 @@ mod tests {
         };
         assert!((args.temp - 0.2).abs() < 1e-6);
         assert!((args.top_p - 0.8).abs() < 1e-6);
+        assert_eq!(args.top_k, 12);
+        assert!((args.min_p - 0.1).abs() < 1e-6);
+        assert!((args.repetition_penalty - 1.3).abs() < 1e-6);
         assert_eq!(args.max_tokens, 99);
         assert_eq!(
             args.relays.as_deref(),
@@ -1254,6 +1278,12 @@ mod tests {
             "1.25",
             "--top-p",
             "0.5",
+            "--top-k",
+            "7",
+            "--min-p",
+            "0.25",
+            "--repetition-penalty",
+            "1.4",
             "--max-tokens",
             "12",
             "--relays",
@@ -1265,6 +1295,9 @@ mod tests {
         };
         assert!((args.temp - 1.25).abs() < 1e-6);
         assert!((args.top_p - 0.5).abs() < 1e-6);
+        assert_eq!(args.top_k, 7);
+        assert!((args.min_p - 0.25).abs() < 1e-6);
+        assert!((args.repetition_penalty - 1.4).abs() < 1e-6);
         assert_eq!(args.max_tokens, 12);
         assert_eq!(args.relays.as_deref(), Some("wss://cli.example"));
     }
@@ -1545,6 +1578,9 @@ mod tests {
             panic!("expected agent subcommand");
         };
         assert_eq!(args.max_tokens, 99);
+        assert_eq!(args.top_k, 12);
+        assert!((args.min_p - 0.1).abs() < 1e-6);
+        assert!((args.repetition_penalty - 1.3).abs() < 1e-6);
         assert_eq!(
             args.relays.as_deref(),
             Some("wss://relay.example,wss://relay2.example")
@@ -1557,6 +1593,12 @@ mod tests {
         let (mut cli, matches) = parse_cli(&[
             "bitos-ai",
             "agent",
+            "--top-k",
+            "7",
+            "--min-p",
+            "0.25",
+            "--repetition-penalty",
+            "1.4",
             "--max-tokens",
             "42",
             "--relays",
@@ -1566,6 +1608,9 @@ mod tests {
         let Commands::Agent(args) = &cli.command else {
             panic!("expected agent subcommand");
         };
+        assert_eq!(args.top_k, 7);
+        assert!((args.min_p - 0.25).abs() < 1e-6);
+        assert!((args.repetition_penalty - 1.4).abs() < 1e-6);
         assert_eq!(args.max_tokens, 42);
         assert_eq!(args.relays.as_deref(), Some("wss://cli.example"));
     }

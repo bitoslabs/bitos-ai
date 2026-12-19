@@ -26,6 +26,16 @@ print(completion.text)
 
 Messages may also be a list of `ChatMessage` or `{"role": ..., "content": ...}` dicts.
 
+`chat`, `complete`, and `stream_chat` accept these keyword-only sampling options (mapped to the API's snake_case JSON fields and omitted from the request body when `None`):
+
+- `max_tokens` (default `256`)
+- `temperature`, `top_p`, `seed`, `stop`
+- `top_k` (`0` disables top-k filtering server-side)
+- `min_p` (range `[0, 1)`)
+- `repetition_penalty` (must be `> 0`)
+- `frequency_penalty`, `presence_penalty`
+- `model`
+
 ```python
 from bitos_ai import BitosClient, ChatMessage
 
@@ -33,6 +43,11 @@ client = BitosClient(model="bitos-nano")
 reply = client.chat(
     [ChatMessage("system", "Be concise"), ChatMessage("user", "Hello")],
     temperature=0.2,
+    top_k=40,
+    min_p=0.05,
+    repetition_penalty=1.1,
+    frequency_penalty=0.2,
+    presence_penalty=0.3,
     seed=42,
 )
 ```

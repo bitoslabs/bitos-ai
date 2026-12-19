@@ -189,6 +189,11 @@ class HttpClientTests(unittest.TestCase):
             max_tokens=32,
             temperature=0.5,
             top_p=0.9,
+            top_k=50,
+            min_p=0.05,
+            repetition_penalty=1.1,
+            frequency_penalty=0.2,
+            presence_penalty=0.3,
             seed=7,
             stop=["END"],
         )
@@ -211,6 +216,11 @@ class HttpClientTests(unittest.TestCase):
         self.assertIs(body["stream"], False)
         self.assertEqual(body["temperature"], 0.5)
         self.assertEqual(body["top_p"], 0.9)
+        self.assertEqual(body["top_k"], 50)
+        self.assertEqual(body["min_p"], 0.05)
+        self.assertEqual(body["repetition_penalty"], 1.1)
+        self.assertEqual(body["frequency_penalty"], 0.2)
+        self.assertEqual(body["presence_penalty"], 0.3)
         self.assertEqual(body["seed"], 7)
         self.assertEqual(body["stop"], ["END"])
         self.assertEqual(body["model"], "default-model")
@@ -234,8 +244,69 @@ class HttpClientTests(unittest.TestCase):
         self.assertEqual(body2["model"], "override-model")
         self.assertEqual(body2["max_tokens"], 256)
         self.assertIs(body2["stream"], False)
-        for key in ("temperature", "top_p", "seed", "stop"):
+        for key in (
+            "temperature",
+            "top_p",
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+            "seed",
+            "stop",
+        ):
             self.assertNotIn(key, body2)
+
+    def test_extended_sampling_options_omitted_when_none(self) -> None:
+        self.server.routes["/v1/chat/completions"] = lambda h, b: _send_json(
+            h,
+            200,
+            {
+                "model": "m",
+                "choices": [
+                    {
+                        "message": {"role": "assistant", "content": "ok"},
+                        "finish_reason": "stop",
+                    }
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+        self.server.routes["/v1/completions"] = lambda h, b: _send_json(
+            h,
+            200,
+            {
+                "model": "m",
+                "choices": [
+                    {"text": "ok", "index": 0, "finish_reason": "stop"}
+                ],
+                "usage": {"prompt_tokens": 1, "completion_tokens": 1},
+            },
+        )
+        new_keys = (
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+        )
+        self.client.chat("Hi")
+        for key in new_keys:
+            self.assertNotIn(key, self.server.records[-1]["body"])
+        self.client.complete("Hi")
+        for key in new_keys:
+            self.assertNotIn(key, self.server.records[-1]["body"])
+
+        self.client.chat(
+            "Hi",
+            top_k=None,
+            min_p=None,
+            repetition_penalty=None,
+            frequency_penalty=None,
+            presence_penalty=None,
+        )
+        for key in new_keys:
+            self.assertNotIn(key, self.server.records[-1]["body"])
 
     def test_complete_non_stream(self) -> None:
         self.server.routes["/v1/completions"] = lambda h, b: _send_json(
@@ -260,7 +331,16 @@ class HttpClientTests(unittest.TestCase):
                 },
             },
         )
-        reply = self.client.complete("World", max_tokens=64, model="comp-model")
+        reply = self.client.complete(
+            "World",
+            max_tokens=64,
+            top_k=40,
+            min_p=0.1,
+            repetition_penalty=1.05,
+            frequency_penalty=0.25,
+            presence_penalty=0.35,
+            model="comp-model",
+        )
         self.assertIsInstance(reply, CompletionReply)
         self.assertEqual(reply.text, "Done")
         self.assertEqual(reply.model, "bitos-comp")
@@ -274,6 +354,11 @@ class HttpClientTests(unittest.TestCase):
         self.assertEqual(body["prompt"], "World")
         self.assertEqual(body["max_tokens"], 64)
         self.assertIs(body["stream"], False)
+        self.assertEqual(body["top_k"], 40)
+        self.assertEqual(body["min_p"], 0.1)
+        self.assertEqual(body["repetition_penalty"], 1.05)
+        self.assertEqual(body["frequency_penalty"], 0.25)
+        self.assertEqual(body["presence_penalty"], 0.35)
         self.assertEqual(body["model"], "comp-model")
         for key in ("temperature", "top_p", "seed", "stop"):
             self.assertNotIn(key, body)
@@ -371,6 +456,11 @@ class HttpClientTests(unittest.TestCase):
             "Hello",
             max_tokens=16,
             temperature=0.2,
+            top_k=30,
+            min_p=0.08,
+            repetition_penalty=1.2,
+            frequency_penalty=0.1,
+            presence_penalty=0.15,
             on_chunk=chunks.append,
         )
         self.assertIsInstance(reply, ChatReply)
@@ -395,7 +485,25 @@ class HttpClientTests(unittest.TestCase):
         self.assertEqual(body["messages"], [{"role": "user", "content": "Hello"}])
         self.assertEqual(body["max_tokens"], 16)
         self.assertEqual(body["temperature"], 0.2)
+        self.assertEqual(body["top_k"], 30)
+        self.assertEqual(body["min_p"], 0.08)
+        self.assertEqual(body["repetition_penalty"], 1.2)
+        self.assertEqual(body["frequency_penalty"], 0.1)
+        self.assertEqual(body["presence_penalty"], 0.15)
         self.assertEqual(body["model"], "default-model")
+
+        # Extended sampling fields are omitted from streaming bodies when None.
+        self.client.stream_chat("Hello again")
+        body2 = self.server.records[-1]["body"]
+        self.assertIs(body2["stream"], True)
+        for key in (
+            "top_k",
+            "min_p",
+            "repetition_penalty",
+            "frequency_penalty",
+            "presence_penalty",
+        ):
+            self.assertNotIn(key, body2)
 
     def test_marketplace_lifecycle_refunds_tick_and_path_encoding(self) -> None:
         profile: Dict[str, Any] = {

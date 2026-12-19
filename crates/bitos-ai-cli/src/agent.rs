@@ -20,7 +20,7 @@ use bitos_ai_net::nostr::{
 };
 use bitos_ai_tokenizer::ChatMessage;
 
-use crate::chat::{ChatBackend, RemoteChatBackend};
+use crate::chat::{ChatBackend, RemoteChatBackend, validate_sampling_args};
 use crate::cli::{AgentArgs, RuntimeModeArg};
 use crate::model_io::{LoadedTokenizer, load_local_model};
 
@@ -240,6 +240,9 @@ fn build_local_model(args: &AgentArgs) -> Result<LocalAgentModel<LoadedTokenizer
     let sampling = SamplingConfig {
         temperature: 0.0,
         top_p: 0.9,
+        top_k: args.top_k,
+        min_p: args.min_p,
+        repetition_penalty: args.repetition_penalty,
         max_new_tokens: args.max_tokens,
         seed: 42,
         ..SamplingConfig::default()
@@ -259,6 +262,9 @@ fn build_remote_backend(args: &AgentArgs, model_name: &str) -> RemoteChatBackend
         model_name.to_owned(),
         0.0,
         0.9,
+        args.top_k,
+        args.min_p,
+        args.repetition_penalty,
         args.max_tokens,
         api_key,
     )
@@ -327,6 +333,7 @@ fn read_tasks(args: &AgentArgs) -> Result<Vec<String>> {
 
 /// Entry point for `bitos-ai agent` wired from `main.rs`.
 pub fn run_agent(args: &AgentArgs) -> Result<()> {
+    validate_sampling_args(args.min_p, args.repetition_penalty)?;
     let mut runtime = build_tool_runtime(args)?;
     let model_name = args.model.as_ref().map_or_else(
         || {
@@ -448,6 +455,9 @@ mod tests {
             relays: None,
             allowed_commands: "echo,ls,cat,pwd".to_owned(),
             allowed_hosts: "localhost,127.0.0.1".to_owned(),
+            top_k: 40,
+            min_p: 0.05,
+            repetition_penalty: 1.1,
         }
     }
 
@@ -583,6 +593,51 @@ mod tests {
         args.task = Some("hi".to_owned());
         args.relays = Some("not-a-relay".to_owned());
         assert!(run_agent(&args).is_err());
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn run_agent_rejects_invalid_sampling_options() {
+        let workspace = unique_temp_dir("bad-sampling");
+        let mut args = base_args(&workspace);
+        args.task = Some("hi".to_owned());
+        args.min_p = -0.1;
+        let err = run_agent(&args).unwrap_err();
+        assert!(err.to_string().contains("--min-p"), "{err}");
+
+        let mut args = base_args(&workspace);
+        args.task = Some("hi".to_owned());
+        args.repetition_penalty = 0.0;
+        let err = run_agent(&args).unwrap_err();
+        assert!(err.to_string().contains("--repetition-penalty"), "{err}");
+
+        let _ = std::fs::remove_dir_all(&workspace);
+    }
+
+    #[test]
+    fn agent_local_and_remote_models_apply_extended_sampling_options() {
+        let workspace = unique_temp_dir("sampling");
+        let mut args = base_args(&workspace);
+        args.top_k = 0;
+        args.min_p = 0.1;
+        args.repetition_penalty = 1.3;
+        args.max_tokens = 77;
+
+        let local = build_local_model(&args).unwrap();
+        let sampling = local.sampling();
+        assert!(sampling.temperature.abs() < 1e-6);
+        assert!((sampling.top_p - 0.9).abs() < 1e-6);
+        assert_eq!(sampling.top_k, 0);
+        assert!((sampling.min_p - 0.1).abs() < 1e-6);
+        assert!((sampling.repetition_penalty - 1.3).abs() < 1e-6);
+        assert_eq!(sampling.max_new_tokens, 77);
+
+        let remote = build_remote_backend(&args, "remote-model");
+        let (top_k, min_p, repetition_penalty) = remote.extended_sampling();
+        assert_eq!(top_k, 0);
+        assert!((min_p - 0.1).abs() < 1e-6);
+        assert!((repetition_penalty - 1.3).abs() < 1e-6);
+
         let _ = std::fs::remove_dir_all(&workspace);
     }
 

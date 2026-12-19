@@ -181,7 +181,17 @@ test("BitosClient.chat sends an authenticated OpenAI-style request and parses th
     assert.equal(captured.body.model, "bitos-test");
     assert.equal(captured.body.max_tokens, 256);
     assert.equal(captured.body.stream, false);
-    assert.equal("temperature" in captured.body, false);
+    for (const key of [
+      "temperature",
+      "top_p",
+      "top_k",
+      "min_p",
+      "repetition_penalty",
+      "frequency_penalty",
+      "presence_penalty",
+    ]) {
+      assert.equal(key in captured.body, false);
+    }
 
     assert.deepEqual(reply, {
       text: "Hello from BitOS",
@@ -226,6 +236,11 @@ test("BitosClient.complete sends options in snake_case and parses completions", 
       maxTokens: 12,
       temperature: 0.5,
       topP: 0.9,
+      topK: 40,
+      minP: 0.05,
+      repetitionPenalty: 1.1,
+      frequencyPenalty: 0.2,
+      presencePenalty: 0.3,
       seed: 42,
       stop: ["END"],
     });
@@ -238,6 +253,11 @@ test("BitosClient.complete sends options in snake_case and parses completions", 
     assert.equal(captured.body.max_tokens, 12);
     assert.equal(captured.body.temperature, 0.5);
     assert.equal(captured.body.top_p, 0.9);
+    assert.equal(captured.body.top_k, 40);
+    assert.equal(captured.body.min_p, 0.05);
+    assert.equal(captured.body.repetition_penalty, 1.1);
+    assert.equal(captured.body.frequency_penalty, 0.2);
+    assert.equal(captured.body.presence_penalty, 0.3);
     assert.equal(captured.body.seed, 42);
     assert.deepEqual(captured.body.stop, ["END"]);
     assert.equal(captured.body.stream, false);
@@ -363,7 +383,15 @@ test("BitosClient.streamChat parses split SSE chunks and invokes onChunk", async
     const chunks: string[] = [];
     const reply = await client.streamChat(
       [{ role: "user", content: "Stream me" }],
-      { maxTokens: 20, model: "bitos-stream" },
+      {
+        maxTokens: 20,
+        topK: 25,
+        minP: 0.1,
+        repetitionPenalty: 1.15,
+        frequencyPenalty: 0.4,
+        presencePenalty: 0.5,
+        model: "bitos-stream",
+      },
       (delta) => chunks.push(delta),
     );
 
@@ -374,6 +402,11 @@ test("BitosClient.streamChat parses split SSE chunks and invokes onChunk", async
     assert.equal(captured.body.stream, true);
     assert.equal(captured.body.model, "bitos-stream");
     assert.equal(captured.body.max_tokens, 20);
+    assert.equal(captured.body.top_k, 25);
+    assert.equal(captured.body.min_p, 0.1);
+    assert.equal(captured.body.repetition_penalty, 1.15);
+    assert.equal(captured.body.frequency_penalty, 0.4);
+    assert.equal(captured.body.presence_penalty, 0.5);
 
     assert.deepEqual(chunks, ["Hi ", "there"]);
     assert.deepEqual(reply, {
@@ -383,6 +416,49 @@ test("BitosClient.streamChat parses split SSE chunks and invokes onChunk", async
       completionTokens: 0,
       finishReason: "stop",
     });
+  } finally {
+    await server.close();
+  }
+});
+
+test("BitosClient.chat maps extended sampling options to snake_case keys", async () => {
+  let captured: any = null;
+  const server = await startServer(async (req, res) => {
+    const raw = await readBody(req);
+    captured = { body: JSON.parse(raw) };
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        model: "bitos-test",
+        choices: [{ message: { role: "assistant", content: "ok" }, finish_reason: "stop" }],
+        usage: { prompt_tokens: 1, completion_tokens: 1 },
+      }),
+    );
+  });
+
+  try {
+    const client = new BitosClient(server.url, "secret-key", "bitos-test");
+    await client.chat("Hi", {
+      topK: 0,
+      minP: 0,
+      repetitionPenalty: 1,
+      frequencyPenalty: 0,
+      presencePenalty: 0,
+    });
+    assert.equal(captured.body.top_k, 0);
+    assert.equal(captured.body.min_p, 0);
+    assert.equal(captured.body.repetition_penalty, 1);
+    assert.equal(captured.body.frequency_penalty, 0);
+    assert.equal(captured.body.presence_penalty, 0);
+    for (const key of ["topK", "minP", "repetitionPenalty", "frequencyPenalty", "presencePenalty"]) {
+      assert.equal(key in captured.body, false);
+    }
+
+    await client.chat("Hi");
+    for (const key of ["top_k", "min_p", "repetition_penalty", "frequency_penalty", "presence_penalty"]) {
+      assert.equal(key in captured.body, false);
+    }
   } finally {
     await server.close();
   }
