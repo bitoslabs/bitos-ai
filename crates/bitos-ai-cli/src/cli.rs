@@ -256,6 +256,15 @@ pub struct WorkerArgs {
     pub max_temp: u8,
     #[arg(long, env = "BITOS_AI_PAUSE_ON_BATTERY", default_value_t = true)]
     pub pause_on_battery: bool,
+    /// Optional comma-separated Nostr relays for cluster capability heartbeats.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: Option<String>,
+    /// Poll/re-evaluation interval in milliseconds.
+    #[arg(long, env = "BITOS_AI_WORKER_INTERVAL_MS", default_value_t = 1000)]
+    pub interval_ms: u64,
+    /// Stop after this many worker loop cycles (omit to run continuously).
+    #[arg(long, env = "BITOS_AI_WORKER_MAX_CYCLES")]
+    pub max_cycles: Option<usize>,
 }
 
 #[derive(Debug, Args)]

@@ -56,7 +56,7 @@ cargo build --release -p bitos-ai-cli --features "cuda,candle,http,ws,nostr,nost
 | `bitos-ai chat` | Interactive streaming chat client in terminal | `--mode local\|remote\|nostr`, `--model <path>`, `--tokenizer <file>`, `--endpoint <url>`, `--relays <urls>`, `--npub <pubkey>`, `--temp 0.7`, `--top-p 0.9` |
 | `bitos-ai serve` | Start OpenAI-compatible HTTP/SSE & WebSocket API server | `--bind 0.0.0.0:8080`, `--model <path>`, `--tokenizer <file>`, `--api-key <key>`, `--nip98-auth` |
 | `bitos-ai nostr dvm` | Run a Nostr NIP-90 AI provider node over live WebSocket relays (NIP-44 E2EE requests/results, PoW/Zap/Cashu gate) | `--relays <urls>`, `--nsec <key>`, `--model <path>`, `--tokenizer <file>`, `--require-nip44`, `--pow-bits 16`, `--price-msats 1000`, `--max-jobs`, `--poll-ms 250` |
-| `bitos-ai worker` | Join a LAN (`mDNS`) or Internet (`QUIC/Nostr`) compute cluster | `--role auto\|inference\|trainer\|draft`, `--layers auto\|0..6`, `--cluster-npub <npub>`, `--lan-mdns`, `--idle-only`, `--max-cpu 50`, `--max-ram 2048`, `--max-temp 70`, `--pause-on-battery` |
+| `bitos-ai worker` | Join a LAN (`mDNS`) or Internet (`Nostr`) compute cluster with idle-guard pause/drain, capability heartbeats, and peer discovery | `--role auto\|inference\|trainer\|draft`, `--layers auto\|0..6`, `--cluster-npub <npub>`, `--relays <urls>`, `--lan-mdns`, `--idle-only`, `--max-cpu 50`, `--max-ram 2048`, `--max-temp 70`, `--pause-on-battery`, `--interval-ms 1000`, `--max-cycles` |
 | `bitos-ai agent` | Run AI Agent runtime with tool/function calling & memory | `--model <path>`, `--tokenizer <file>`, `--tools <list>`, `--mode local\|remote\|nostr`, `--relays <urls>`, `--task`, `--workspace`, `--memory` |
 
 ---

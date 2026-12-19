@@ -5,6 +5,8 @@
 pub mod idle_guard;
 #[cfg(feature = "lan-mdns")]
 pub mod mdns;
+#[cfg(feature = "idle-guard")]
+pub mod runtime;
 pub mod scheduler;
 
 #[cfg(feature = "idle-guard")]
@@ -17,6 +19,8 @@ pub use mdns::{
     BITOS_MDNS_SERVICE, InMemoryLanBus, LanDiscovery, LanDiscoveryTransport, LanPeerAnnouncement,
     MDNS_MULTICAST_ADDR, MDNS_PORT, UdpLanTransport,
 };
+#[cfg(feature = "idle-guard")]
+pub use runtime::{WorkerRuntime, WorkerRuntimeStats};
 pub use scheduler::{ClusterNode, LayerAssignment, WeightedScheduler};
 
 #[cfg(test)]
