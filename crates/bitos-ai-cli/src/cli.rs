@@ -205,10 +205,17 @@ pub struct ServeArgs {
     /// Optional tokenizer JSON (`bitos-bpe-v1` or HuggingFace `tokenizer.json`).
     #[arg(long, env = "BITOS_AI_TOKENIZER")]
     pub tokenizer: Option<PathBuf>,
+    /// Comma-separated Bearer API keys (empty/omitted disables Bearer auth).
     #[arg(long, env = "BITOS_AI_API_KEY")]
     pub api_key: Option<String>,
     #[arg(long, env = "BITOS_AI_NIP98_AUTH", default_value_t = false)]
     pub nip98_auth: bool,
+    /// Optional per-client rate limit in requests per minute (omit to disable).
+    #[arg(long, env = "BITOS_AI_RATE_LIMIT_RPM")]
+    pub rate_limit_rpm: Option<u32>,
+    /// Per-request execution timeout in seconds (0 disables timeout).
+    #[arg(long, env = "BITOS_AI_REQUEST_TIMEOUT_SECS", default_value_t = 120)]
+    pub request_timeout_secs: u64,
 }
 
 #[derive(Debug, Subcommand)]

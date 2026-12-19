@@ -108,15 +108,25 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
         .with_state(state)
 }
 
-/// Bind and serve the OpenAI-compatible HTTP/SSE server until shutdown.
-pub async fn serve(bind_addr: &str, state: AppState) -> ApiResult<()> {
+/// Bind and serve the OpenAI-compatible HTTP/SSE server with explicit security policy
+/// (Bearer API keys, NIP-98 auth, rate limit, request timeout).
+pub async fn serve_with_security(
+    bind_addr: &str,
+    state: AppState,
+    security: SecurityConfig,
+) -> ApiResult<()> {
     let listener = tokio::net::TcpListener::bind(bind_addr)
         .await
         .map_err(|err| ApiError::Server(format!("failed to bind {bind_addr}: {err}")))?;
-    let router = build_router(state);
+    let router = build_router_with_security(state, security);
     axum::serve(listener, router)
         .await
         .map_err(|err| ApiError::Server(format!("HTTP server exited with error: {err}")))
+}
+
+/// Bind and serve the OpenAI-compatible HTTP/SSE server with default development security.
+pub async fn serve(bind_addr: &str, state: AppState) -> ApiResult<()> {
+    serve_with_security(bind_addr, state, SecurityConfig::default()).await
 }
 
 async fn health_handler() -> Json<HealthResponse> {
@@ -326,7 +336,7 @@ mod tests {
     use super::*;
     use crate::service::LocalInferenceService;
 
-    fn test_router() -> Router {
+    fn test_state() -> AppState {
         let tok = Arc::new(ByteLevelTokenizer::new());
         let cfg = ModelConfig {
             vocab_size: tok.vocab_size(),
@@ -343,7 +353,22 @@ mod tests {
         let model = Arc::new(TransformerLM::new(cfg, 42).unwrap());
         let svc: Arc<dyn InferenceService> =
             Arc::new(LocalInferenceService::new("bitos-nano-test", model, tok));
-        build_router(AppState::new(svc))
+        AppState::new(svc)
+    }
+
+    fn test_router() -> Router {
+        build_router(test_state())
+    }
+
+    #[tokio::test]
+    async fn serve_with_security_rejects_invalid_bind_address() {
+        let result = serve_with_security(
+            "not-a-valid-socket-address",
+            test_state(),
+            SecurityConfig::default(),
+        )
+        .await;
+        assert!(matches!(result, Err(ApiError::Server(_))));
     }
 
     #[tokio::test]

@@ -137,6 +137,35 @@ fn run_tokenizer_train(
 }
 
 #[cfg(feature = "http")]
+fn build_serve_security(args: &cli::ServeArgs) -> Result<bitos_ai_api::SecurityConfig> {
+    use bitos_ai_api::SecurityConfig;
+
+    let mut bearer_api_keys = Vec::new();
+    if let Some(raw) = args.api_key.as_deref() {
+        for key in raw.split(',').map(str::trim).filter(|key| !key.is_empty()) {
+            if !bearer_api_keys
+                .iter()
+                .any(|existing: &String| existing.as_str() == key)
+            {
+                bearer_api_keys.push(key.to_owned());
+            }
+        }
+        if bearer_api_keys.is_empty() {
+            bail!("--api-key must contain at least one non-empty key when provided");
+        }
+    }
+    if args.rate_limit_rpm == Some(0) {
+        bail!("--rate-limit-rpm must be > 0 when provided");
+    }
+    Ok(SecurityConfig {
+        bearer_api_keys,
+        enable_nip98_auth: args.nip98_auth,
+        rate_limit_rpm: args.rate_limit_rpm,
+        request_timeout_secs: args.request_timeout_secs,
+    })
+}
+
+#[cfg(feature = "http")]
 fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     use std::sync::Arc;
 
@@ -163,13 +192,29 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     let svc: Arc<dyn InferenceService> =
         Arc::new(LocalInferenceService::new(model_name, model, tok));
 
+    let security = build_serve_security(args)?;
+    let rate_limit_summary = security
+        .rate_limit_rpm
+        .map_or_else(|| "disabled".to_owned(), |rpm| rpm.to_string());
+    println!(
+        "Auth: bearer_keys={}, nip98={}; rate_limit_rpm={}; request_timeout_secs={}",
+        security.bearer_api_keys.len(),
+        security.enable_nip98_auth,
+        rate_limit_summary,
+        security.request_timeout_secs
+    );
+
     println!(
         "Starting BitOS Intelligence OpenAI API server on http://{}",
         args.bind
     );
     let rt = tokio::runtime::Runtime::new().context("failed to start tokio runtime")?;
-    rt.block_on(bitos_ai_api::serve(&args.bind, AppState::new(svc)))
-        .context("HTTP server failed")
+    rt.block_on(bitos_ai_api::serve_with_security(
+        &args.bind,
+        AppState::new(svc),
+        security,
+    ))
+    .context("HTTP server failed")
 }
 
 #[cfg(not(feature = "http"))]
@@ -437,5 +482,79 @@ mod tests {
         assert!(err.to_string().contains("unknown eval suite selector"));
         assert!(build_eval_suite("").is_err());
         assert!(build_eval_suite(" , ").is_err());
+    }
+}
+
+#[cfg(all(test, feature = "http"))]
+mod serve_security_tests {
+    use super::*;
+    use crate::cli::ServeArgs;
+
+    fn serve_args(api_key: Option<&str>) -> ServeArgs {
+        ServeArgs {
+            bind: "127.0.0.1:8080".to_owned(),
+            model: None,
+            tokenizer: None,
+            api_key: api_key.map(str::to_owned),
+            nip98_auth: false,
+            rate_limit_rpm: None,
+            request_timeout_secs: 120,
+        }
+    }
+
+    #[test]
+    fn default_security_config_matches_defaults() {
+        let cfg = build_serve_security(&serve_args(None)).unwrap();
+        assert_eq!(cfg.bearer_api_keys, Vec::<String>::new());
+        assert!(!cfg.enable_nip98_auth);
+        assert_eq!(cfg.rate_limit_rpm, None);
+        assert_eq!(cfg.request_timeout_secs, 120);
+    }
+
+    #[test]
+    fn parses_csv_keys_trims_and_deduplicates() {
+        let cfg = build_serve_security(&serve_args(Some(" key1 , key2 , , key1 "))).unwrap();
+        assert_eq!(cfg.bearer_api_keys, vec!["key1", "key2"]);
+    }
+
+    #[test]
+    fn rejects_empty_or_blank_api_key() {
+        assert!(build_serve_security(&serve_args(Some(" , "))).is_err());
+        assert!(build_serve_security(&serve_args(Some(""))).is_err());
+        let cfg = build_serve_security(&serve_args(Some("key"))).unwrap();
+        assert_eq!(cfg.bearer_api_keys, vec!["key"]);
+    }
+
+    #[test]
+    fn nip98_flag_enables_nip98_auth() {
+        let mut args = serve_args(None);
+        args.nip98_auth = true;
+        let cfg = build_serve_security(&args).unwrap();
+        assert!(cfg.enable_nip98_auth);
+    }
+
+    #[test]
+    fn validates_rate_limit_rpm() {
+        let mut zero = serve_args(None);
+        zero.rate_limit_rpm = Some(0);
+        assert!(build_serve_security(&zero).is_err());
+
+        let mut limited = serve_args(None);
+        limited.rate_limit_rpm = Some(60);
+        let cfg = build_serve_security(&limited).unwrap();
+        assert_eq!(cfg.rate_limit_rpm, Some(60));
+    }
+
+    #[test]
+    fn timeout_allows_zero_to_disable() {
+        let mut disabled = serve_args(None);
+        disabled.request_timeout_secs = 0;
+        let cfg = build_serve_security(&disabled).unwrap();
+        assert_eq!(cfg.request_timeout_secs, 0);
+
+        let mut short = serve_args(None);
+        short.request_timeout_secs = 30;
+        let cfg = build_serve_security(&short).unwrap();
+        assert_eq!(cfg.request_timeout_secs, 30);
     }
 }

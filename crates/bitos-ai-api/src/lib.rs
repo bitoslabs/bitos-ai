@@ -15,7 +15,7 @@ pub mod ws;
 
 pub use error::{ApiError, ApiResult};
 #[cfg(feature = "http")]
-pub use routes::{AppState, build_router, build_router_with_security, serve};
+pub use routes::{AppState, build_router, build_router_with_security, serve, serve_with_security};
 #[cfg(feature = "http")]
 pub use security::{KIND_NIP98_HTTP_AUTH, RateLimiter, SecurityConfig, SecurityState};
 pub use service::{InferenceService, LocalInferenceService, ServiceChatMessage};
