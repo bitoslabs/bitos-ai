@@ -7,7 +7,9 @@
 
 use std::io::{self, IsTerminal, Read, Write};
 
-use anyhow::{Context, Result, bail};
+#[cfg(unix)]
+use anyhow::Context;
+use anyhow::{Result, bail};
 
 /// Interactive line editor that owns no long-lived terminal state; raw mode is
 /// entered only while reading a line and restored before returning.
@@ -144,11 +146,13 @@ fn consume_escape_sequence<R: Read>(reader: &mut R) -> io::Result<()> {
 }
 
 /// RAII guard restoring the original termios attributes.
+#[cfg(unix)]
 struct RawMode {
     fd: libc::c_int,
     original: libc::termios,
 }
 
+#[cfg(unix)]
 impl RawMode {
     #[allow(unsafe_code)]
     fn enter() -> Result<Self> {
@@ -179,6 +183,7 @@ impl RawMode {
     }
 }
 
+#[cfg(unix)]
 impl Drop for RawMode {
     #[allow(unsafe_code)]
     fn drop(&mut self) {
@@ -187,5 +192,16 @@ impl Drop for RawMode {
         unsafe {
             libc::tcsetattr(self.fd, libc::TCSADRAIN, &raw const self.original);
         }
+    }
+}
+
+/// Non-Unix consoles handle line editing themselves; keep the guard as a no-op.
+#[cfg(not(unix))]
+struct RawMode;
+
+#[cfg(not(unix))]
+impl RawMode {
+    fn enter() -> Result<Self> {
+        Ok(Self)
     }
 }
