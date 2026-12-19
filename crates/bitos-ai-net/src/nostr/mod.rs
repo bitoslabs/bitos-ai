@@ -2,6 +2,10 @@
 //! node discovery, Blossom, and Lightning/Cashu payments (EPIC-09).
 
 #[cfg(feature = "nostr")]
+pub mod agent_model;
+#[cfg(feature = "nostr")]
+pub mod agent_tool;
+#[cfg(feature = "nostr")]
 pub mod blossom;
 #[cfg(feature = "nostr")]
 pub mod discovery;
@@ -20,6 +24,10 @@ pub mod nip44;
 #[cfg(feature = "nostr")]
 pub mod relay_pool;
 
+#[cfg(feature = "nostr")]
+pub use agent_model::{DEFAULT_NOSTR_AGENT_MAX_POLLS, NostrAgentModel};
+#[cfg(feature = "nostr")]
+pub use agent_tool::NostrTool;
 #[cfg(feature = "nostr")]
 pub use blossom::{
     BlobDescriptor, BlossomClient, BlossomTransport, HttpBlossomTransport, InMemoryBlossomStore,

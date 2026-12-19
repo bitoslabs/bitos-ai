@@ -24,6 +24,10 @@ pub enum InferError {
     #[error("inference request cancelled")]
     Cancelled,
 
+    /// AI agent runtime, tool, sandbox, or memory error.
+    #[error("agent error: {0}")]
+    Agent(String),
+
     /// Underlying tensor/core error.
     #[error(transparent)]
     Core(#[from] CoreError),

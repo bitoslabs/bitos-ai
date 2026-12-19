@@ -1,5 +1,6 @@
 //! `bitos-ai` CLI binary composition root (T-08.4).
 
+mod agent;
 mod chat;
 mod cli;
 
@@ -325,12 +326,7 @@ fn main() -> Result<()> {
             }
         },
         Commands::Worker(args) => run_worker(args)?,
-        Commands::Agent(args) => {
-            println!(
-                "Agent runtime configured (mode={:?}, tools={}). Runtime: T-11.3.",
-                args.mode, args.tools
-            );
-        }
+        Commands::Agent(args) => agent::run_agent(args)?,
     }
 
     Ok(())

@@ -245,7 +245,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-11`)
   - *DoD:* `bitos-ai` can publish, search, pull, and verify community models and datasets by ID or hash.
 - [x] **T-11.2 [P2]** **Compute Marketplace Coordinator** (worker registration, capability matching, latency/price-aware job scheduler, escrow/settlement via Lightning & Cashu).
   - *DoD:* Users submit jobs with a max budget and the scheduler routes them to the best available worker automatically.
-- [ ] **T-11.3 [P2]** **AI Agent Runtime (`bitos-ai agent`)**:
+- [x] **T-11.3 [P2]** **AI Agent Runtime (`bitos-ai agent`)**:
   - Tool/Function registry (file, shell, web, Nostr, custom MCP/JSON tools) with sandboxed permissions.
   - Multi-step Plan → Act → Observe loop with short-term and persistent memory.
   - *DoD:* Agent autonomously executes multi-step tool workflows using local or Nostr-hosted models.

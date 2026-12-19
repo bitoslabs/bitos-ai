@@ -222,6 +222,7 @@ dependencies = [
  "bitos-ai-quant",
  "bitos-ai-tokenizer",
  "futures-util",
+ "serde",
  "serde_json",
  "thiserror",
  "tokio",

@@ -239,12 +239,50 @@ pub struct WorkerArgs {
 
 #[derive(Debug, Args)]
 pub struct AgentArgs {
+    /// Model path or identifier label (local demo model or remote/DVM model name).
     #[arg(long, env = "BITOS_AI_MODEL")]
     pub model: Option<PathBuf>,
+    /// Comma-separated tools: file,shell,web,nostr and/or JSON MCP tool spec files (`.json`).
     #[arg(long, env = "BITOS_AI_AGENT_TOOLS", default_value = "file")]
     pub tools: String,
+    /// Inference backend mode: local, remote (OpenAI-compatible), or nostr (NIP-90 DVM).
     #[arg(long, env = "BITOS_AI_MODE", value_enum, default_value_t = RuntimeModeArg::Local)]
     pub mode: RuntimeModeArg,
+    /// One-shot task prompt. If omitted, tasks are read line-by-line from stdin.
+    #[arg(long, env = "BITOS_AI_AGENT_TASK")]
+    pub task: Option<String>,
+    /// Maximum Plan -> Act -> Observe iterations per task.
+    #[arg(long, env = "BITOS_AI_AGENT_MAX_STEPS", default_value_t = 8)]
+    pub max_steps: usize,
+    /// Maximum new tokens per model turn.
+    #[arg(long, env = "BITOS_AI_AGENT_MAX_TOKENS", default_value_t = 256)]
+    pub max_tokens: usize,
+    /// Sandbox workspace root for file/shell tools (defaults to current directory).
+    #[arg(long, env = "BITOS_AI_AGENT_WORKSPACE")]
+    pub workspace: Option<PathBuf>,
+    /// Persistent agent memory JSON file (defaults to `<workspace>/.bitos-agent-memory.json`).
+    #[arg(long, env = "BITOS_AI_AGENT_MEMORY")]
+    pub memory: Option<PathBuf>,
+    /// Remote OpenAI-compatible endpoint when `--mode remote`.
+    #[arg(long, env = "BITOS_AI_ENDPOINT")]
+    pub endpoint: Option<String>,
+    /// Target NIP-90 DVM provider pubkey when `--mode nostr`.
+    #[arg(long, env = "BITOS_AI_NPUB")]
+    pub npub: Option<String>,
+    /// Comma-separated program allowlist for the sandboxed `shell` tool.
+    #[arg(
+        long,
+        env = "BITOS_AI_AGENT_ALLOWED_COMMANDS",
+        default_value = "echo,ls,cat,pwd,head,tail,wc"
+    )]
+    pub allowed_commands: String,
+    /// Comma-separated host allowlist for the sandboxed `web` tool.
+    #[arg(
+        long,
+        env = "BITOS_AI_AGENT_ALLOWED_HOSTS",
+        default_value = "localhost,127.0.0.1"
+    )]
+    pub allowed_hosts: String,
 }
 
 #[cfg(test)]
