@@ -48,6 +48,10 @@ pub enum NetError {
     #[error("cluster fault tolerance error: {0}")]
     FaultTolerance(String),
 
+    /// Compute marketplace registration, scheduling, escrow, or protocol error.
+    #[error("marketplace error: {0}")]
+    Marketplace(String),
+
     /// Network operation timed out.
     #[error("network operation timed out after {timeout_ms} ms")]
     Timeout { timeout_ms: u64 },

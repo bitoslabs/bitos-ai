@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod error;
+pub mod marketplace;
 pub mod nostr;
 pub mod p2p;
 pub mod worker;

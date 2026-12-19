@@ -243,7 +243,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-11`)
 
 - [x] **T-11.1 [P1]** **Model Hub & Dataset Hub Protocol** (manifest schema with version, license, provenance, SHA-256 hashes, Blossom/HTTP mirrors, and Nostr index events).
   - *DoD:* `bitos-ai` can publish, search, pull, and verify community models and datasets by ID or hash.
-- [ ] **T-11.2 [P2]** **Compute Marketplace Coordinator** (worker registration, capability matching, latency/price-aware job scheduler, escrow/settlement via Lightning & Cashu).
+- [x] **T-11.2 [P2]** **Compute Marketplace Coordinator** (worker registration, capability matching, latency/price-aware job scheduler, escrow/settlement via Lightning & Cashu).
   - *DoD:* Users submit jobs with a max budget and the scheduler routes them to the best available worker automatically.
 - [ ] **T-11.3 [P2]** **AI Agent Runtime (`bitos-ai agent`)**:
   - Tool/Function registry (file, shell, web, Nostr, custom MCP/JSON tools) with sandboxed permissions.
