@@ -12,6 +12,8 @@ pub mod event;
 #[cfg(feature = "nostr")]
 pub mod hub;
 #[cfg(feature = "nostr")]
+pub mod incentives;
+#[cfg(feature = "nostr")]
 pub mod keys;
 #[cfg(feature = "nostr")]
 pub mod nip44;
@@ -39,6 +41,12 @@ pub use event::{NostrEvent, NostrFilter};
 pub use hub::{
     ArtifactFile, HubArtifactKind, HubArtifactManifest, HubClient, HubQuery, KIND_HUB_MANIFEST,
     PulledArtifact,
+};
+#[cfg(feature = "nostr")]
+pub use incentives::{
+    CashuNutzap, CashuTokenProof, GateDecision, GatePolicy, KIND_CASHU_NUTZAP, KIND_NIP32_LABEL,
+    KIND_ZAP_RECEIPT, KIND_ZAP_REQUEST, ProviderGate, REPUTATION_NAMESPACE, ReputationRegistry,
+    ReputationSummary, ZapReceipt, leading_zero_bits, mine_nip13_event, verify_nip13_pow,
 };
 #[cfg(feature = "nostr")]
 pub use keys::NostrKeypair;
@@ -452,5 +460,100 @@ mod tests {
         );
         let err = reader_d.pull_verified(ds_hash).unwrap_err();
         assert!(err.to_string().contains("SHA-256 integrity mismatch"));
+    }
+
+    #[test]
+    fn incentives_gate_enforces_nip13_pow_nip57_zap_nip61_cashu_and_nip32_reputation() {
+        let provider_keys = NostrKeypair::generate_seeded(601);
+        let client_keys = NostrKeypair::generate_seeded(602);
+        let ln_keys = NostrKeypair::generate_seeded(603);
+        let provider_pk = provider_keys.pubkey_hex();
+
+        let mut gate = ProviderGate::new(GatePolicy {
+            provider_pubkey: provider_pk.clone(),
+            min_pow_bits: Some(8),
+            min_payment_msats: 5_000, // 5 sats
+            trusted_mints: vec!["https://mint.bitos.ai".to_owned()],
+        });
+
+        // 1. Unpaid request without PoW -> Rejected.
+        let unmined =
+            NostrEvent::new_signed(&client_keys, 5050, Vec::new(), "free prompt").unwrap();
+        if leading_zero_bits(&unmined.id) < 8 {
+            assert!(matches!(
+                gate.evaluate(&unmined, None).unwrap(),
+                GateDecision::Rejected { .. }
+            ));
+        }
+
+        // 2. NIP-13 PoW mined request (8 leading zero bits) -> AcceptedPow!
+        let mined = mine_nip13_event(&client_keys, 5050, &[], "pow prompt", 8, 50_000).unwrap();
+        assert!(verify_nip13_pow(&mined, 8).unwrap());
+        assert!(matches!(
+            gate.evaluate(&mined, None).unwrap(),
+            GateDecision::AcceptedPow { bits } if bits >= 8
+        ));
+
+        // 3. NIP-57 Lightning Zap receipt (10 sats = 10,000 msats) -> AcceptedZap, replay rejected!
+        let job_zap = NostrEvent::new_signed(&client_keys, 5050, Vec::new(), "zap prompt").unwrap();
+        let zap_ev = ZapReceipt::create_signed(
+            &ln_keys,
+            &provider_pk,
+            10_000,
+            "lnbc100n1bitos",
+            Some(&job_zap.id),
+        )
+        .unwrap();
+        assert_eq!(
+            gate.evaluate(&job_zap, Some(&zap_ev)).unwrap(),
+            GateDecision::AcceptedZap { msats: 10_000 }
+        );
+        assert!(matches!(
+            gate.evaluate(&job_zap, Some(&zap_ev)).unwrap(),
+            GateDecision::Rejected { .. }
+        ));
+
+        // 4. NIP-61 Cashu Nutzap (8 sats) -> AcceptedCashu, double-spend rejected!
+        let job_cashu =
+            NostrEvent::new_signed(&client_keys, 5050, Vec::new(), "cashu prompt").unwrap();
+        let proofs = vec![CashuTokenProof {
+            id: "00ad268c4d1f5826".into(),
+            amount_sats: 8,
+            secret: "unique_secret_token_1".into(),
+            c_hex: "02abcd".into(),
+        }];
+        let nutzap_ev = CashuNutzap::create_signed(
+            &client_keys,
+            "https://mint.bitos.ai",
+            &provider_pk,
+            Some(&job_cashu.id),
+            &proofs,
+        )
+        .unwrap();
+        assert_eq!(
+            gate.evaluate(&job_cashu, Some(&nutzap_ev)).unwrap(),
+            GateDecision::AcceptedCashu {
+                sats: 8,
+                mint: "https://mint.bitos.ai".into()
+            }
+        );
+        assert!(matches!(
+            gate.evaluate(&job_cashu, Some(&nutzap_ev)).unwrap(),
+            GateDecision::Rejected { .. }
+        ));
+
+        // 5. NIP-32 Worker Reputation labels aggregate cleanly across raters.
+        let bus = InMemoryRelayBus::new();
+        let relays = vec!["wss://relay.bitos.local".to_owned()];
+        let rep = ReputationRegistry::new(RelayPool::new(relays, bus).unwrap());
+        rep.publish_label(&client_keys, &provider_pk, "fast", 10_000, "great speed")
+            .unwrap();
+        rep.publish_label(&ln_keys, &provider_pk, "reliable", 8_000, "zero errors")
+            .unwrap();
+        let summary = rep.aggregate_reputation().unwrap();
+        let worker_rep = summary.get(&provider_pk).unwrap();
+        assert_eq!(worker_rep.total_reviews, 2);
+        assert_eq!(worker_rep.positive_reviews, 2);
+        assert!((worker_rep.mean_score - 0.9).abs() < 1e-5);
     }
 }

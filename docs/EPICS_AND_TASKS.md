@@ -208,7 +208,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-intelligence` (`EPIC-01`..
   - *DoD:* Clients discover active providers dynamically from relays.
 - [x] **T-09.5 [P1]** Integrate **Blossom (BUD-01)** content-addressed storage for `.safetensors` weights, LoRA adapters, and dataset shards.
   - *DoD:* Nodes download blobs by SHA-256 hash referenced in Nostr events and verify integrity.
-- [ ] **T-09.6 [P2]** Implement anti-spam & payments: **NIP-13** PoW gate, **NIP-57** Lightning Zaps, **NIP-60/61** Cashu Ecash pay-per-token, and **NIP-32** Reputation labeling.
+- [x] **T-09.6 [P2]** Implement anti-spam & payments: **NIP-13** PoW gate, **NIP-57** Lightning Zaps, **NIP-60/61** Cashu Ecash pay-per-token, and **NIP-32** Reputation labeling.
   - *DoD:* Providers gate execution on configurable PoW or instant Lightning/Cashu payment.
 
 ---
