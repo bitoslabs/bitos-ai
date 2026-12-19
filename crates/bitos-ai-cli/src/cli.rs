@@ -267,10 +267,10 @@ pub struct ServeArgs {
     /// Per-request execution timeout in seconds (0 disables timeout).
     #[arg(long, env = "BITOS_AI_REQUEST_TIMEOUT_SECS", default_value_t = 120)]
     pub request_timeout_secs: u64,
-    /// DER-encoded TLS certificate chain files (leaf first; comma-separated or repeated) to serve HTTPS.
+    /// TLS certificate chain files, DER or PEM (leaf first; comma-separated or repeated), to serve HTTPS.
     #[arg(long, env = "BITOS_AI_TLS_CERT", value_delimiter = ',')]
     pub tls_cert: Vec<PathBuf>,
-    /// DER-encoded PKCS#8 private key file for native HTTPS (required with `--tls-cert`).
+    /// PKCS#8 private key file, DER or PEM, for native HTTPS (required with `--tls-cert`).
     #[arg(long, env = "BITOS_AI_TLS_KEY")]
     pub tls_key: Option<PathBuf>,
 }
@@ -471,13 +471,13 @@ pub struct WorkerArgs {
     /// UDP bind address for the QUIC P2P listener (defaults to `0.0.0.0:9001` or config `quic_port`).
     #[arg(long, env = "BITOS_AI_P2P_BIND")]
     pub p2p_bind: Option<String>,
-    /// Path(s) to a DER-encoded X.509 certificate chain (leaf first; repeatable/comma-separated).
+    /// Path(s) to an X.509 certificate chain, DER or PEM (leaf first; repeatable/comma-separated).
     #[arg(long, env = "BITOS_AI_P2P_CERT", value_delimiter = ',')]
     pub p2p_cert: Vec<PathBuf>,
-    /// Path to the DER-encoded PKCS#8 private key matching `--p2p-cert`.
+    /// Path to the PKCS#8 private key file, DER or PEM, matching `--p2p-cert`.
     #[arg(long, env = "BITOS_AI_P2P_KEY")]
     pub p2p_key: Option<PathBuf>,
-    /// Path(s) to DER-encoded trusted root CA certificates (repeatable/comma-separated).
+    /// Path(s) to trusted root CA certificates, DER or PEM (repeatable/comma-separated).
     #[arg(long, env = "BITOS_AI_P2P_CA", value_delimiter = ',')]
     pub p2p_ca: Vec<PathBuf>,
     /// Expected TLS server name (SNI) for peer QUIC certificates.

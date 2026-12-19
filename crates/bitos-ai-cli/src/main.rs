@@ -13,6 +13,7 @@ mod cmd_train;
 mod cmd_worker;
 mod config;
 mod model_io;
+mod pem_io;
 
 use anyhow::{Context, Result, bail};
 use bitos_ai_backend::{Backend, CpuBackend};
@@ -196,23 +197,17 @@ fn build_serve_tls(args: &cli::ServeArgs) -> Result<Option<bitos_ai_api::TlsConf
     let Some(key_path) = args.tls_key.as_ref() else {
         bail!("--tls-key is required when --tls-cert is provided");
     };
-    let mut chain = Vec::with_capacity(args.tls_cert.len());
+    let mut chain = Vec::new();
     for path in &args.tls_cert {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("failed to read TLS certificate {}", path.display()))?;
-        if bytes.is_empty() {
-            bail!("TLS certificate file {} is empty", path.display());
-        }
-        chain.push(bytes);
+        let certs = pem_io::load_certs(path)
+            .with_context(|| format!("failed to load TLS certificate {}", path.display()))?;
+        chain.extend(certs);
     }
-    let key_bytes = std::fs::read(key_path)
-        .with_context(|| format!("failed to read TLS private key {}", key_path.display()))?;
-    if key_bytes.is_empty() {
-        bail!("TLS private key file {} is empty", key_path.display());
-    }
+    let key_bytes = pem_io::load_pkcs8_key(key_path)
+        .with_context(|| format!("failed to load TLS private key {}", key_path.display()))?;
     let tls = TlsConfig::from_der(chain, key_bytes);
     tls.validate()
-        .context("invalid TLS certificate/key material (expected DER chain + PKCS#8 key)")?;
+        .context("invalid TLS certificate/key material (expected DER or PEM chain + PKCS#8 key)")?;
     Ok(Some(tls))
 }
 
@@ -720,6 +715,64 @@ mod serve_security_tests {
         invalid_key.tls_key = Some(bad_key.clone());
         assert!(build_serve_tls(&invalid_key).is_err());
         let _ = std::fs::remove_file(&bad_key);
+    }
+
+    #[test]
+    fn build_serve_tls_accepts_pem_chain_and_mixed_formats() {
+        let mut args = serve_args(None);
+        args.tls_cert = vec![tls_fixture("server_chain.pem")];
+        args.tls_key = Some(tls_fixture("server_key_pkcs8.pem"));
+        let tls = build_serve_tls(&args).unwrap().unwrap();
+        assert_eq!(tls.cert_chain_der.len(), 2);
+        assert_eq!(
+            tls.cert_chain_der,
+            vec![
+                std::fs::read(tls_fixture("server_cert.der")).unwrap(),
+                std::fs::read(tls_fixture("ca_cert.der")).unwrap()
+            ]
+        );
+        assert_eq!(
+            tls.private_key_der,
+            std::fs::read(tls_fixture("server_key_pkcs8.der")).unwrap()
+        );
+
+        let mut mixed = serve_args(None);
+        mixed.tls_cert = vec![tls_fixture("server_cert.pem")];
+        mixed.tls_key = Some(tls_fixture("server_key_pkcs8.der"));
+        let tls = build_serve_tls(&mixed).unwrap().unwrap();
+        assert_eq!(tls.cert_chain_der.len(), 1);
+
+        let mut der_cert_pem_key = serve_args(None);
+        der_cert_pem_key.tls_cert = vec![tls_fixture("server_cert.der")];
+        der_cert_pem_key.tls_key = Some(tls_fixture("server_key_pkcs8.pem"));
+        let tls = build_serve_tls(&der_cert_pem_key).unwrap().unwrap();
+        assert_eq!(tls.cert_chain_der.len(), 1);
+    }
+
+    #[test]
+    fn build_serve_tls_rejects_malformed_pem_and_unsupported_key() {
+        let bad_cert =
+            std::env::temp_dir().join(format!("bitos-ai-bad-tls-cert-{}.pem", std::process::id()));
+        std::fs::write(
+            &bad_cert,
+            b"-----BEGIN CERTIFICATE-----\nnot-base64!!!\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let mut args = serve_args(None);
+        args.tls_cert = vec![bad_cert.clone()];
+        args.tls_key = Some(tls_fixture("server_key_pkcs8.pem"));
+        assert!(build_serve_tls(&args).is_err());
+        let _ = std::fs::remove_file(&bad_cert);
+
+        let mut pkcs1 = serve_args(None);
+        pkcs1.tls_cert = vec![tls_fixture("server_cert.pem")];
+        pkcs1.tls_key = Some(tls_fixture("server_key_pkcs1.pem"));
+        let err = build_serve_tls(&pkcs1).unwrap_err();
+        let message = format!("{err:#}");
+        assert!(
+            message.contains("openssl pkcs8 -topk8 -nocrypt"),
+            "{message}"
+        );
     }
 
     #[test]

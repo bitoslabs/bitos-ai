@@ -1,7 +1,7 @@
 //! `bitos-ai quantize` — post-training weight quantization to `.btq` artifacts (T-07.4 / T-08.4).
 //!
 //! Reads a `.safetensors` checkpoint, quantizes aligned rank >= 2 weight matrices with
-//! `Q8_0` / `Q4_0` (or `Q4_K`, which maps to the packed Q4 kernel in this workspace),
+//! `Q8_0` / `Q4_0` (32-element blocks) or GGUF-layout `Q4_K` (256-element super-blocks),
 //! keeps unaligned or rank < 2 tensors raw `F32`, and writes a self-contained `.btq` file.
 
 use std::fs;
@@ -10,7 +10,7 @@ use std::path::Path;
 
 use anyhow::{Context, Result, bail};
 use bitos_ai_model::MmapSafetensors;
-use bitos_ai_quant::{QuantFormat, QuantizedTensor};
+use bitos_ai_quant::{Q4K_BLOCK_SIZE, QuantFormat, QuantizedTensor};
 
 use crate::cli::{QuantMethodArg, QuantizeArgs};
 
@@ -23,7 +23,7 @@ const KIND_QUANTIZED: u8 = 1;
 pub const FORMAT_TAG_Q8_0: u8 = 1;
 /// Format tag for `Q4_0`.
 pub const FORMAT_TAG_Q4_0: u8 = 2;
-/// Format tag for `Q4_K` (uses the packed `Q4_0` kernel in this workspace).
+/// Format tag for `Q4_K` (GGUF-compatible 256-weight super-blocks).
 pub const FORMAT_TAG_Q4_K: u8 = 3;
 
 /// One tensor entry decoded from a `.btq` artifact.
@@ -49,16 +49,21 @@ fn resolve_method(method: QuantMethodArg) -> (QuantFormat, u8, &'static str) {
     match method {
         QuantMethodArg::Q8_0 => (QuantFormat::Q8_0, FORMAT_TAG_Q8_0, "Q8_0"),
         QuantMethodArg::Q4_0 => (QuantFormat::Q4_0, FORMAT_TAG_Q4_0, "Q4_0"),
-        QuantMethodArg::Q4K => (QuantFormat::Q4_0, FORMAT_TAG_Q4_K, "Q4_K"),
+        QuantMethodArg::Q4K => (QuantFormat::Q4K, FORMAT_TAG_Q4_K, "Q4_K"),
     }
 }
 
-fn is_quantizable(dims: &[usize]) -> bool {
+fn is_quantizable(dims: &[usize], format: QuantFormat) -> bool {
     if dims.len() < 2 {
         return false;
     }
     let last = dims.last().copied().unwrap_or(0);
-    last > 0 && last.is_multiple_of(32)
+    let block_size = match format {
+        QuantFormat::Q4K => Q4K_BLOCK_SIZE,
+        QuantFormat::Q8_0 | QuantFormat::Q4_0 => 32,
+        QuantFormat::None => return false,
+    };
+    last > 0 && last.is_multiple_of(block_size)
 }
 
 fn encode_quantized_payload(quantized: &QuantizedTensor) -> Option<Vec<u8>> {
@@ -78,6 +83,16 @@ fn encode_quantized_payload(quantized: &QuantizedTensor) -> Option<Vec<u8>> {
             for block in q4.blocks() {
                 payload.extend_from_slice(&block.scale_f16.to_le_bytes());
                 payload.extend_from_slice(&block.packed);
+            }
+            Some(payload)
+        }
+        QuantizedTensor::Q4K(q4k) => {
+            let mut payload = Vec::with_capacity(q4k.byte_len());
+            for block in q4k.blocks() {
+                payload.extend_from_slice(&block.d_f16.to_le_bytes());
+                payload.extend_from_slice(&block.dmin_f16.to_le_bytes());
+                payload.extend_from_slice(&block.scales);
+                payload.extend_from_slice(&block.qs);
             }
             Some(payload)
         }
@@ -401,7 +416,7 @@ pub fn run_quantize(args: &QuantizeArgs) -> Result<()> {
         original_bytes += (numel as u64) * 4;
         let dims = info.shape.clone();
 
-        if is_quantizable(&dims) {
+        if is_quantizable(&dims, format) {
             let quantized = QuantizedTensor::quantize(&tensor, format).with_context(|| {
                 format!("failed to quantize tensor `{name}` with {method_label}")
             })?;
@@ -487,7 +502,7 @@ mod tests {
 
     use bitos_ai_core::{DType, Device, Shape, Tensor};
     use bitos_ai_model::{MmapSafetensors, save_safetensors};
-    use bitos_ai_quant::{BlockQ4_0, BlockQ8_0, Q4_0Tensor, Q8_0Tensor};
+    use bitos_ai_quant::{BlockQ4_0, BlockQ4K, BlockQ8_0, Q4_0Tensor, Q4KTensor, Q8_0Tensor};
 
     use super::*;
 
@@ -583,6 +598,30 @@ mod tests {
         Q4_0Tensor::from_blocks(Shape::new(entry.dims.clone()), blocks).unwrap()
     }
 
+    fn decode_q4k(entry: &QuantArtifactEntry) -> Q4KTensor {
+        let blocks: Vec<BlockQ4K> = entry
+            .payload
+            .as_chunks::<{ BlockQ4K::BYTE_SIZE }>()
+            .0
+            .iter()
+            .map(|chunk| {
+                let d_f16 = u16::from_le_bytes([chunk[0], chunk[1]]);
+                let dmin_f16 = u16::from_le_bytes([chunk[2], chunk[3]]);
+                let mut scales = [0u8; 12];
+                scales.copy_from_slice(&chunk[4..16]);
+                let mut qs = [0u8; 128];
+                qs.copy_from_slice(&chunk[16..144]);
+                BlockQ4K {
+                    d_f16,
+                    dmin_f16,
+                    scales,
+                    qs,
+                }
+            })
+            .collect();
+        Q4KTensor::from_blocks(Shape::new(entry.dims.clone()), blocks).unwrap()
+    }
+
     #[test]
     fn quantize_q8_0_writes_valid_artifact_with_expected_layout_and_accuracy() {
         let dir = TempDirectory::new("q8");
@@ -657,57 +696,138 @@ mod tests {
     }
 
     #[test]
+    fn resolve_method_maps_q4k_to_real_q4k_format() {
+        let (format, tag, label) = resolve_method(QuantMethodArg::Q4K);
+        assert_eq!(format, QuantFormat::Q4K);
+        assert_eq!(tag, FORMAT_TAG_Q4_K);
+        assert_eq!(label, "Q4_K");
+        let (format, tag, label) = resolve_method(QuantMethodArg::Q4_0);
+        assert_eq!(format, QuantFormat::Q4_0);
+        assert_eq!(tag, FORMAT_TAG_Q4_0);
+        assert_eq!(label, "Q4_0");
+    }
+
+    #[test]
     fn quantize_q4_0_and_q4k_set_format_tags_and_sizes() {
-        for (method, expected_tag) in [
-            (QuantMethodArg::Q4_0, FORMAT_TAG_Q4_0),
-            (QuantMethodArg::Q4K, FORMAT_TAG_Q4_K),
+        let dir = TempDirectory::new("q4_0");
+        let source = build_source(dir.path());
+        let output = dir.path().join("model-q4.btq");
+
+        run_quantize(&QuantizeArgs {
+            input: source.clone(),
+            output: output.clone(),
+            method: QuantMethodArg::Q4_0,
+        })
+        .unwrap();
+
+        let artifact = read_artifact(&output).unwrap();
+        assert_eq!(artifact.format_tag, FORMAT_TAG_Q4_0);
+        assert_eq!(artifact.tensors.len(), 4);
+
+        let q_proj = &artifact.tensors[0];
+        let gate_proj = &artifact.tensors[1];
+        assert_eq!(q_proj.kind, KIND_QUANTIZED);
+        assert_eq!(q_proj.payload.len(), (64 * 64 / 32) * BlockQ4_0::BYTE_SIZE);
+        assert_eq!(gate_proj.kind, KIND_QUANTIZED);
+        assert_eq!(
+            gate_proj.payload.len(),
+            (32 * 32 / 32) * BlockQ4_0::BYTE_SIZE
+        );
+        assert_eq!(artifact.tensors[2].kind, KIND_RAW_F32);
+        assert_eq!(artifact.tensors[3].kind, KIND_RAW_F32);
+
+        let st = MmapSafetensors::open(&source).unwrap();
+        for (entry, source_name) in [
+            (q_proj, "model.layers.0.attn.q_proj.weight"),
+            (gate_proj, "model.layers.0.ffn.gate_proj.weight"),
         ] {
-            let tag = match method {
-                QuantMethodArg::Q4_0 => "q4_0",
-                QuantMethodArg::Q4K => "q4k",
-                QuantMethodArg::Q8_0 => "q8",
-            };
-            let dir = TempDirectory::new(tag);
-            let source = build_source(dir.path());
-            let output = dir.path().join("model-q4.btq");
-
-            run_quantize(&QuantizeArgs {
-                input: source.clone(),
-                output: output.clone(),
-                method,
-            })
-            .unwrap();
-
-            let artifact = read_artifact(&output).unwrap();
-            assert_eq!(artifact.format_tag, expected_tag);
-            assert_eq!(artifact.tensors.len(), 4);
-
-            let q_proj = &artifact.tensors[0];
-            let gate_proj = &artifact.tensors[1];
-            assert_eq!(q_proj.kind, KIND_QUANTIZED);
-            assert_eq!(q_proj.payload.len(), (64 * 64 / 32) * BlockQ4_0::BYTE_SIZE);
-            assert_eq!(gate_proj.kind, KIND_QUANTIZED);
-            assert_eq!(
-                gate_proj.payload.len(),
-                (32 * 32 / 32) * BlockQ4_0::BYTE_SIZE
+            let original = st.load_tensor_f32(source_name).unwrap();
+            let decoded = decode_q4(entry);
+            let dequantized = decoded.dequantize().unwrap();
+            let sim = cosine(
+                original.as_f32_slice().unwrap(),
+                dequantized.as_f32_slice().unwrap(),
             );
-            assert_eq!(artifact.tensors[2].kind, KIND_RAW_F32);
-            assert_eq!(artifact.tensors[3].kind, KIND_RAW_F32);
+            assert!(sim > 0.98, "Q4 cosine {sim} too low for {source_name}");
+        }
 
-            let st = MmapSafetensors::open(&source).unwrap();
-            for (entry, source_name) in [
-                (q_proj, "model.layers.0.attn.q_proj.weight"),
-                (gate_proj, "model.layers.0.ffn.gate_proj.weight"),
-            ] {
-                let original = st.load_tensor_f32(source_name).unwrap();
-                let decoded = decode_q4(entry);
-                let dequantized = decoded.dequantize().unwrap();
-                let sim = cosine(
-                    original.as_f32_slice().unwrap(),
-                    dequantized.as_f32_slice().unwrap(),
-                );
-                assert!(sim > 0.98, "Q4 cosine {sim} too low for {source_name}");
-            }
+        // The shared fixture has no inner dimension divisible by 256, so Q4_K leaves
+        // every tensor raw `F32` while still recording the Q4_K format tag.
+        let dir_q4k = TempDirectory::new("q4k_unaligned");
+        let source_q4k = build_source(dir_q4k.path());
+        let output_q4k = dir_q4k.path().join("model-q4k.btq");
+        run_quantize(&QuantizeArgs {
+            input: source_q4k,
+            output: output_q4k.clone(),
+            method: QuantMethodArg::Q4K,
+        })
+        .unwrap();
+        let artifact_q4k = read_artifact(&output_q4k).unwrap();
+        assert_eq!(artifact_q4k.format_tag, FORMAT_TAG_Q4_K);
+        assert_eq!(artifact_q4k.tensors.len(), 4);
+        for entry in &artifact_q4k.tensors {
+            assert_eq!(entry.kind, KIND_RAW_F32);
+            let numel: usize = entry.dims.iter().product();
+            assert_eq!(entry.payload.len(), numel * 4);
+        }
+    }
+
+    #[test]
+    fn quantize_q4k_quantizes_256_aligned_tensors_with_expected_sizes_and_accuracy() {
+        let dir = TempDirectory::new("q4k_aligned");
+        let source = dir.path().join("source-q4k.safetensors");
+        let aligned_a = Tensor::randn([32, 256], 42, DType::F32, Device::Cpu).unwrap();
+        let aligned_b = Tensor::randn([8, 512], 7, DType::F32, Device::Cpu).unwrap();
+        let unaligned = Tensor::randn([64, 64], 9, DType::F32, Device::Cpu).unwrap();
+        let norm = Tensor::from_slice(&[1.0f32; 256], [256]).unwrap();
+        let tensors = vec![
+            ("a.aligned.weight".to_owned(), &aligned_a),
+            ("b.aligned.weight".to_owned(), &aligned_b),
+            ("c.unaligned.weight".to_owned(), &unaligned),
+            ("z.norm.weight".to_owned(), &norm),
+        ];
+        save_safetensors(&source, &tensors, &BTreeMap::new()).unwrap();
+        let output = dir.path().join("model-q4k.btq");
+
+        run_quantize(&QuantizeArgs {
+            input: source.clone(),
+            output: output.clone(),
+            method: QuantMethodArg::Q4K,
+        })
+        .unwrap();
+
+        let artifact = read_artifact(&output).unwrap();
+        assert_eq!(artifact.format_tag, FORMAT_TAG_Q4_K);
+        assert_eq!(artifact.tensors.len(), 4);
+
+        let a = &artifact.tensors[0];
+        assert_eq!(a.dims, vec![32, 256]);
+        assert_eq!(a.kind, KIND_QUANTIZED);
+        assert_eq!(a.payload.len(), (32 * 256 / 256) * BlockQ4K::BYTE_SIZE);
+
+        let b = &artifact.tensors[1];
+        assert_eq!(b.dims, vec![8, 512]);
+        assert_eq!(b.kind, KIND_QUANTIZED);
+        assert_eq!(b.payload.len(), (8 * 512 / 256) * BlockQ4K::BYTE_SIZE);
+
+        let c = &artifact.tensors[2];
+        assert_eq!(c.kind, KIND_RAW_F32);
+        assert_eq!(c.payload.len(), 64 * 64 * 4);
+
+        let z = &artifact.tensors[3];
+        assert_eq!(z.kind, KIND_RAW_F32);
+        assert_eq!(z.payload.len(), 256 * 4);
+
+        let st = MmapSafetensors::open(&source).unwrap();
+        for (entry, source_name) in [(a, "a.aligned.weight"), (b, "b.aligned.weight")] {
+            let original = st.load_tensor_f32(source_name).unwrap();
+            let decoded = decode_q4k(entry);
+            let dequantized = decoded.dequantize().unwrap();
+            let sim = cosine(
+                original.as_f32_slice().unwrap(),
+                dequantized.as_f32_slice().unwrap(),
+            );
+            assert!(sim > 0.97, "Q4_K cosine {sim} too low for {source_name}");
         }
     }
 

@@ -40,6 +40,9 @@ mod worker_impl {
     #[cfg(feature = "p2p-quic")]
     use bitos_ai_net::p2p::{P2pTicket, QuicP2pTransport, QuicTransportConfig};
 
+    #[cfg(feature = "p2p-quic")]
+    use crate::pem_io;
+
     #[cfg(feature = "lan-mdns")]
     use std::net::UdpSocket;
 
@@ -158,23 +161,23 @@ mod worker_impl {
         Ok(())
     }
 
-    /// Read a non-empty DER-encoded file without ever logging its contents.
+    /// Load one or more certificates from DER or PEM file(s) without logging their contents.
     #[cfg(feature = "p2p-quic")]
-    fn read_der_file(flag: &str, path: &std::path::Path) -> Result<Vec<u8>> {
-        let bytes = std::fs::read(path)
-            .with_context(|| format!("failed to read {flag} file {}", path.display()))?;
-        if bytes.is_empty() {
-            bail!(
-                "{flag} file {} is empty; expected DER-encoded data",
-                path.display()
-            );
+    fn load_cert_files(flag: &str, paths: &[std::path::PathBuf]) -> Result<Vec<Vec<u8>>> {
+        let mut certs = Vec::new();
+        for path in paths {
+            let loaded = pem_io::load_certs(path)
+                .with_context(|| format!("failed to load {flag} file {}", path.display()))?;
+            certs.extend(loaded);
         }
-        Ok(bytes)
+        Ok(certs)
     }
 
+    /// Load a PKCS#8 private key as DER from a DER or PEM file without logging its contents.
     #[cfg(feature = "p2p-quic")]
-    fn read_der_files(flag: &str, paths: &[std::path::PathBuf]) -> Result<Vec<Vec<u8>>> {
-        paths.iter().map(|path| read_der_file(flag, path)).collect()
+    fn load_key_file(flag: &str, path: &std::path::Path) -> Result<Vec<u8>> {
+        pem_io::load_pkcs8_key(path)
+            .with_context(|| format!("failed to load {flag} file {}", path.display()))
     }
 
     /// Bind the optional QUIC P2P transport and return it with its advertised ticket.
@@ -188,10 +191,10 @@ mod worker_impl {
             return Ok(None);
         }
         if args.p2p_cert.is_empty() {
-            bail!("`--p2p-quic` requires at least one DER certificate via `--p2p-cert`");
+            bail!("`--p2p-quic` requires at least one DER or PEM certificate via `--p2p-cert`");
         }
         let Some(key_path) = args.p2p_key.as_ref() else {
-            bail!("`--p2p-quic` requires a DER-encoded PKCS#8 private key via `--p2p-key`");
+            bail!("`--p2p-quic` requires a PKCS#8 private key (DER or PEM) via `--p2p-key`");
         };
         let bind_addr = match args.p2p_bind.as_deref() {
             Some(raw) => {
@@ -207,9 +210,9 @@ mod worker_impl {
         if server_name.is_empty() {
             bail!("invalid --p2p-server-name: TLS server name must not be empty");
         }
-        let cert_chain_der = read_der_files("--p2p-cert", &args.p2p_cert)?;
-        let private_key_der = read_der_file("--p2p-key", key_path)?;
-        let root_certs_der = read_der_files("--p2p-ca", &args.p2p_ca)?;
+        let cert_chain_der = load_cert_files("--p2p-cert", &args.p2p_cert)?;
+        let private_key_der = load_key_file("--p2p-key", key_path)?;
+        let root_certs_der = load_cert_files("--p2p-ca", &args.p2p_ca)?;
 
         let mut bootstrap_tickets = Vec::with_capacity(args.p2p_bootstrap.len());
         for raw in &args.p2p_bootstrap {
@@ -1179,6 +1182,24 @@ mod worker_impl {
                 env!("CARGO_MANIFEST_DIR"),
                 "/tests/fixtures/server_key_pkcs8.der"
             );
+            const CA_CERT_PEM_PATH: &str =
+                concat!(env!("CARGO_MANIFEST_DIR"), "/tests/fixtures/ca_cert.pem");
+            const SERVER_CERT_PEM_PATH: &str = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/server_cert.pem"
+            );
+            const SERVER_CHAIN_PEM_PATH: &str = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/server_chain.pem"
+            );
+            const SERVER_KEY_PEM_PATH: &str = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/server_key_pkcs8.pem"
+            );
+            const SERVER_KEY_PKCS1_PEM_PATH: &str = concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/tests/fixtures/server_key_pkcs1.pem"
+            );
 
             fn p2p_args() -> WorkerArgs {
                 let mut args = base_args();
@@ -1209,6 +1230,91 @@ mod worker_impl {
                     Some(local_addr.to_string().as_str())
                 );
                 assert_eq!(transport.ticket().unwrap().encode(), ticket);
+            }
+
+            #[test]
+            fn build_p2p_transport_accepts_pem_cert_key_and_ca() {
+                let mut args = p2p_args();
+                args.p2p_cert = vec![PathBuf::from(SERVER_CERT_PEM_PATH)];
+                args.p2p_key = Some(PathBuf::from(SERVER_KEY_PEM_PATH));
+                args.p2p_ca = vec![PathBuf::from(CA_CERT_PEM_PATH)];
+                let Some((transport, ticket)) =
+                    build_p2p_transport(&args, "worker-node-pem").unwrap()
+                else {
+                    panic!("expected PEM QUIC transport binding");
+                };
+                assert_eq!(transport.local_id(), "worker-node-pem");
+                let decoded = P2pTicket::decode(&ticket).unwrap();
+                assert_eq!(decoded.node_id, "worker-node-pem");
+                assert_eq!(
+                    decoded.direct_addr.as_deref(),
+                    Some(transport.local_addr().unwrap().to_string().as_str())
+                );
+            }
+
+            #[test]
+            fn build_p2p_transport_accepts_multi_cert_pem_bundle() {
+                let mut args = p2p_args();
+                args.p2p_cert = vec![PathBuf::from(SERVER_CHAIN_PEM_PATH)];
+                args.p2p_key = Some(PathBuf::from(SERVER_KEY_PEM_PATH));
+                args.p2p_ca = vec![PathBuf::from(CA_CERT_PEM_PATH)];
+                let Some((transport, ticket)) =
+                    build_p2p_transport(&args, "worker-node-bundle").unwrap()
+                else {
+                    panic!("expected PEM bundle QUIC transport binding");
+                };
+                assert_eq!(transport.local_id(), "worker-node-bundle");
+                let decoded = P2pTicket::decode(&ticket).unwrap();
+                assert_eq!(decoded.node_id, "worker-node-bundle");
+                assert!(decoded.direct_addr.is_some());
+            }
+
+            #[test]
+            fn build_p2p_transport_rejects_unsupported_key_and_malformed_pem() {
+                let mut pkcs1 = p2p_args();
+                pkcs1.p2p_key = Some(PathBuf::from(SERVER_KEY_PKCS1_PEM_PATH));
+                let Err(err) = build_p2p_transport(&pkcs1, "node-a") else {
+                    panic!("expected unsupported key format error");
+                };
+                let message = format!("{err:#}");
+                assert!(
+                    message.contains("openssl pkcs8 -topk8 -nocrypt"),
+                    "{message}"
+                );
+                let key_pem = std::fs::read_to_string(SERVER_KEY_PKCS1_PEM_PATH).unwrap();
+                let key_body = key_pem
+                    .lines()
+                    .find(|line| !line.starts_with("-----") && !line.trim().is_empty())
+                    .and_then(|line| line.get(..24))
+                    .unwrap();
+                assert!(!message.contains(key_body), "error leaked key material");
+
+                let nanos = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos();
+                let malformed_path = std::env::temp_dir().join(format!(
+                    "bitos-ai-malformed-cert-{}-{nanos}.pem",
+                    std::process::id()
+                ));
+                std::fs::write(
+                    &malformed_path,
+                    b"-----BEGIN CERTIFICATE-----\nnot-base64!!!\n-----END CERTIFICATE-----\n",
+                )
+                .unwrap();
+                let mut malformed = p2p_args();
+                malformed.p2p_cert = vec![malformed_path.clone()];
+                let Err(err) = build_p2p_transport(&malformed, "node-a") else {
+                    panic!("expected malformed PEM certificate error");
+                };
+                let message = format!("{err:#}");
+                assert!(message.contains("PEM"), "{message}");
+                assert!(
+                    message.contains(&malformed_path.display().to_string()),
+                    "{message}"
+                );
+                assert!(!message.contains("not-base64"), "{message}");
+                let _ = std::fs::remove_file(&malformed_path);
             }
 
             #[test]

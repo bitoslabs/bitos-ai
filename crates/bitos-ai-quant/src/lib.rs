@@ -5,6 +5,8 @@
 pub mod error;
 #[cfg(feature = "q4")]
 pub mod q4_0;
+#[cfg(feature = "q4")]
+pub mod q4_k;
 #[cfg(feature = "q8")]
 pub mod q8_0;
 
@@ -13,6 +15,11 @@ use bitos_ai_core::Tensor;
 pub use error::{QuantError, QuantResult};
 #[cfg(feature = "q4")]
 pub use q4_0::{BlockQ4_0, Q4_0_BLOCK_SIZE, Q4_0Tensor};
+#[cfg(feature = "q4")]
+pub use q4_k::Q4_K_BLOCK_SIZE as Q4K_BLOCK_SIZE;
+#[cfg(feature = "q4")]
+#[cfg(feature = "q4")]
+pub use q4_k::{BlockQ4K, Q4_K_BLOCK_SIZE, Q4KTensor};
 #[cfg(feature = "q8")]
 pub use q8_0::{BlockQ8_0, Q8_0_BLOCK_SIZE, Q8_0Tensor};
 
@@ -25,7 +32,7 @@ pub enum QuantFormat {
     Q4K,
 }
 
-/// Unified quantized tensor wrapper supporting `Q8_0` and `Q4_0`.
+/// Unified quantized tensor wrapper supporting `Q8_0`, `Q4_0`, and `Q4_K`.
 #[derive(Debug, Clone)]
 pub enum QuantizedTensor {
     /// Unquantized `f32` fallback tensor.
@@ -34,6 +41,8 @@ pub enum QuantizedTensor {
     Q8_0(Q8_0Tensor),
     #[cfg(feature = "q4")]
     Q4_0(Q4_0Tensor),
+    #[cfg(feature = "q4")]
+    Q4K(Q4KTensor),
 }
 
 impl QuantizedTensor {
@@ -48,7 +57,9 @@ impl QuantizedTensor {
                 "Q8_0 disabled (enable `q8` feature)".into(),
             )),
             #[cfg(feature = "q4")]
-            QuantFormat::Q4_0 | QuantFormat::Q4K => Ok(Self::Q4_0(Q4_0Tensor::quantize(tensor)?)),
+            QuantFormat::Q4_0 => Ok(Self::Q4_0(Q4_0Tensor::quantize(tensor)?)),
+            #[cfg(feature = "q4")]
+            QuantFormat::Q4K => Ok(Self::Q4K(Q4KTensor::quantize(tensor)?)),
             #[cfg(not(feature = "q4"))]
             QuantFormat::Q4_0 | QuantFormat::Q4K => Err(QuantError::UnsupportedFormat(
                 "Q4_0/Q4K disabled (enable `q4` feature)".into(),
@@ -64,6 +75,8 @@ impl QuantizedTensor {
             Self::Q8_0(q) => q.dequantize(),
             #[cfg(feature = "q4")]
             Self::Q4_0(q) => q.dequantize(),
+            #[cfg(feature = "q4")]
+            Self::Q4K(q) => q.dequantize(),
         }
     }
 
@@ -75,6 +88,8 @@ impl QuantizedTensor {
             Self::Q8_0(q) => q.matmul_f32(activations),
             #[cfg(feature = "q4")]
             Self::Q4_0(q) => q.matmul_f32(activations),
+            #[cfg(feature = "q4")]
+            Self::Q4K(q) => q.matmul_f32(activations),
         }
     }
 
@@ -87,6 +102,8 @@ impl QuantizedTensor {
             Self::Q8_0(q) => q.byte_len(),
             #[cfg(feature = "q4")]
             Self::Q4_0(q) => q.byte_len(),
+            #[cfg(feature = "q4")]
+            Self::Q4K(q) => q.byte_len(),
         }
     }
 }
@@ -134,18 +151,21 @@ mod tests {
         assert!(cosine_similarity(ref_slice, q8_out.as_f32_slice().unwrap()) > 0.9998);
 
         // Q4_0: ~7.11x RAM reduction, > 0.99 cosine similarity
-        let q4 = QuantizedTensor::quantize(&weight, QuantFormat::Q4_0).unwrap();
-        assert!((f32_bytes as f32) / (q4.byte_len() as f32) > 7.0);
-        let q4_deq = q4.dequantize().unwrap();
-        assert!(
-            cosine_similarity(
-                weight.as_f32_slice().unwrap(),
-                q4_deq.as_f32_slice().unwrap()
-            ) > 0.99
-        );
-        let q4_out = q4.matmul_f32(&act).unwrap();
-        assert_eq!(q4_out.dims(), &[2, 4, 64]);
-        assert!(cosine_similarity(ref_slice, q4_out.as_f32_slice().unwrap()) > 0.985);
+        #[cfg(feature = "q4")]
+        {
+            let q4 = QuantizedTensor::quantize(&weight, QuantFormat::Q4_0).unwrap();
+            assert!((f32_bytes as f32) / (q4.byte_len() as f32) > 7.0);
+            let q4_deq = q4.dequantize().unwrap();
+            assert!(
+                cosine_similarity(
+                    weight.as_f32_slice().unwrap(),
+                    q4_deq.as_f32_slice().unwrap()
+                ) > 0.99
+            );
+            let q4_out = q4.matmul_f32(&act).unwrap();
+            assert_eq!(q4_out.dims(), &[2, 4, 64]);
+            assert!(cosine_similarity(ref_slice, q4_out.as_f32_slice().unwrap()) > 0.985);
+        }
     }
 
     #[test]
@@ -158,6 +178,7 @@ mod tests {
                 block_size: 32
             })
         ));
+        #[cfg(feature = "q4")]
         assert!(matches!(
             QuantizedTensor::quantize(&bad, QuantFormat::Q4_0),
             Err(QuantError::InvalidBlockAlignment {
@@ -165,5 +186,40 @@ mod tests {
                 block_size: 32
             })
         ));
+    }
+
+    #[cfg(feature = "q4")]
+    #[test]
+    fn format_dispatch_routes_q4_0_and_q4_k() {
+        let weight = Tensor::randn([2, 256], 7, DType::F32, Device::Cpu).unwrap();
+        assert!(matches!(
+            QuantizedTensor::quantize(&weight, QuantFormat::Q4_0).unwrap(),
+            QuantizedTensor::Q4_0(_)
+        ));
+        assert!(matches!(
+            QuantizedTensor::quantize(&weight, QuantFormat::Q4K).unwrap(),
+            QuantizedTensor::Q4K(_)
+        ));
+
+        let misaligned = Tensor::zeros([2, 128], DType::F32, Device::Cpu).unwrap();
+        assert!(matches!(
+            QuantizedTensor::quantize(&misaligned, QuantFormat::Q4K),
+            Err(QuantError::InvalidBlockAlignment {
+                len: 128,
+                block_size: 256
+            })
+        ));
+    }
+
+    #[cfg(not(feature = "q4"))]
+    #[test]
+    fn q4_formats_are_unsupported_without_feature() {
+        let weight = Tensor::zeros([2, 256], DType::F32, Device::Cpu).unwrap();
+        for format in [QuantFormat::Q4_0, QuantFormat::Q4K] {
+            assert!(matches!(
+                QuantizedTensor::quantize(&weight, format),
+                Err(QuantError::UnsupportedFormat(_))
+            ));
+        }
     }
 }
