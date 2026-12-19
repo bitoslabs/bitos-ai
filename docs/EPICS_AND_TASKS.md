@@ -249,5 +249,5 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-11`)
   - Tool/Function registry (file, shell, web, Nostr, custom MCP/JSON tools) with sandboxed permissions.
   - Multi-step Plan → Act → Observe loop with short-term and persistent memory.
   - *DoD:* Agent autonomously executes multi-step tool workflows using local or Nostr-hosted models.
-- [ ] **T-11.4 [P2]** **Developer SDKs**: ergonomic Rust SDK crate + TypeScript/Python thin clients targeting `bitos-ai-api` and Nostr NIP-90.
+- [x] **T-11.4 [P2]** **Developer SDKs**: ergonomic Rust SDK crate + TypeScript/Python thin clients targeting `bitos-ai-api` and Nostr NIP-90.
   - *DoD:* External apps can invoke local, server, or Nostr AI inference in `< 10` lines of code.

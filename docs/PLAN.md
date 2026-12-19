@@ -10,7 +10,7 @@ See [`docs/adr/ADR.md`](./adr/ADR.md) for architectural decisions and [`docs/EPI
 
 ```text
 bitos-ai/
-├── Cargo.toml                  # 11-crate Cargo Workspace (Apache-2.0)
+├── Cargo.toml                  # 12-crate Cargo Workspace (Apache-2.0)
 ├── README.md
 ├── CONTRIBUTING.md
 ├── SECURITY.md
@@ -27,7 +27,9 @@ bitos-ai/
 │   ├── bitos-ai-quant/         # INT8 (Q8_0) & INT4 (Q4_0 / Q4_K) quantization
 │   ├── bitos-ai-net/           # Nostr (NIP-01/44/57/60/90), Blossom, LAN mDNS, QUIC P2P, Idle Worker
 │   ├── bitos-ai-api/           # OpenAI-compatible HTTP/SSE & WebSocket API Gateway (Axum)
-│   └── bitos-ai-cli/           # Unified `bitos-ai` CLI
+│   ├── bitos-ai-cli/           # Unified `bitos-ai` CLI
+│   └── bitos-ai-sdk/           # Ergonomic Rust SDK (local/server/Nostr in <10 lines)
+├── sdks/                       # Thin TypeScript (`sdks/typescript`) & Python (`sdks/python`) clients
 ├── models/                     # (gitignored weights + provenance README)
 ├── datasets/                   # (gitignored shards + provenance README)
 ├── examples/                   # Standalone examples (tensor, tokenizer, tiny-gpt)
@@ -62,7 +64,7 @@ Following **ADR-008**, Local AI Runtime and Distributed Inference are delivered 
 
 | Milestone | Deliverable | Epics |
 | :--- | :--- | :--- |
-| **M0: Foundation** | Compiling 11-crate workspace, `Backend` trait skeleton, CI, ADRs, and full engineering backlog | EPIC-01 |
+| **M0: Foundation** | Compiling 12-crate workspace, `Backend` trait skeleton, CI, ADRs, and full engineering backlog | EPIC-01 |
 | **M1: Native Tensor & Tiny GPT** | Pure-Rust Tensor/Autograd + BPE Tokenizer + `Nano` Transformer training locally on CPU | EPIC-02, EPIC-03, EPIC-04 |
 | **M2: Local AI Runtime & API** | External model loading (`safetensors`/`GGUF`), INT8/INT4 quantization, CLI chat & OpenAI-compatible API | EPIC-04, EPIC-07, EPIC-08 |
 | **M3: Training & Eval Infrastructure** | Data pipeline (`mmap` shards, dedup), Pretrain/SFT/DPO/LoRA, Evaluation suite (PPL, TH/EN, Reasoning, Hallucination) | EPIC-05, EPIC-06 |

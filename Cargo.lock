@@ -265,6 +265,19 @@ dependencies = [
 ]
 
 [[package]]
+name = "bitos-ai-sdk"
+version = "0.1.0"
+dependencies = [
+ "bitos-ai-infer",
+ "bitos-ai-model",
+ "bitos-ai-net",
+ "bitos-ai-tokenizer",
+ "serde",
+ "serde_json",
+ "thiserror",
+]
+
+[[package]]
 name = "bitos-ai-tokenizer"
 version = "0.1.0"
 dependencies = [

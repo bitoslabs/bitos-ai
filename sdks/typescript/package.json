@@ -1,0 +1,13 @@
+{
+  "name": "bitos-ai-sdk",
+  "version": "0.1.0",
+  "description": "Thin TypeScript SDK client for the BitOS Intelligence HTTP API and Nostr NIP-90 DVMs.",
+  "type": "module",
+  "main": "bitos-ai.ts",
+  "types": "bitos-ai.ts",
+  "scripts": {
+    "test": "node --test bitos-ai.test.ts"
+  },
+  "license": "Apache-2.0",
+  "private": true
+}

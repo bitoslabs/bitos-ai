@@ -12,6 +12,7 @@ members = [
     "crates/bitos-ai-net",
     "crates/bitos-ai-api",
     "crates/bitos-ai-cli",
+    "crates/bitos-ai-sdk",
 ]
 
 [workspace.package]
