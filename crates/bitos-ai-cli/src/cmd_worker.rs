@@ -345,9 +345,79 @@ mod worker_impl {
         }
     }
 
-    /// Read host telemetry from `BITOS_AI_WORKER_*` environment overrides (falling back to defaults).
-    fn read_host_telemetry_from_env() -> HostTelemetry {
-        telemetry_from_getter(|key| std::env::var(key).ok())
+    /// Overlay explicit `BITOS_AI_WORKER_*` environment overrides on top of live telemetry.
+    ///
+    /// Invalid values are ignored so live measurements are preserved rather than replaced by defaults.
+    fn apply_env_overrides<F>(telemetry: &mut HostTelemetry, get: F)
+    where
+        F: Fn(&str) -> Option<String>,
+    {
+        let parsed_u64 =
+            |key: &str| -> Option<u64> { get(key).and_then(|raw| raw.trim().parse::<u64>().ok()) };
+        if let Some(cpu) =
+            parsed_u64("BITOS_AI_WORKER_CPU_PERCENT").and_then(|value| u8::try_from(value).ok())
+        {
+            telemetry.cpu_percent = cpu.min(100);
+        }
+        if let Some(ram) = parsed_u64("BITOS_AI_WORKER_USED_RAM_MB") {
+            telemetry.used_ram_mb = ram;
+        }
+        if let Some(vram) = parsed_u64("BITOS_AI_WORKER_USED_VRAM_MB") {
+            telemetry.used_vram_mb = vram;
+        }
+        if let Some(temp) =
+            parsed_u64("BITOS_AI_WORKER_TEMP_C").and_then(|value| u8::try_from(value).ok())
+        {
+            telemetry.temp_celsius = temp.min(120);
+        }
+        if let Some(on_battery) = get("BITOS_AI_WORKER_ON_BATTERY")
+            .as_deref()
+            .and_then(parse_bool_env)
+        {
+            telemetry.on_battery = on_battery;
+        }
+        if let Some(idle) = parsed_u64("BITOS_AI_WORKER_USER_IDLE_SECS") {
+            telemetry.user_idle_secs = idle;
+        }
+    }
+
+    /// Live host CPU/RAM sampler backed by OS counters (`sysinfo`), with env overrides for
+    /// fields that are less portable (VRAM, temperature, battery, user idle time).
+    struct LiveHostSampler {
+        system: sysinfo::System,
+        cpu_warmed: bool,
+    }
+
+    impl LiveHostSampler {
+        fn new() -> Self {
+            Self {
+                system: sysinfo::System::new(),
+                cpu_warmed: false,
+            }
+        }
+
+        fn sample(&mut self) -> HostTelemetry {
+            self.system.refresh_memory();
+            self.system.refresh_cpu_usage();
+            // The first CPU refresh only establishes a baseline; wait the minimum sampling
+            // interval so the reported percentage reflects real host load.
+            if !self.cpu_warmed {
+                std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+                self.system.refresh_cpu_usage();
+                self.cpu_warmed = true;
+            }
+
+            let mut telemetry = telemetry_from_getter(|_| None);
+            let cpu = self.system.global_cpu_usage();
+            telemetry.cpu_percent = if cpu.is_finite() {
+                cpu.clamp(0.0, 100.0).round() as u8
+            } else {
+                0
+            };
+            telemetry.used_ram_mb = self.system.used_memory() / (1024 * 1024);
+            apply_env_overrides(&mut telemetry, |key| std::env::var(key).ok());
+            telemetry
+        }
     }
 
     /// Map runtime lifecycle state to the advertised Nostr capability status.
@@ -779,6 +849,8 @@ mod worker_impl {
             bail!("`--relays` requires the `nostr` Cargo feature");
         }
 
+        let mut host_sampler = LiveHostSampler::new();
+
         #[cfg(feature = "lan-mdns")]
         if args.lan_mdns {
             match UdpLanTransport::bind_multicast() {
@@ -795,7 +867,7 @@ mod worker_impl {
                     let summary = run_worker_loop(
                         args,
                         &mut runtime,
-                        |_cycle| read_host_telemetry_from_env(),
+                        |_cycle| host_sampler.sample(),
                         Some(&mut lan_ops),
                         capability_sink.as_mut(),
                         &role,
@@ -815,7 +887,7 @@ mod worker_impl {
         let summary = run_worker_loop(
             args,
             &mut runtime,
-            |_cycle| read_host_telemetry_from_env(),
+            |_cycle| host_sampler.sample(),
             None,
             capability_sink.as_mut(),
             &role,
@@ -990,6 +1062,44 @@ mod worker_impl {
                 _ => None,
             });
             assert_eq!(invalid, healthy_telemetry());
+        }
+
+        #[test]
+        fn live_sampler_reads_cpu_and_ram_and_env_overrides_take_precedence() {
+            let mut sampler = LiveHostSampler::new();
+            let first = sampler.sample();
+            assert!(first.cpu_percent <= 100);
+            assert!(first.used_ram_mb > 0);
+            let second = sampler.sample();
+            assert!(second.cpu_percent <= 100);
+            assert!(second.used_ram_mb > 0);
+
+            let mut overridden = healthy_telemetry();
+            apply_env_overrides(&mut overridden, |key| match key {
+                "BITOS_AI_WORKER_CPU_PERCENT" => Some("77".to_owned()),
+                "BITOS_AI_WORKER_USED_RAM_MB" => Some("4096".to_owned()),
+                "BITOS_AI_WORKER_ON_BATTERY" => Some("true".to_owned()),
+                "BITOS_AI_WORKER_USER_IDLE_SECS" => Some("10".to_owned()),
+                _ => None,
+            });
+            assert_eq!(overridden.cpu_percent, 77);
+            assert_eq!(overridden.used_ram_mb, 4_096);
+            assert!(overridden.on_battery);
+            assert_eq!(overridden.user_idle_secs, 10);
+
+            // Invalid overrides must not clobber live measurements with defaults.
+            let mut live = healthy_telemetry();
+            live.cpu_percent = 33;
+            live.used_ram_mb = 1_234;
+            apply_env_overrides(&mut live, |key| match key {
+                "BITOS_AI_WORKER_CPU_PERCENT" => Some("hot".to_owned()),
+                "BITOS_AI_WORKER_USED_RAM_MB" => Some("-5".to_owned()),
+                "BITOS_AI_WORKER_ON_BATTERY" => Some("maybe".to_owned()),
+                _ => None,
+            });
+            assert_eq!(live.cpu_percent, 33);
+            assert_eq!(live.used_ram_mb, 1_234);
+            assert!(!live.on_battery);
         }
 
         #[test]

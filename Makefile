@@ -2,7 +2,17 @@ SHELL := /bin/bash
 .DEFAULT_GOAL := help
 
 CARGO ?= cargo
+# Use `RELEASE=1` to run targets with the optimized release binary (recommended on Apple Silicon).
+RELEASE ?= 0
+ifeq ($(RELEASE),1)
+BIN ?= target/release/bitos-ai
+BUILD_TARGET := build-release
+else
 BIN ?= target/debug/bitos-ai
+BUILD_TARGET := build
+endif
+CONFIG ?= configs/default.toml
+CONFIG_FLAG := --config "$(CONFIG)"
 
 # Training pipeline inputs/outputs
 DATA_DIR ?= data
@@ -24,6 +34,8 @@ DEDUP ?= minhash
 MAX_STEPS ?= 2
 LR ?= 3e-4
 BATCH_SIZE ?= 1
+# 0 disables the full-validation pass (use e.g. 250 to re-enable periodic eval).
+EVAL_EVERY_STEPS ?= 0
 SUITE ?= ppl
 METHOD ?= q4_0
 RELAYS ?=
@@ -41,7 +53,7 @@ ARGS ?=
 .PHONY: help build build-release build-metal build-edge build-full info check \
 	fmt fmt-check clippy test test-backend test-chat test-e2e all-features \
 	edge-check e2e e2e-local pipeline tokenizer data data-nostr-sync train \
-	eval chat chat-demo chat-model serve serve-demo chat-remote quantize \
+	bench-m1 eval chat chat-demo chat-model serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
 	clean-artifacts check-corpus
 
@@ -50,7 +62,7 @@ help:
 	@echo ""
 	@echo "Build & verify:"
 	@echo "  make build             Build bitos-ai-cli (debug)"
-	@echo "  make build-release     Build release binary"
+	@echo "  make build-release     Build release binary (SIMD + thin LTO; use RELEASE=1 for targets)"
 	@echo "  make build-metal       Release build with Metal + HTTP/WS + Nostr"
 	@echo "  make build-edge        Edge/Raspberry Pi feature profile build"
 	@echo "  make build-full        Full distributed cluster feature build"
@@ -71,7 +83,8 @@ help:
 	@echo "  make tokenizer         Train tokenizer -> $(TOKENIZER)"
 	@echo "  make data              Prepare mmap shard -> $(SHARD)"
 	@echo "  make data-nostr-sync   Ingest Nostr notes (RELAYS=..., optional WOT_SEED=...)"
-	@echo "  make train             Pretrain -> $(MODEL)"
+	@echo "  make train             Pretrain -> $(MODEL) (RELEASE=1 CONFIG=configs/mac-m1.toml on M1)"
+	@echo "  make bench-m1          20-step release benchmark with eval disabled (Mac M1)"
 	@echo "  make pipeline          tokenizer + data + train"
 	@echo "  make e2e-local         pipeline + non-interactive chat smoke"
 	@echo "  make eval              Evaluate $(MODEL)"
@@ -102,6 +115,8 @@ help:
 	@echo ""
 	@echo "Examples:"
 	@echo "  make pipeline VOCAB_SIZE=32000 MAX_STEPS=5"
+	@echo "  make train RELEASE=1 CONFIG=configs/mac-m1.toml MAX_STEPS=100 BATCH_SIZE=8 EVAL_EVERY_STEPS=0"
+	@echo "  make bench-m1"
 	@echo "  make hub ARGS=\"search --relays wss://relay.example --kind dataset\""
 	@echo "  make p2p ARGS=\"keygen --output certs --nodes 2\""
 	@echo "See docs/RUN_AND_TEST.md for full details."
@@ -110,7 +125,7 @@ build:
 	$(CARGO) build -p bitos-ai-cli
 
 build-release:
-	$(CARGO) build --release -p bitos-ai-cli
+	$(CARGO) build --release -p bitos-ai-cli --features "simd"
 
 build-metal:
 	$(CARGO) build --release -p bitos-ai-cli --features "metal,http,ws,nostr"
@@ -121,7 +136,7 @@ build-edge:
 build-full:
 	$(CARGO) build --release -p bitos-ai-cli --features "cuda,candle,http,ws,nostr,nostr-payments,p2p-quic"
 
-info: build
+info: $(BUILD_TARGET)
 	$(BIN) info
 
 fmt:
@@ -156,13 +171,13 @@ check: fmt-check clippy test test-backend all-features edge-check
 check-corpus:
 	@test -f "$(CORPUS)" || { echo "Missing corpus: $(CORPUS)"; echo "Add a corpus or pass CORPUS=path/to/corpus.txt"; exit 1; }
 
-tokenizer: build check-corpus
+tokenizer: $(BUILD_TARGET) check-corpus
 	$(BIN) tokenizer train \
 		--input "$(CORPUS)" \
 		--vocab-size "$(VOCAB_SIZE)" \
 		--output "$(TOKENIZER)"
 
-data: build tokenizer
+data: $(BUILD_TARGET) tokenizer
 	$(BIN) data prepare \
 		--input "$(CORPUS)" \
 		--output "$(SHARDS)" \
@@ -170,15 +185,15 @@ data: build tokenizer
 		--lang "$(DATA_LANG)" \
 		--dedup "$(DEDUP)"
 
-data-nostr-sync: build
+data-nostr-sync: $(BUILD_TARGET)
 	@test -n "$(RELAYS)" || { echo "Pass RELAYS=wss://relay.example"; exit 1; }
 	$(BIN) data nostr-sync \
 		--relays "$(RELAYS)" \
 		$(if $(WOT_SEED),--wot-seed "$(WOT_SEED)",) \
 		--output "$(NOSTR_OUTPUT)"
 
-train: build data
-	$(BIN) train \
+train: $(BUILD_TARGET) data
+	$(BIN) $(CONFIG_FLAG) train \
 		--stage "$(STAGE)" \
 		--preset "$(PRESET)" \
 		--data "$(SHARD)" \
@@ -186,7 +201,21 @@ train: build data
 		--max-steps "$(MAX_STEPS)" \
 		--lr "$(LR)" \
 		--batch-size "$(BATCH_SIZE)" \
+		--eval-every-steps "$(EVAL_EVERY_STEPS)" \
 		--output "$(MODEL)"
+
+bench-m1: build-release
+	target/release/bitos-ai --config configs/mac-m1.toml train \
+		--stage pretrain \
+		--preset "$(PRESET)" \
+		--data "$(SHARD)" \
+		--tokenizer "$(TOKENIZER)" \
+		--max-steps 20 \
+		--batch-size 8 \
+		--grad-accum-steps 1 \
+		--lr "$(LR)" \
+		--eval-every-steps 0 \
+		--output /tmp/bitos-ai-m1-bench.safetensors
 
 pipeline: tokenizer data train
 
@@ -197,61 +226,61 @@ e2e-local: pipeline
 	@printf '/help\n/model\n/exit\n' | $(BIN) chat --mode local --model "$(MODEL)" --tokenizer "$(TOKENIZER)"
 	@echo "Local smoke complete: $(MODEL)"
 
-eval: build
+eval: $(BUILD_TARGET)
 	$(BIN) eval \
 		--model "$(MODEL)" \
 		--tokenizer "$(TOKENIZER)" \
 		--suite "$(SUITE)"
 
-chat: build
+chat: $(BUILD_TARGET)
 	$(BIN) chat --mode local $(CHAT_ARGS)
 
 chat-demo: chat
 
-chat-model: build
+chat-model: $(BUILD_TARGET)
 	$(BIN) chat --mode local --model "$(MODEL)" --tokenizer "$(TOKENIZER)" $(CHAT_ARGS)
 
-serve: build
+serve: $(BUILD_TARGET)
 	$(BIN) serve --bind "$(BIND)" --model "$(MODEL)" --tokenizer "$(TOKENIZER)" $(SERVE_ARGS)
 
-serve-demo: build
+serve-demo: $(BUILD_TARGET)
 	$(BIN) serve --bind "$(BIND)" $(SERVE_ARGS)
 
-chat-remote: build
+chat-remote: $(BUILD_TARGET)
 	$(BIN) chat --mode remote --endpoint "$(ENDPOINT)" $(CHAT_ARGS)
 
-quantize: build
+quantize: $(BUILD_TARGET)
 	$(BIN) quantize \
 		--input "$(MODEL)" \
 		--output "$(QUANTIZED)" \
 		--method "$(METHOD)"
 
-blossom: build
+blossom: $(BUILD_TARGET)
 	$(BIN) blossom $(if $(ARGS),$(ARGS),--bind "$(BLOSSOM_BIND)" --data-dir "$(BLOSSOM_DIR)")
 
-nostr-dvm: build
+nostr-dvm: $(BUILD_TARGET)
 	@test -n "$(RELAYS)" || { echo "Pass RELAYS=wss://relay.example"; exit 1; }
 	$(BIN) nostr dvm --relays "$(RELAYS)" --model "$(MODEL)" $(ARGS)
 
-hub: build
+hub: $(BUILD_TARGET)
 	$(BIN) hub $(ARGS)
 
-lora: build
+lora: $(BUILD_TARGET)
 	$(BIN) lora $(ARGS)
 
-worker: build
+worker: $(BUILD_TARGET)
 	$(BIN) worker $(ARGS)
 
-agent: build
+agent: $(BUILD_TARGET)
 	$(BIN) agent $(ARGS)
 
-marketplace: build
+marketplace: $(BUILD_TARGET)
 	$(BIN) marketplace $(ARGS)
 
-p2p: build
+p2p: $(BUILD_TARGET)
 	$(BIN) p2p $(ARGS)
 
-cli: build
+cli: $(BUILD_TARGET)
 	$(BIN) $(ARGS)
 
 clean:

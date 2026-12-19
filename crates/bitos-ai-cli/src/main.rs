@@ -274,6 +274,7 @@ struct ServeSpeculativeInfo {
 struct ServeServiceInfo {
     target_model_name: String,
     tokenizer_kind: &'static str,
+    model_kind: &'static str,
     speculative: Option<ServeSpeculativeInfo>,
 }
 
@@ -305,14 +306,15 @@ fn build_serve_service(
     )?;
     let target_model_name = loaded.model_name.clone();
     let tokenizer_kind = loaded.tokenizer.kind();
+    let model_kind = loaded.model.kind();
     let LoadedLocalModel {
-        model,
+        model: loaded_model,
         tokenizer,
         model_name,
         ..
     } = loaded;
     let tok = Arc::new(tokenizer);
-    let model = Arc::new(model);
+    let model = loaded_model.inference_model();
 
     let (service, speculative): (Arc<dyn InferenceService>, Option<ServeSpeculativeInfo>) =
         if let Some(draft_path) = args.draft_model.as_deref() {
@@ -329,11 +331,11 @@ fn build_serve_service(
                     "draft model tokenizer vocab_size {draft_vocab} does not match target tokenizer vocab_size {target_vocab}"
                 );
             }
-            let draft_model_name = draft_loaded.model_name;
-            let draft = Arc::new(draft_loaded.model);
+            let draft_model_name = draft_loaded.model_name.clone();
+            let draft = draft_loaded.model.inference_model();
             let speculative_service = SpeculativeInferenceService::new(
                 model_name,
-                Arc::clone(&model),
+                model,
                 draft,
                 Arc::clone(&tok),
                 args.draft_k,
@@ -356,6 +358,7 @@ fn build_serve_service(
         ServeServiceInfo {
             target_model_name,
             tokenizer_kind,
+            model_kind,
             speculative,
         },
     ))
@@ -367,8 +370,8 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
 
     let (svc, info) = build_serve_service(args)?;
     println!(
-        "Loaded model: {} (tokenizer={})",
-        info.target_model_name, info.tokenizer_kind
+        "Loaded model: {} (tokenizer={}, model_kind={})",
+        info.target_model_name, info.tokenizer_kind, info.model_kind
     );
     if let Some(speculative) = &info.speculative {
         println!(
@@ -516,9 +519,10 @@ fn run_eval(args: &cli::EvalArgs) -> Result<()> {
     )?;
     let suite = build_eval_suite(&args.suite)?;
     println!(
-        "Loaded model: {} (tokenizer={}, suite={})",
+        "Loaded model: {} (tokenizer={}, model_kind={}, suite={})",
         loaded.model_name,
         loaded.tokenizer().kind(),
+        loaded.model.kind(),
         suite.name
     );
 
@@ -534,20 +538,31 @@ fn run_eval(args: &cli::EvalArgs) -> Result<()> {
         .min(max_seq_len);
     let val_source = (val_tokens.len() > seq_len).then_some((val_tokens.as_slice(), seq_len));
 
-    let report = suite
-        .run(
-            loaded.model_name.clone(),
-            &loaded.model,
-            |text| {
-                loaded
-                    .tokenizer()
-                    .encode(text)
-                    .map(|ids| ids.into_iter().map(|id| id as usize).collect())
-                    .map_err(|err| TrainError::InvalidConfig(err.to_string()))
-            },
-            val_source,
-        )
-        .context("evaluation suite failed")?;
+    let encode = |text: &str| {
+        loaded
+            .tokenizer()
+            .encode(text)
+            .map(|ids| ids.into_iter().map(|id| id as usize).collect())
+            .map_err(|err| TrainError::InvalidConfig(err.to_string()))
+    };
+    let report = match &loaded.model {
+        crate::model_io::LoadedModel::F32(model) => suite
+            .run(
+                loaded.model_name.clone(),
+                model.as_ref(),
+                encode,
+                val_source,
+            )
+            .context("evaluation suite failed")?,
+        crate::model_io::LoadedModel::Quantized(_) => {
+            let dequantized = loaded
+                .dequantize_f32()
+                .context("failed to dequantize .btq model for evaluation")?;
+            suite
+                .run(loaded.model_name.clone(), &dequantized, encode, val_source)
+                .context("evaluation suite failed")?
+        }
+    };
 
     println!("{}", report.to_markdown());
     Ok(())
@@ -1015,6 +1030,7 @@ mod serve_security_tests {
         assert_eq!(svc.model_id(), "bitos-nano-demo");
         assert_eq!(info.target_model_name, "bitos-nano-demo");
         assert_eq!(info.tokenizer_kind, "byte");
+        assert_eq!(info.model_kind, "f32");
         assert!(info.speculative.is_none());
     }
 

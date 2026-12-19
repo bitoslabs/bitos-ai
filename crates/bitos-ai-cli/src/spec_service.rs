@@ -13,10 +13,9 @@ use std::sync::Arc;
 use bitos_ai_api::service::{InferenceService, ServiceChatMessage};
 use bitos_ai_api::{ApiError, ApiResult};
 use bitos_ai_infer::{
-    GenerationOutput, InferError, InferResult, SamplingConfig, SpeculativeConfig,
+    GenerationOutput, InferError, InferResult, InferenceModel, SamplingConfig, SpeculativeConfig,
     SpeculativeDecoder, StopReason, StreamChunk, TokenStream,
 };
-use bitos_ai_model::TransformerLM;
 use bitos_ai_tokenizer::{ChatMessage, ChatRole, ChatTemplate, Tokenizer};
 use tokio::sync::mpsc;
 
@@ -29,11 +28,11 @@ const DEFAULT_TOP_P: f32 = 0.9;
 const DEFAULT_MIN_P: f32 = 0.05;
 const DEFAULT_REPETITION_PENALTY: f32 = 1.1;
 
-/// Inference service backed by a paired target and draft [`TransformerLM`].
+/// Inference service backed by paired target and draft [`InferenceModel`]s.
 pub struct SpeculativeInferenceService {
     model_id: String,
-    target: Arc<TransformerLM>,
-    draft: Arc<TransformerLM>,
+    target: Arc<dyn InferenceModel>,
+    draft: Arc<dyn InferenceModel>,
     tokenizer: Arc<LoadedTokenizer>,
     draft_k: usize,
     chat_template: ChatTemplate,
@@ -45,8 +44,8 @@ impl SpeculativeInferenceService {
     /// Validates `draft_k` in `1..=16` and that target, draft, and tokenizer vocabularies match.
     pub fn new(
         model_id: impl Into<String>,
-        target: Arc<TransformerLM>,
-        draft: Arc<TransformerLM>,
+        target: Arc<dyn InferenceModel>,
+        draft: Arc<dyn InferenceModel>,
         tokenizer: Arc<LoadedTokenizer>,
         draft_k: usize,
     ) -> ApiResult<Self> {
@@ -188,9 +187,14 @@ impl SpeculativeInferenceService {
         std::thread::Builder::new()
             .name("bitos-spec-stream".to_owned())
             .spawn(move || {
-                if let Err(err) =
-                    run_stream_worker(&draft, &target, &tokenizer, &prompt_ids, spec_config, &tx)
-                {
+                if let Err(err) = run_stream_worker(
+                    draft.as_ref(),
+                    target.as_ref(),
+                    tokenizer.as_ref(),
+                    &prompt_ids,
+                    spec_config,
+                    &tx,
+                ) {
                     let _ = tx.blocking_send(Err(err));
                 }
             })
@@ -333,8 +337,8 @@ fn derive_stop_reason(generated: usize, capped_max_new_tokens: usize) -> StopRea
 }
 
 fn run_stream_worker(
-    draft: &TransformerLM,
-    target: &TransformerLM,
+    draft: &dyn InferenceModel,
+    target: &dyn InferenceModel,
     tokenizer: &LoadedTokenizer,
     prompt_ids: &[usize],
     config: SpeculativeConfig,
@@ -391,13 +395,20 @@ mod tests {
         }
     }
 
+    fn dyn_model(model: TransformerLM) -> Arc<dyn InferenceModel> {
+        let concrete: Arc<TransformerLM> = Arc::new(model);
+        let dynamic: Arc<dyn InferenceModel> = concrete;
+        dynamic
+    }
+
     fn build_service(max_seq_len: usize, draft_k: usize) -> SpeculativeInferenceService {
         let tokenizer = Arc::new(LoadedTokenizer::byte());
         let vocab = tokenizer.vocab_size();
-        let target =
-            Arc::new(TransformerLM::new(tiny_config(vocab, max_seq_len), 1).expect("target model"));
+        let target = dyn_model(
+            TransformerLM::new(tiny_config(vocab, max_seq_len), 1).expect("target model"),
+        );
         let draft =
-            Arc::new(TransformerLM::new(tiny_config(vocab, max_seq_len), 2).expect("draft model"));
+            dyn_model(TransformerLM::new(tiny_config(vocab, max_seq_len), 2).expect("draft model"));
         SpeculativeInferenceService::new(MODEL_ID, target, draft, tokenizer, draft_k)
             .expect("speculative service")
     }
@@ -453,8 +464,8 @@ mod tests {
     fn new_validates_draft_k_and_vocab_sizes() {
         let tokenizer = Arc::new(LoadedTokenizer::byte());
         let vocab = tokenizer.vocab_size();
-        let target = Arc::new(TransformerLM::new(tiny_config(vocab, 16), 1).unwrap());
-        let draft = Arc::new(TransformerLM::new(tiny_config(vocab, 16), 2).unwrap());
+        let target = dyn_model(TransformerLM::new(tiny_config(vocab, 16), 1).unwrap());
+        let draft = dyn_model(TransformerLM::new(tiny_config(vocab, 16), 2).unwrap());
 
         for bad_k in [0_usize, 17, usize::MAX] {
             let err = api_err(SpeculativeInferenceService::new(
@@ -482,7 +493,7 @@ mod tests {
         }
 
         let wrong_draft_vocab =
-            Arc::new(TransformerLM::new(tiny_config(vocab - 1, 16), 2).unwrap());
+            dyn_model(TransformerLM::new(tiny_config(vocab - 1, 16), 2).unwrap());
         let err = api_err(SpeculativeInferenceService::new(
             MODEL_ID,
             Arc::clone(&target),
@@ -495,8 +506,8 @@ mod tests {
         assert!(message.contains("draft model vocab_size"), "{message}");
 
         let wrong_target_vocab =
-            Arc::new(TransformerLM::new(tiny_config(vocab - 1, 16), 1).unwrap());
-        let matching_draft = Arc::new(TransformerLM::new(tiny_config(vocab - 1, 16), 2).unwrap());
+            dyn_model(TransformerLM::new(tiny_config(vocab - 1, 16), 1).unwrap());
+        let matching_draft = dyn_model(TransformerLM::new(tiny_config(vocab - 1, 16), 2).unwrap());
         let err = api_err(SpeculativeInferenceService::new(
             MODEL_ID,
             wrong_target_vocab,
@@ -517,12 +528,12 @@ mod tests {
 
         let tokenizer = Arc::new(LoadedTokenizer::byte());
         let vocab = tokenizer.vocab_size();
-        let target = Arc::new(TransformerLM::new(tiny_config(vocab, 32), 1).unwrap());
-        let draft = Arc::new(TransformerLM::new(tiny_config(vocab, 32), 2).unwrap());
+        let target = dyn_model(TransformerLM::new(tiny_config(vocab, 32), 1).unwrap());
+        let draft = dyn_model(TransformerLM::new(tiny_config(vocab, 32), 2).unwrap());
         let local = LocalInferenceService::new(MODEL_ID, target, tokenizer);
         let speculative = SpeculativeInferenceService::new(
             MODEL_ID,
-            Arc::new(TransformerLM::new(tiny_config(vocab, 32), 1).unwrap()),
+            dyn_model(TransformerLM::new(tiny_config(vocab, 32), 1).unwrap()),
             draft,
             Arc::new(LoadedTokenizer::byte()),
             4,
@@ -614,8 +625,8 @@ mod tests {
     fn chat_complete_matches_local_service_and_validates_messages() {
         let tokenizer = Arc::new(LoadedTokenizer::byte());
         let vocab = tokenizer.vocab_size();
-        let target = Arc::new(TransformerLM::new(tiny_config(vocab, 32), 1).unwrap());
-        let draft = Arc::new(TransformerLM::new(tiny_config(vocab, 32), 2).unwrap());
+        let target = dyn_model(TransformerLM::new(tiny_config(vocab, 32), 1).unwrap());
+        let draft = dyn_model(TransformerLM::new(tiny_config(vocab, 32), 2).unwrap());
         let speculative = SpeculativeInferenceService::new(
             MODEL_ID,
             Arc::clone(&target),

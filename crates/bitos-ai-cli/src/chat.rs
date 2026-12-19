@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use anyhow::{Context, Result, bail};
 use bitos_ai_infer::{
-    InferError, InferResult, Sampler, SamplingConfig, SpeculativeConfig, SpeculativeDecoder,
-    SpeculativeMetrics, StandardSampler, Utf8StreamDecoder,
+    InferError, InferResult, InferenceModel, Sampler, SamplingConfig, SpeculativeConfig,
+    SpeculativeDecoder, SpeculativeMetrics, StandardSampler, Utf8StreamDecoder,
 };
 use bitos_ai_net::nostr::{
     DvmClient, InMemoryRelayBus, NostrKeypair, RelayPool, RelayTransport, WebSocketRelayTransport,
@@ -73,13 +73,13 @@ fn push_token_delta(
 /// Local in-process autoregressive streaming backend (`--mode local`).
 pub struct LocalChatBackend {
     model_name: String,
-    model: bitos_ai_model::TransformerLM,
+    model: Arc<dyn InferenceModel>,
     tokenizer: LoadedTokenizer,
     sampling: SamplingConfig,
 }
 
 impl LocalChatBackend {
-    /// Initialize a local demo/edge `TransformerLM` chat backend from [`ChatArgs`].
+    /// Initialize a local demo/edge model chat backend from [`ChatArgs`].
     pub fn from_args(args: &ChatArgs) -> Result<Self> {
         let loaded = load_local_model(
             args.model.as_deref(),
@@ -96,9 +96,10 @@ impl LocalChatBackend {
             seed: 42,
             ..SamplingConfig::default()
         };
+        let model = loaded.inference_model();
         Ok(Self {
             model_name: loaded.model_name,
-            model: loaded.model,
+            model,
             tokenizer: loaded.tokenizer,
             sampling,
         })
@@ -155,11 +156,10 @@ impl ChatBackend for LocalChatBackend {
         let prompt_usize: Vec<usize> = prompt_ids.iter().map(|&id| id as usize).collect();
         let prefill_logits = self
             .model
-            .forward_with_cache(&prompt_usize, 1, prompt_usize.len(), &mut cache)
+            .forward_logits(&prompt_usize, 1, prompt_usize.len(), &mut cache)
             .context("local model prefill failed")?;
 
         let mut last_logits = prefill_logits
-            .data()
             .narrow(1, prompt_usize.len() - 1, 1)
             .context("failed to slice last prompt logits")?
             .reshape([vocab])
@@ -191,10 +191,9 @@ impl ChatBackend for LocalChatBackend {
 
             let step_logits = self
                 .model
-                .forward_with_cache(&[next_id as usize], 1, 1, &mut cache)
+                .forward_logits(&[next_id as usize], 1, 1, &mut cache)
                 .context("local model decode step failed")?;
             last_logits = step_logits
-                .data()
                 .reshape([vocab])
                 .context("failed to reshape step logits")?
                 .to_vec_f32()
@@ -278,8 +277,14 @@ impl SpeculativeChatBackend {
         }
 
         // Reuse SpeculativeDecoder's compatibility guard (equal draft/target vocab).
-        SpeculativeDecoder::new(&draft.model, &target.model, &target.tokenizer)
-            .context("incompatible draft and target models")?;
+        let draft_inference = draft.model.inference_model();
+        let target_inference = target.model.inference_model();
+        SpeculativeDecoder::new(
+            draft_inference.as_ref(),
+            target_inference.as_ref(),
+            &target.tokenizer,
+        )
+        .context("incompatible draft and target models")?;
 
         Ok(Self {
             target,
@@ -351,9 +356,11 @@ impl ChatBackend for SpeculativeChatBackend {
             max_new_tokens: effective_max_new_tokens,
             ..self.config
         };
+        let draft_inference = self.draft.model.inference_model();
+        let target_inference = self.target.model.inference_model();
         let decoder = SpeculativeDecoder::new(
-            &self.draft.model,
-            &self.target.model,
+            draft_inference.as_ref(),
+            target_inference.as_ref(),
             &self.target.tokenizer,
         )
         .context("failed to initialize speculative decoder")?;
@@ -1241,6 +1248,7 @@ mod tests {
     use rustls::{ServerConfig, ServerConnection};
 
     use super::*;
+    use crate::model_io::LoadedModel;
 
     const CA_CERT_DER: &[u8] = include_bytes!("../tests/fixtures/ca_cert.der");
     const SERVER_CERT_DER: &[u8] = include_bytes!("../tests/fixtures/server_cert.der");
@@ -2074,6 +2082,37 @@ mod tests {
     }
 
     #[test]
+    fn local_chat_backend_streams_quantized_btq_model() {
+        let dir = temp_test_dir("local-btq");
+        let config = test_model_config(128);
+        let source = dir.join("model.safetensors");
+        write_test_model(&source, &config, 11).unwrap();
+        let output = dir.join("model-q4.btq");
+        crate::cmd_quantize::run_quantize(&crate::cli::QuantizeArgs {
+            input: source,
+            output: output.clone(),
+            method: crate::cli::QuantMethodArg::Q4_0,
+        })
+        .unwrap();
+
+        let mut backend =
+            LocalChatBackend::from_args(&local_args(Some(output.clone()), None, 4, 4)).unwrap();
+        assert_eq!(backend.model_name(), output.display().to_string());
+
+        let mut chunks = Vec::new();
+        let reply = backend
+            .stream_reply(&chat_messages("Hi"), &mut |delta| {
+                chunks.push(delta.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        assert_eq!(reply, "\0".repeat(4));
+        assert_eq!(chunks.concat(), reply);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
     fn speculative_backend_streams_losslessly_and_matches_local_greedy() {
         let dir = temp_test_dir("spec-greedy");
         let config = test_model_config(256);
@@ -2204,7 +2243,7 @@ mod tests {
         let draft_model = TransformerLM::new(draft_config.clone(), 7).unwrap();
         let draft = LoadedLocalModel {
             config: draft_config,
-            model: draft_model,
+            model: LoadedModel::f32(draft_model),
             tokenizer: LoadedTokenizer::byte(),
             model_name: "draft".to_owned(),
         };

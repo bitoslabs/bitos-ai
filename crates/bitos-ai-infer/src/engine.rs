@@ -1,9 +1,9 @@
 //! Autoregressive generation engine with Prefill + KV-Cache Decode and stop sequences (T-07.1).
 
-use bitos_ai_model::TransformerLM;
 use bitos_ai_tokenizer::{SpecialTokenLookup, SpecialTokens, Tokenizer};
 
 use crate::error::{InferError, InferResult};
+use crate::inference_model::InferenceModel;
 use crate::sampler::{Sampler, SamplingConfig, StandardSampler};
 
 /// Reason autoregressive token generation terminated.
@@ -34,9 +34,9 @@ pub struct GenerationOutput {
     pub stop_reason: StopReason,
 }
 
-/// Local autoregressive generation engine backed by [`TransformerLM`] and KV-Cache.
+/// Local autoregressive generation engine backed by an [`InferenceModel`] and KV-Cache.
 pub struct GenerationEngine<'a, T> {
-    model: &'a TransformerLM,
+    model: &'a dyn InferenceModel,
     tokenizer: &'a T,
 }
 
@@ -44,9 +44,9 @@ impl<'a, T> GenerationEngine<'a, T>
 where
     T: Tokenizer + SpecialTokenLookup,
 {
-    /// Bind a [`TransformerLM`] and tokenizer into a reusable generation engine.
+    /// Bind an [`InferenceModel`] and tokenizer into a reusable generation engine.
     #[must_use]
-    pub const fn new(model: &'a TransformerLM, tokenizer: &'a T) -> Self {
+    pub const fn new(model: &'a dyn InferenceModel, tokenizer: &'a T) -> Self {
         Self { model, tokenizer }
     }
 
@@ -96,10 +96,9 @@ where
         let prompt_usize: Vec<usize> = prompt_ids.iter().map(|&id| id as usize).collect();
         let prefill_logits =
             self.model
-                .forward_with_cache(&prompt_usize, 1, prompt_usize.len(), &mut cache)?;
+                .forward_logits(&prompt_usize, 1, prompt_usize.len(), &mut cache)?;
 
         let mut next_logits = prefill_logits
-            .data()
             .narrow(1, prompt_usize.len() - 1, 1)?
             .reshape([vocab])?
             .to_vec_f32()?;
@@ -151,10 +150,10 @@ where
                 break;
             }
 
-            let step_logits =
-                self.model
-                    .forward_with_cache(&[next_tok as usize], 1, 1, &mut cache)?;
-            next_logits = step_logits.data().reshape([vocab])?.to_vec_f32()?;
+            let step_logits = self
+                .model
+                .forward_logits(&[next_tok as usize], 1, 1, &mut cache)?;
+            next_logits = step_logits.reshape([vocab])?.to_vec_f32()?;
         }
 
         Ok(GenerationOutput {
@@ -186,7 +185,10 @@ fn find_earliest_stop(text: &str, stops: &[String]) -> Option<(usize, String)> {
 
 #[cfg(test)]
 mod tests {
-    use bitos_ai_model::ModelConfig;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use bitos_ai_core::Tensor;
+    use bitos_ai_model::{ModelConfig, ModelKvCache, TransformerLM};
     use bitos_ai_tokenizer::ByteLevelTokenizer;
 
     use super::*;
@@ -253,5 +255,50 @@ mod tests {
             assert_eq!(stopped.stop_reason, StopReason::StopSequence(stop_str));
             assert!(!stopped.text.contains(ch));
         }
+    }
+
+    struct CountingModel {
+        inner: TransformerLM,
+        forward_calls: AtomicUsize,
+    }
+
+    impl InferenceModel for CountingModel {
+        fn config(&self) -> &ModelConfig {
+            self.inner.config()
+        }
+
+        fn forward_logits(
+            &self,
+            token_ids: &[usize],
+            batch_size: usize,
+            seq_len: usize,
+            cache: &mut ModelKvCache,
+        ) -> InferResult<Tensor> {
+            self.forward_calls.fetch_add(1, Ordering::SeqCst);
+            InferenceModel::forward_logits(&self.inner, token_ids, batch_size, seq_len, cache)
+        }
+    }
+
+    #[test]
+    fn generation_engine_dispatches_through_custom_inference_model() {
+        let tok = ByteLevelTokenizer::new();
+        let counting = CountingModel {
+            inner: tiny_byte_model(),
+            forward_calls: AtomicUsize::new(0),
+        };
+        let model_ref: &dyn InferenceModel = &counting;
+        let engine = GenerationEngine::new(model_ref, &tok);
+
+        let cfg = SamplingConfig::greedy(4);
+        let out = engine.generate("Hi", &cfg).unwrap();
+        let calls = counting.forward_calls.load(Ordering::SeqCst);
+
+        assert!(calls >= 1);
+        match out.stop_reason {
+            StopReason::EosToken => assert_eq!(calls, out.generated_tokens + 1),
+            StopReason::MaxNewTokens => assert_eq!(calls, out.generated_tokens.max(1)),
+            _ => {}
+        }
+        assert!(calls <= 1 + cfg.max_new_tokens);
     }
 }

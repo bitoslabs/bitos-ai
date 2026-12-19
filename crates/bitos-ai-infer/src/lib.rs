@@ -20,6 +20,7 @@ pub use batching::{
 pub use engine::{GenerationEngine, GenerationOutput, StopReason};
 pub use error::{InferError, InferResult};
 pub use inference_model::InferenceModel;
+pub use quantized::QuantizedTransformer;
 pub use sampler::{Sampler, SamplingConfig, StandardSampler};
 pub use speculative::{
     SpeculativeConfig, SpeculativeDecoder, SpeculativeMetrics, SpeculativeOutput,

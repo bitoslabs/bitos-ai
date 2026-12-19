@@ -388,7 +388,7 @@ fn checked_numel(name: &str, dims: &[usize]) -> Result<usize> {
     })
 }
 
-fn decode_q8_0_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Tensor> {
+fn parse_q8_0_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Q8_0Tensor> {
     let mut blocks = Vec::with_capacity(payload.len() / BlockQ8_0::BYTE_SIZE);
     for chunk in payload.as_chunks::<{ BlockQ8_0::BYTE_SIZE }>().0 {
         let scale_f16 = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -398,14 +398,11 @@ fn decode_q8_0_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Tensor
         }
         blocks.push(BlockQ8_0 { scale_f16, quants });
     }
-    let tensor = Q8_0Tensor::from_blocks(shape, blocks)
-        .with_context(|| format!("invalid Q8_0 block payload for tensor `{name}`"))?;
-    tensor
-        .dequantize()
-        .with_context(|| format!("failed to dequantize Q8_0 tensor `{name}`"))
+    Q8_0Tensor::from_blocks(shape, blocks)
+        .with_context(|| format!("invalid Q8_0 block payload for tensor `{name}`"))
 }
 
-fn decode_q4_0_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Tensor> {
+fn parse_q4_0_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Q4_0Tensor> {
     let mut blocks = Vec::with_capacity(payload.len() / BlockQ4_0::BYTE_SIZE);
     for chunk in payload.as_chunks::<{ BlockQ4_0::BYTE_SIZE }>().0 {
         let scale_f16 = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -413,14 +410,11 @@ fn decode_q4_0_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Tensor
         packed.copy_from_slice(&chunk[2..]);
         blocks.push(BlockQ4_0 { scale_f16, packed });
     }
-    let tensor = Q4_0Tensor::from_blocks(shape, blocks)
-        .with_context(|| format!("invalid Q4_0 block payload for tensor `{name}`"))?;
-    tensor
-        .dequantize()
-        .with_context(|| format!("failed to dequantize Q4_0 tensor `{name}`"))
+    Q4_0Tensor::from_blocks(shape, blocks)
+        .with_context(|| format!("invalid Q4_0 block payload for tensor `{name}`"))
 }
 
-fn decode_q4_k_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Tensor> {
+fn parse_q4_k_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Q4KTensor> {
     let mut blocks = Vec::with_capacity(payload.len() / BlockQ4K::BYTE_SIZE);
     for chunk in payload.as_chunks::<{ BlockQ4K::BYTE_SIZE }>().0 {
         let d_f16 = u16::from_le_bytes([chunk[0], chunk[1]]);
@@ -436,14 +430,11 @@ fn decode_q4_k_blocks(name: &str, shape: Shape, payload: &[u8]) -> Result<Tensor
             qs,
         });
     }
-    let tensor = Q4KTensor::from_blocks(shape, blocks)
-        .with_context(|| format!("invalid Q4_K block payload for tensor `{name}`"))?;
-    tensor
-        .dequantize()
-        .with_context(|| format!("failed to dequantize Q4_K tensor `{name}`"))
+    Q4KTensor::from_blocks(shape, blocks)
+        .with_context(|| format!("invalid Q4_K block payload for tensor `{name}`"))
 }
 
-fn decode_entry(entry: &QuantArtifactEntry, format_tag: u8) -> Result<Tensor> {
+fn decode_entry_quantized(entry: &QuantArtifactEntry, format_tag: u8) -> Result<QuantizedTensor> {
     let numel = checked_numel(&entry.name, &entry.dims)?;
     match entry.kind {
         KIND_RAW_F32 => {
@@ -464,6 +455,7 @@ fn decode_entry(entry: &QuantArtifactEntry, format_tag: u8) -> Result<Tensor> {
             }
             Tensor::from_slice(&values, Shape::new(entry.dims.clone()))
                 .with_context(|| format!("failed to decode raw tensor `{}`", entry.name))
+                .map(QuantizedTensor::F32)
         }
         KIND_QUANTIZED => {
             if entry.dims.len() < 2 {
@@ -503,27 +495,66 @@ fn decode_entry(entry: &QuantArtifactEntry, format_tag: u8) -> Result<Tensor> {
                 );
             }
             let shape = Shape::new(entry.dims.clone());
-            match format_tag {
-                FORMAT_TAG_Q8_0 => decode_q8_0_blocks(&entry.name, shape, &entry.payload),
-                FORMAT_TAG_Q4_0 => decode_q4_0_blocks(&entry.name, shape, &entry.payload),
-                FORMAT_TAG_Q4_K => decode_q4_k_blocks(&entry.name, shape, &entry.payload),
+            let tensor = match format_tag {
+                FORMAT_TAG_Q8_0 => {
+                    QuantizedTensor::Q8_0(parse_q8_0_blocks(&entry.name, shape, &entry.payload)?)
+                }
+                FORMAT_TAG_Q4_0 => {
+                    QuantizedTensor::Q4_0(parse_q4_0_blocks(&entry.name, shape, &entry.payload)?)
+                }
+                FORMAT_TAG_Q4_K => {
+                    QuantizedTensor::Q4K(parse_q4_k_blocks(&entry.name, shape, &entry.payload)?)
+                }
                 other => bail!("unsupported .btq format tag {other}"),
-            }
+            };
+            Ok(tensor)
         }
         other => bail!("tensor `{}` has unsupported kind {other}", entry.name),
     }
 }
 
-/// Decode all quantized/raw tensors in a `.btq` artifact back into named CPU F32 tensors.
-pub fn decode_artifact_tensors(artifact: &QuantArtifact) -> Result<BTreeMap<String, Tensor>> {
+#[allow(dead_code)] // Public API kept for tests and callers that need dense tensors.
+fn dequantize_tensor(name: &str, tensor: &QuantizedTensor) -> Result<Tensor> {
+    let label = match tensor {
+        QuantizedTensor::F32(_) => "F32",
+        QuantizedTensor::Q8_0(_) => "Q8_0",
+        QuantizedTensor::Q4_0(_) => "Q4_0",
+        QuantizedTensor::Q4K(_) => "Q4_K",
+    };
+    tensor
+        .dequantize()
+        .with_context(|| format!("failed to dequantize {label} tensor `{name}`"))
+}
+
+/// Decode all raw and quantized tensors in a `.btq` artifact back into named
+/// [`QuantizedTensor`] values without dequantizing quantized blocks.
+pub fn decode_artifact_quantized_tensors(
+    artifact: &QuantArtifact,
+) -> Result<BTreeMap<String, QuantizedTensor>> {
     let mut tensors = BTreeMap::new();
     for entry in &artifact.tensors {
         if tensors.contains_key(&entry.name) {
             bail!("duplicate tensor `{}` in .btq artifact", entry.name);
         }
-        let tensor = decode_entry(entry, artifact.format_tag)
+        let tensor = decode_entry_quantized(entry, artifact.format_tag)
             .with_context(|| format!("failed to decode tensor `{}`", entry.name))?;
         tensors.insert(entry.name.clone(), tensor);
+    }
+    Ok(tensors)
+}
+
+/// Decode all quantized/raw tensors in a `.btq` artifact back into named CPU F32 tensors.
+#[allow(dead_code)] // Public API kept for tests and callers that need dense tensors.
+pub fn decode_artifact_tensors(artifact: &QuantArtifact) -> Result<BTreeMap<String, Tensor>> {
+    let quantized = decode_artifact_quantized_tensors(artifact)?;
+    let mut tensors = BTreeMap::new();
+    for (name, tensor) in quantized {
+        let tensor = match tensor {
+            QuantizedTensor::F32(inner) => inner,
+            other => dequantize_tensor(&name, &other)
+                .with_context(|| format!("failed to decode tensor `{name}`"))?,
+        };
+        tensors.insert(name, tensor);
     }
     Ok(tensors)
 }
@@ -705,7 +736,9 @@ mod tests {
     use bitos_ai_model::{
         MODEL_CONFIG_METADATA_KEY, MmapSafetensors, ModelConfig, TransformerLM, save_safetensors,
     };
-    use bitos_ai_quant::{BlockQ4_0, BlockQ4K, BlockQ8_0, Q4_0Tensor, Q4KTensor, Q8_0Tensor};
+    use bitos_ai_quant::{
+        BlockQ4_0, BlockQ4K, BlockQ8_0, Q4_0Tensor, Q4KTensor, Q8_0Tensor, QuantizedTensor,
+    };
 
     use super::*;
 
@@ -1167,6 +1200,71 @@ mod tests {
         assert_eq!(artifact.tensors[0].payload, payload);
         let tensors = decode_artifact_tensors(&artifact).unwrap();
         assert_eq!(tensors["legacy.weight"].as_f32_slice().unwrap(), &values);
+        let quantized = decode_artifact_quantized_tensors(&artifact).unwrap();
+        assert!(matches!(
+            quantized["legacy.weight"],
+            QuantizedTensor::F32(_)
+        ));
+        assert_eq!(
+            quantized["legacy.weight"]
+                .dequantize()
+                .unwrap()
+                .as_f32_slice()
+                .unwrap(),
+            &values
+        );
+    }
+
+    #[test]
+    fn decode_artifact_quantized_tensors_preserves_formats_and_matches_dense_decode() {
+        let dir = TempDirectory::new("quantized_map");
+        let (source, _config, _original) = build_checkpoint(dir.path());
+
+        for (method, tag) in [
+            (QuantMethodArg::Q8_0, FORMAT_TAG_Q8_0),
+            (QuantMethodArg::Q4_0, FORMAT_TAG_Q4_0),
+            (QuantMethodArg::Q4K, FORMAT_TAG_Q4_K),
+        ] {
+            let output = dir.path().join(format!("model-{tag}.btq"));
+            run_quantize(&QuantizeArgs {
+                input: source.clone(),
+                output: output.clone(),
+                method,
+            })
+            .unwrap();
+            let artifact = read_artifact(&output).unwrap();
+            let quantized = decode_artifact_quantized_tensors(&artifact).unwrap();
+            let dense = decode_artifact_tensors(&artifact).unwrap();
+            assert_eq!(quantized.len(), dense.len());
+            assert_eq!(quantized.len(), artifact.tensors.len());
+
+            let mut saw_expected_quantized = false;
+            let mut saw_raw = false;
+            for (name, tensor) in &quantized {
+                match (tag, tensor) {
+                    (FORMAT_TAG_Q8_0, QuantizedTensor::Q8_0(_))
+                    | (FORMAT_TAG_Q4_0, QuantizedTensor::Q4_0(_))
+                    | (FORMAT_TAG_Q4_K, QuantizedTensor::Q4K(_)) => {
+                        saw_expected_quantized = true;
+                    }
+                    (_, QuantizedTensor::F32(_)) => saw_raw = true,
+                    _ => panic!("unexpected quantized tensor variant for tag {tag} on `{name}`"),
+                }
+                let dequantized = tensor.dequantize().unwrap();
+                let dense_tensor = &dense[name];
+                assert_eq!(dequantized.dims(), dense_tensor.dims());
+                assert_eq!(
+                    dequantized.to_vec_f32().unwrap(),
+                    dense_tensor.to_vec_f32().unwrap(),
+                    "dequantized values differ for `{name}`"
+                );
+            }
+            assert!(
+                saw_expected_quantized,
+                "expected quantized tensors for tag {tag}"
+            );
+            assert!(saw_raw, "expected raw norm tensors for tag {tag}");
+        }
     }
 
     #[test]

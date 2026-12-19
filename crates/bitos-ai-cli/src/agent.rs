@@ -247,7 +247,8 @@ fn build_local_model(args: &AgentArgs) -> Result<LocalAgentModel<LoadedTokenizer
         seed: 42,
         ..SamplingConfig::default()
     };
-    LocalAgentModel::new(loaded.model, loaded.tokenizer, sampling)
+    let model = loaded.model.inference_model();
+    LocalAgentModel::new(model, loaded.tokenizer, sampling)
         .context("failed to initialize local agent model")
 }
 

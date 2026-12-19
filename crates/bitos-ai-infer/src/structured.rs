@@ -5,10 +5,10 @@
 //! vocabulary tokens to `-inf` at every decoding step ([`ConstrainedDecoder`]).
 //! Also provides [`ToolDefinition`], [`ToolCall`], and [`parse_tool_calls`] for agentic workflows.
 
-use bitos_ai_model::TransformerLM;
 use bitos_ai_tokenizer::{SpecialTokens, Tokenizer};
 
 use crate::error::{InferError, InferResult};
+use crate::inference_model::InferenceModel;
 use crate::sampler::{Sampler, SamplingConfig, StandardSampler};
 
 /// Composable JSON Schema subset for structured LLM outputs and tool parameters.
@@ -673,7 +673,7 @@ impl ConstrainedDecoder {
 
 /// Generate a guaranteed schema-valid JSON string from `model` using [`ConstrainedDecoder`].
 pub fn generate_json_constrained(
-    model: &TransformerLM,
+    model: &dyn InferenceModel,
     tokenizer: &dyn Tokenizer,
     prompt: &str,
     schema: &JsonSchema,
@@ -700,9 +700,8 @@ pub fn generate_json_constrained(
         .and_then(|v| (v.len() == 1).then_some(v[0]));
     let mut history: Vec<u32> = prompt_ids.iter().map(|&id| id as u32).collect();
 
-    let prefill = model.forward_with_cache(&prompt_ids, 1, prompt_ids.len(), &mut cache)?;
+    let prefill = model.forward_logits(&prompt_ids, 1, prompt_ids.len(), &mut cache)?;
     let mut logits = prefill
-        .data()
         .narrow(1, prompt_ids.len() - 1, 1)?
         .reshape([vocab])?
         .to_vec_f32()?;
@@ -722,8 +721,8 @@ pub fn generate_json_constrained(
         if decoder.is_complete() {
             break;
         }
-        let step_out = model.forward_with_cache(&[next_tok as usize], 1, 1, &mut cache)?;
-        logits = step_out.data().reshape([vocab])?.to_vec_f32()?;
+        let step_out = model.forward_logits(&[next_tok as usize], 1, 1, &mut cache)?;
+        logits = step_out.reshape([vocab])?.to_vec_f32()?;
     }
 
     let raw_json = decoder.generated_text();
@@ -842,7 +841,7 @@ pub fn validate_tool_call(call: &ToolCall, tools: &[ToolDefinition]) -> Result<(
 
 #[cfg(test)]
 mod tests {
-    use bitos_ai_model::ModelConfig;
+    use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_tokenizer::ByteLevelTokenizer;
 
     use super::*;

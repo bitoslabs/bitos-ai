@@ -1,19 +1,21 @@
-//! Local TransformerLM-backed [`AgentModel`] adapter (T-11.3).
+//! Local [`InferenceModel`]-backed [`AgentModel`] adapter (T-11.3).
 
-use bitos_ai_model::TransformerLM;
+use std::sync::Arc;
+
 use bitos_ai_tokenizer::{
     ByteLevelTokenizer, ChatMessage, ChatTemplate, SpecialTokenLookup, Tokenizer,
 };
 
 use crate::engine::GenerationEngine;
 use crate::error::{InferError, InferResult};
+use crate::inference_model::InferenceModel;
 use crate::sampler::SamplingConfig;
 
 use super::runtime::AgentModel;
 
-/// Local TransformerLM-backed [`AgentModel`] using ChatTemplate + KV-Cache generation.
+/// Local [`InferenceModel`]-backed [`AgentModel`] using ChatTemplate + KV-Cache generation.
 pub struct LocalAgentModel<T = ByteLevelTokenizer> {
-    model: TransformerLM,
+    model: Arc<dyn InferenceModel>,
     tokenizer: T,
     sampling: SamplingConfig,
 }
@@ -23,7 +25,11 @@ where
     T: Tokenizer + SpecialTokenLookup + Send + Sync + 'static,
 {
     /// Validate `sampling` and wrap the local model/tokenizer.
-    pub fn new(model: TransformerLM, tokenizer: T, sampling: SamplingConfig) -> InferResult<Self> {
+    pub fn new(
+        model: Arc<dyn InferenceModel>,
+        tokenizer: T,
+        sampling: SamplingConfig,
+    ) -> InferResult<Self> {
         sampling.validate()?;
         Ok(Self {
             model,
@@ -32,10 +38,10 @@ where
         })
     }
 
-    /// Borrow the underlying local transformer model.
+    /// Borrow the underlying local inference model.
     #[must_use]
-    pub const fn model(&self) -> &TransformerLM {
-        &self.model
+    pub fn model(&self) -> &dyn InferenceModel {
+        self.model.as_ref()
     }
 
     /// Borrow the tokenizer used to encode/decode chat turns.
@@ -67,7 +73,7 @@ where
             ));
         }
 
-        let max_seq_len = self.model.config().max_seq_len;
+        let max_seq_len = InferenceModel::config(self.model.as_ref()).max_seq_len;
         if max_seq_len == 0 {
             return Err(InferError::InvalidPrompt(
                 "model max_seq_len must be greater than zero".into(),
@@ -82,7 +88,7 @@ where
             &encoded.input_ids[..]
         };
 
-        let engine = GenerationEngine::new(&self.model, &self.tokenizer);
+        let engine = GenerationEngine::new(self.model.as_ref(), &self.tokenizer);
         let output = engine.generate_from_ids(prompt_ids, &sampling)?;
         Ok(output.text)
     }
@@ -90,7 +96,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use bitos_ai_model::ModelConfig;
+    use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_tokenizer::Tokenizer;
 
     use super::*;
@@ -139,7 +145,7 @@ mod tests {
     #[test]
     fn local_agent_model_completes_chat_and_honors_token_override() {
         let (model, tokenizer, sampling) = tiny_model(32);
-        let mut agent = LocalAgentModel::new(model, tokenizer, sampling).unwrap();
+        let mut agent = LocalAgentModel::new(Arc::new(model), tokenizer, sampling).unwrap();
         assert_eq!(agent.model().config().max_seq_len, 32);
         assert_eq!(
             agent.tokenizer().vocab_size(),
@@ -158,7 +164,7 @@ mod tests {
     #[test]
     fn local_agent_model_truncates_long_history_to_context_window() {
         let (model, tokenizer, sampling) = tiny_model(32);
-        let mut agent = LocalAgentModel::new(model, tokenizer, sampling).unwrap();
+        let mut agent = LocalAgentModel::new(Arc::new(model), tokenizer, sampling).unwrap();
         let messages = vec![
             ChatMessage::system("system"),
             ChatMessage::user("x".repeat(256)),
@@ -173,13 +179,14 @@ mod tests {
             temperature: f32::NAN,
             ..SamplingConfig::greedy(4)
         };
-        assert!(LocalAgentModel::new(model, tokenizer, invalid).is_err());
+        assert!(LocalAgentModel::new(Arc::new(model), tokenizer, invalid).is_err());
     }
 
     #[test]
     fn local_agent_model_supports_custom_tokenizer_types() {
         let (model, tokenizer, sampling) = tiny_model(32);
-        let mut agent = LocalAgentModel::new(model, WrappedTokenizer(tokenizer), sampling).unwrap();
+        let mut agent =
+            LocalAgentModel::new(Arc::new(model), WrappedTokenizer(tokenizer), sampling).unwrap();
         assert_eq!(
             agent.tokenizer().vocab_size(),
             agent.model().config().vocab_size

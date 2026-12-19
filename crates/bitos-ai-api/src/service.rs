@@ -5,9 +5,9 @@
 use std::sync::Arc;
 
 use bitos_ai_infer::{
-    GenerationEngine, GenerationOutput, SamplingConfig, TokenStream, generate_stream,
+    GenerationEngine, GenerationOutput, InferenceModel, SamplingConfig, TokenStream,
+    generate_stream,
 };
-use bitos_ai_model::TransformerLM;
 use bitos_ai_tokenizer::{ChatMessage, ChatRole, ChatTemplate, SpecialTokenLookup, Tokenizer};
 
 use crate::error::{ApiError, ApiResult};
@@ -49,10 +49,10 @@ pub trait InferenceService: Send + Sync {
     fn complete_stream(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<TokenStream>;
 }
 
-/// Local in-process inference service backed by [`TransformerLM`] and a [`Tokenizer`].
+/// Local in-process inference service backed by an [`InferenceModel`] and a [`Tokenizer`].
 pub struct LocalInferenceService<T> {
     model_id: String,
-    model: Arc<TransformerLM>,
+    model: Arc<dyn InferenceModel>,
     tokenizer: Arc<T>,
     chat_template: ChatTemplate,
 }
@@ -63,7 +63,11 @@ where
 {
     /// Create a new local inference service for `model` and `tokenizer`.
     #[must_use]
-    pub fn new(model_id: impl Into<String>, model: Arc<TransformerLM>, tokenizer: Arc<T>) -> Self {
+    pub fn new(
+        model_id: impl Into<String>,
+        model: Arc<dyn InferenceModel>,
+        tokenizer: Arc<T>,
+    ) -> Self {
         Self {
             model_id: model_id.into(),
             model,
@@ -94,7 +98,7 @@ where
     }
 
     fn complete(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<GenerationOutput> {
-        let engine = GenerationEngine::new(&self.model, self.tokenizer.as_ref());
+        let engine = GenerationEngine::new(self.model.as_ref(), self.tokenizer.as_ref());
         Ok(engine.generate(prompt, config)?)
     }
 
@@ -119,7 +123,7 @@ where
             .encode_messages(self.tokenizer.as_ref(), &converted, true)
             .map_err(|err| ApiError::Infer(err.into()))?;
 
-        let engine = GenerationEngine::new(&self.model, self.tokenizer.as_ref());
+        let engine = GenerationEngine::new(self.model.as_ref(), self.tokenizer.as_ref());
         Ok(engine.generate_from_ids(&encoded.input_ids, config)?)
     }
 

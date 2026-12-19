@@ -7,11 +7,12 @@
 
 use std::collections::{HashMap, VecDeque};
 
-use bitos_ai_model::{ModelKvCache, TransformerLM};
+use bitos_ai_model::ModelKvCache;
 use bitos_ai_tokenizer::{SpecialTokens, Tokenizer};
 
 use crate::engine::StopReason;
 use crate::error::InferResult;
+use crate::inference_model::InferenceModel;
 use crate::sampler::{Sampler, SamplingConfig, StandardSampler};
 use crate::stream::Utf8StreamDecoder;
 
@@ -62,16 +63,19 @@ impl PrefixCache {
     }
 
     /// Explicitly prefill and pin a shared system prompt prefix in the cache.
-    pub fn warm_prefix(&mut self, model: &TransformerLM, prefix_tokens: &[u32]) -> InferResult<()> {
+    pub fn warm_prefix(
+        &mut self,
+        model: &dyn InferenceModel,
+        prefix_tokens: &[u32],
+    ) -> InferResult<()> {
         if prefix_tokens.is_empty() || self.entries.contains_key(prefix_tokens) {
             return Ok(());
         }
         let ids_usize: Vec<usize> = prefix_tokens.iter().map(|&t| t as usize).collect();
         let mut cache = model.new_kv_cache();
-        let out = model.forward_with_cache(&ids_usize, 1, ids_usize.len(), &mut cache)?;
+        let out = model.forward_logits(&ids_usize, 1, ids_usize.len(), &mut cache)?;
         let vocab = model.config().vocab_size;
         let last_logits = out
-            .data()
             .narrow(1, ids_usize.len() - 1, 1)?
             .reshape([vocab])?
             .to_vec_f32()?;
@@ -228,7 +232,7 @@ impl ContinuousBatchScheduler {
         id
     }
 
-    fn admit_waiting(&mut self, model: &TransformerLM) -> InferResult<()> {
+    fn admit_waiting(&mut self, model: &dyn InferenceModel) -> InferResult<()> {
         let vocab = model.config().vocab_size;
 
         while self.active.len() < self.max_active {
@@ -249,14 +253,13 @@ impl ContinuousBatchScheduler {
                         (cached_kv, cached_logits, prefix_len)
                     } else {
                         let suffix_usize: Vec<usize> = suffix.iter().map(|&t| t as usize).collect();
-                        let out = model.forward_with_cache(
+                        let out = model.forward_logits(
                             &suffix_usize,
                             1,
                             suffix_usize.len(),
                             &mut cached_kv,
                         )?;
                         let logits = out
-                            .data()
                             .narrow(1, suffix_usize.len() - 1, 1)?
                             .reshape([vocab])?
                             .to_vec_f32()?;
@@ -265,9 +268,8 @@ impl ContinuousBatchScheduler {
                 } else {
                     let mut kv = model.new_kv_cache();
                     let ids: Vec<usize> = req.prompt_tokens.iter().map(|&t| t as usize).collect();
-                    let out = model.forward_with_cache(&ids, 1, ids.len(), &mut kv)?;
+                    let out = model.forward_logits(&ids, 1, ids.len(), &mut kv)?;
                     let logits = out
-                        .data()
                         .narrow(1, ids.len() - 1, 1)?
                         .reshape([vocab])?
                         .to_vec_f32()?;
@@ -295,7 +297,7 @@ impl ContinuousBatchScheduler {
     /// Execute one iteration-level continuous-batching step across all active requests.
     pub fn step(
         &mut self,
-        model: &TransformerLM,
+        model: &dyn InferenceModel,
         tokenizer: &dyn Tokenizer,
     ) -> InferResult<Vec<BatchStepEvent>> {
         self.admit_waiting(model)?;
@@ -365,9 +367,8 @@ impl ContinuousBatchScheduler {
                     reused_prefix_tokens: req.reused_prefix_tokens,
                 });
             } else {
-                let step_out =
-                    model.forward_with_cache(&[next_tok as usize], 1, 1, &mut req.cache)?;
-                req.last_logits = step_out.data().reshape([vocab])?.to_vec_f32()?;
+                let step_out = model.forward_logits(&[next_tok as usize], 1, 1, &mut req.cache)?;
+                req.last_logits = step_out.reshape([vocab])?.to_vec_f32()?;
                 still_active.push(req);
             }
         }
@@ -379,7 +380,7 @@ impl ContinuousBatchScheduler {
     /// Drive all queued and active requests to completion, returning their completions.
     pub fn run_to_completion(
         &mut self,
-        model: &TransformerLM,
+        model: &dyn InferenceModel,
         tokenizer: &dyn Tokenizer,
     ) -> InferResult<Vec<BatchCompletion>> {
         while self.pending_count() > 0 {
@@ -391,7 +392,7 @@ impl ContinuousBatchScheduler {
 
 #[cfg(test)]
 mod tests {
-    use bitos_ai_model::ModelConfig;
+    use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_tokenizer::ByteLevelTokenizer;
 
     use super::*;

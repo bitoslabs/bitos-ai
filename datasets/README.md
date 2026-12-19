@@ -34,9 +34,8 @@ curl -sL -o datasets/lao/fineweb2/lao_Laoo_train.parquet \
 # 4. Multilingual Open Text (MOT) Lao VOA news, release v1.11 (CC-BY-4.0)
 curl -sL -o datasets/lao/mot/lao_lao_voanews.tgz \
   https://github.com/bltlab/mot/releases/download/v1.11/lao_lao_voanews.tgz
-tar -xzf datasets/lao/mot/lao_lao_voanews.tgz -C datasets/lao/mot
 mkdir -p datasets/lao/mot/extracted
-mv datasets/lao/mot/lao_lao_voanews datasets/lao/mot/extracted/
+tar -xzf datasets/lao/mot/lao_lao_voanews.tgz -C datasets/lao/mot/extracted
 
 # 5. HVULao_NLP raw training sentences (CC-BY-4.0, DOI 10.17632/5zwym7kwn8.2)
 curl -sL -o datasets/lao/hvulao/10korinsentecces.txt \

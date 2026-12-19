@@ -7,13 +7,13 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use bitos_ai_model::TransformerLM;
 use bitos_ai_tokenizer::{SpecialTokenLookup, SpecialTokens, Tokenizer};
 use futures_util::Stream;
 use tokio::sync::mpsc;
 
 use crate::engine::StopReason;
 use crate::error::{InferError, InferResult};
+use crate::inference_model::InferenceModel;
 use crate::sampler::{Sampler, SamplingConfig, StandardSampler};
 
 /// Incremental UTF-8 byte buffer that emits only complete, valid UTF-8 strings.
@@ -120,7 +120,7 @@ impl Stream for TokenStream {
 /// Heavy model compute runs on `tokio::task::spawn_blocking` (Rule #7) and stops
 /// immediately if the returned [`TokenStream`] is dropped.
 pub fn generate_stream<T>(
-    model: Arc<TransformerLM>,
+    model: Arc<dyn InferenceModel>,
     tokenizer: Arc<T>,
     prompt: String,
     config: SamplingConfig,
@@ -131,7 +131,9 @@ where
     let (tx, rx) = mpsc::channel(64);
 
     tokio::task::spawn_blocking(move || {
-        if let Err(err) = run_stream_worker(&model, tokenizer.as_ref(), &prompt, &config, &tx) {
+        if let Err(err) =
+            run_stream_worker(model.as_ref(), tokenizer.as_ref(), &prompt, &config, &tx)
+        {
             let _ = tx.blocking_send(Err(err));
         }
     });
@@ -140,7 +142,7 @@ where
 }
 
 fn run_stream_worker<T>(
-    model: &TransformerLM,
+    model: &dyn InferenceModel,
     tokenizer: &T,
     prompt: &str,
     config: &SamplingConfig,
@@ -179,9 +181,8 @@ where
 
     let mut cache = model.new_kv_cache();
     let prompt_usize: Vec<usize> = prompt_ids.iter().map(|&id| id as usize).collect();
-    let prefill = model.forward_with_cache(&prompt_usize, 1, prompt_usize.len(), &mut cache)?;
+    let prefill = model.forward_logits(&prompt_usize, 1, prompt_usize.len(), &mut cache)?;
     let mut next_logits = prefill
-        .data()
         .narrow(1, prompt_usize.len() - 1, 1)?
         .reshape([vocab])?
         .to_vec_f32()?;
@@ -245,8 +246,8 @@ where
             return Ok(());
         }
 
-        let step = model.forward_with_cache(&[next_tok as usize], 1, 1, &mut cache)?;
-        next_logits = step.data().reshape([vocab])?.to_vec_f32()?;
+        let step = model.forward_logits(&[next_tok as usize], 1, 1, &mut cache)?;
+        next_logits = step.reshape([vocab])?.to_vec_f32()?;
     }
 
     Ok(())
@@ -254,7 +255,7 @@ where
 
 #[cfg(test)]
 mod tests {
-    use bitos_ai_model::ModelConfig;
+    use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_tokenizer::ByteLevelTokenizer;
     use futures_util::StreamExt;
 
@@ -295,7 +296,7 @@ mod tests {
             rms_norm_eps: 1e-5,
             tie_embeddings: true,
         };
-        let model = Arc::new(TransformerLM::new(cfg, 42).unwrap());
+        let model: Arc<dyn InferenceModel> = Arc::new(TransformerLM::new(cfg, 42).unwrap());
 
         let sampling = SamplingConfig {
             temperature: 0.7,
@@ -304,7 +305,7 @@ mod tests {
             ..SamplingConfig::default()
         };
 
-        let expected = GenerationEngine::new(&model, tok.as_ref())
+        let expected = GenerationEngine::new(model.as_ref(), tok.as_ref())
             .generate("ສະບາຍດີ", &sampling)
             .unwrap();
 

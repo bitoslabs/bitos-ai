@@ -6,8 +6,10 @@
 //! when no path is given.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
+use bitos_ai_infer::{InferenceModel, QuantizedTransformer};
 use bitos_ai_model::{ModelConfig, TransformerLM};
 use bitos_ai_tokenizer::{
     BpeTokenizer, ByteLevelTokenizer, SpecialTokenLookup, Tokenizer, TokenizerResult,
@@ -126,10 +128,83 @@ impl SpecialTokenLookup for LoadedTokenizer {
     }
 }
 
+/// Loaded model weights, either dense `F32` or compact quantized `.btq`.
+#[derive(Debug, Clone)]
+pub enum LoadedModel {
+    /// Dense CPU `F32` Transformer (`TransformerLM`).
+    F32(Arc<TransformerLM>),
+    /// Compact quantized Transformer running projections and embeddings on quantized blocks.
+    Quantized(Arc<QuantizedTransformer>),
+}
+
+impl LoadedModel {
+    /// Wrap a dense [`TransformerLM`] as a loaded model.
+    #[must_use]
+    pub fn f32(model: TransformerLM) -> Self {
+        Self::F32(Arc::new(model))
+    }
+
+    /// Return a shared type-erased [`InferenceModel`] handle for generation engines.
+    #[must_use]
+    pub fn inference_model(&self) -> Arc<dyn InferenceModel> {
+        match self {
+            Self::F32(model) => {
+                let concrete: Arc<TransformerLM> = Arc::clone(model);
+                let dynamic: Arc<dyn InferenceModel> = concrete;
+                dynamic
+            }
+            Self::Quantized(model) => {
+                let concrete: Arc<QuantizedTransformer> = Arc::clone(model);
+                let dynamic: Arc<dyn InferenceModel> = concrete;
+                dynamic
+            }
+        }
+    }
+
+    /// Borrow the architecture configuration of the loaded model.
+    #[must_use]
+    pub fn config(&self) -> &ModelConfig {
+        match self {
+            Self::F32(model) => model.config(),
+            Self::Quantized(model) => model.config(),
+        }
+    }
+
+    /// Stable short model-kind label (`"f32"` or `"quantized"`).
+    #[must_use]
+    pub const fn kind(&self) -> &'static str {
+        match self {
+            Self::F32(_) => "f32",
+            Self::Quantized(_) => "quantized",
+        }
+    }
+
+    /// Obtain a dense [`TransformerLM`], dequantizing quantized weights on demand.
+    pub fn dequantize_f32(&self) -> Result<TransformerLM> {
+        match self {
+            Self::F32(model) => Ok((**model).clone()),
+            Self::Quantized(model) => model
+                .dequantize()
+                .map_err(anyhow::Error::from)
+                .context("failed to dequantize quantized model weights"),
+        }
+    }
+
+    /// Stored weight bytes (`F32` reports `parameters * 4`; quantized reports compact storage).
+    #[allow(dead_code)] // Exercised by tests and available for diagnostics.
+    #[must_use]
+    pub fn weight_byte_len(&self) -> usize {
+        match self {
+            Self::F32(model) => model.num_parameters() * 4,
+            Self::Quantized(model) => model.byte_len(),
+        }
+    }
+}
+
 /// Fully resolved local model, tokenizer, and human-readable model label.
 pub struct LoadedLocalModel {
     pub config: ModelConfig,
-    pub model: TransformerLM,
+    pub model: LoadedModel,
     pub tokenizer: LoadedTokenizer,
     pub model_name: String,
 }
@@ -139,6 +214,17 @@ impl LoadedLocalModel {
     #[must_use]
     pub const fn tokenizer(&self) -> &LoadedTokenizer {
         &self.tokenizer
+    }
+
+    /// Return a shared type-erased inference model handle.
+    #[must_use]
+    pub fn inference_model(&self) -> Arc<dyn InferenceModel> {
+        self.model.inference_model()
+    }
+
+    /// Obtain a dense [`TransformerLM`], dequantizing quantized weights on demand.
+    pub fn dequantize_f32(&self) -> Result<TransformerLM> {
+        self.model.dequantize_f32()
     }
 }
 
@@ -195,22 +281,22 @@ fn has_btq_extension(path: &Path) -> bool {
         .is_some_and(|extension| extension.eq_ignore_ascii_case("btq"))
 }
 
-fn load_btq_model(model_path: &Path) -> Result<(ModelConfig, TransformerLM)> {
+fn load_btq_model(model_path: &Path) -> Result<(ModelConfig, LoadedModel)> {
     let artifact = crate::cmd_quantize::read_artifact(model_path)
         .with_context(|| format!("failed to load .btq artifact {}", model_path.display()))?;
     let config = crate::cmd_quantize::artifact_model_config(&artifact)
         .with_context(|| format!("failed to read model config from {}", model_path.display()))?;
-    let tensors = crate::cmd_quantize::decode_artifact_tensors(&artifact)
+    let tensors = crate::cmd_quantize::decode_artifact_quantized_tensors(&artifact)
         .with_context(|| format!("failed to decode tensors from {}", model_path.display()))?;
-    let model = TransformerLM::from_tensors(config.clone(), &tensors)
+    let model = QuantizedTransformer::from_tensors(config.clone(), &tensors)
         .map_err(anyhow::Error::from)
         .with_context(|| {
             format!(
-                "failed to construct model weights from {}",
+                "failed to construct quantized model weights from {}",
                 model_path.display()
             )
         })?;
-    Ok((config, model))
+    Ok((config, LoadedModel::Quantized(Arc::new(model))))
 }
 
 /// Load a real `.safetensors` or `.btq` model when `model_path` is provided, otherwise build
@@ -227,7 +313,7 @@ pub fn load_local_model(
             .context("failed to initialize demo TransformerLM")?;
         return Ok(LoadedLocalModel {
             config,
-            model,
+            model: LoadedModel::f32(model),
             tokenizer,
             model_name: default_demo_name.to_owned(),
         });
@@ -240,8 +326,9 @@ pub fn load_local_model(
     let (config, model) = if has_btq_extension(model_path) {
         load_btq_model(model_path)?
     } else {
-        bitos_ai_model::load_safetensors_auto(model_path)
-            .with_context(|| format!("failed to load model from {}", model_path.display()))?
+        let (config, model) = bitos_ai_model::load_safetensors_auto(model_path)
+            .with_context(|| format!("failed to load model from {}", model_path.display()))?;
+        (config, LoadedModel::f32(model))
     };
     let tokenizer = resolve_tokenizer(model_path, tokenizer_path, &config)?;
 
@@ -327,6 +414,8 @@ mod tests {
             loaded.config,
             demo_config(ByteLevelTokenizer::new().vocab_size())
         );
+        assert_eq!(loaded.model.kind(), "f32");
+        assert!(matches!(loaded.model, LoadedModel::F32(_)));
 
         let ids: Vec<usize> = loaded
             .tokenizer
@@ -335,13 +424,7 @@ mod tests {
             .into_iter()
             .map(|id| id as usize)
             .collect();
-        let logits = loaded
-            .model
-            .forward(&ids, 1, ids.len())
-            .unwrap()
-            .data()
-            .to_vec_f32()
-            .unwrap();
+        let logits = probe_logits_for_tokens(&loaded.model, &ids);
         assert!(logits.iter().all(|value| value.is_finite()));
         assert_eq!(logits.len(), ids.len() * loaded.config.vocab_size);
     }
@@ -367,14 +450,10 @@ mod tests {
         assert_eq!(loaded.model_name, path.display().to_string());
         assert_eq!(loaded.tokenizer.kind(), "byte");
         assert_eq!(loaded.config.vocab_size, loaded.tokenizer.vocab_size());
+        assert_eq!(loaded.model.kind(), "f32");
+        assert!(matches!(loaded.model, LoadedModel::F32(_)));
 
-        let after = loaded
-            .model
-            .forward(&probe, 1, probe.len())
-            .unwrap()
-            .data()
-            .to_vec_f32()
-            .unwrap();
+        let after = probe_logits(&loaded.model);
         assert_eq!(before.len(), after.len());
         for (a, b) in before.iter().zip(&after) {
             assert!((a - b).abs() < 1e-6, "reloaded logits differ: {a} vs {b}");
@@ -396,14 +475,7 @@ mod tests {
         assert_eq!(loaded.config.vocab_size, loaded.tokenizer.vocab_size());
         assert_eq!(loaded.config.vocab_size, config.vocab_size);
 
-        let probe = [2usize, 7, 15, 21];
-        let logits = loaded
-            .model
-            .forward(&probe, 1, probe.len())
-            .unwrap()
-            .data()
-            .to_vec_f32()
-            .unwrap();
+        let logits = probe_logits(&loaded.model);
         assert!(logits.iter().all(|value| value.is_finite()));
 
         let _ = std::fs::remove_dir_all(&dir);
@@ -523,15 +595,26 @@ mod tests {
         .unwrap();
     }
 
-    fn probe_logits(model: &TransformerLM) -> Vec<f32> {
-        let probe = [2usize, 7, 15, 21];
+    fn probe_logits_tokens_dyn(model: &dyn InferenceModel, token_ids: &[usize]) -> Vec<f32> {
+        let mut cache = model.new_kv_cache();
         model
-            .forward(&probe, 1, probe.len())
+            .forward_logits(token_ids, 1, token_ids.len(), &mut cache)
             .unwrap()
-            .data()
-            .as_f32_slice()
+            .to_vec_f32()
             .unwrap()
-            .to_vec()
+    }
+
+    fn probe_logits_for_tokens(model: &LoadedModel, token_ids: &[usize]) -> Vec<f32> {
+        let inference = model.inference_model();
+        probe_logits_tokens_dyn(inference.as_ref(), token_ids)
+    }
+
+    fn probe_logits_dyn(model: &dyn InferenceModel) -> Vec<f32> {
+        probe_logits_tokens_dyn(model, &[2usize, 7, 15, 21])
+    }
+
+    fn probe_logits(model: &LoadedModel) -> Vec<f32> {
+        probe_logits_for_tokens(model, &[2usize, 7, 15, 21])
     }
 
     #[test]
@@ -541,7 +624,7 @@ mod tests {
         let source = dir.join("model.safetensors");
         save_model_with_config(&source, &config, 7).unwrap();
         let original = TransformerLM::new(config.clone(), 7).unwrap();
-        let expected = probe_logits(&original);
+        let expected = probe_logits_dyn(&original);
 
         for (method, tag, min_cosine, max_diff) in [
             (QuantMethodArg::Q8_0, "q8", 0.999, 0.05f32),
@@ -555,9 +638,19 @@ mod tests {
             assert_eq!(loaded.tokenizer.kind(), "byte");
             assert_eq!(loaded.config.vocab_size, loaded.tokenizer.vocab_size());
             assert_eq!(loaded.model_name, output.display().to_string());
+            assert_eq!(loaded.model.kind(), "quantized");
+            assert!(matches!(loaded.model, LoadedModel::Quantized(_)));
+            assert!(
+                loaded.model.weight_byte_len() < original.num_parameters() * 4,
+                "btq {tag} compact bytes {} must be smaller than F32 bytes {}",
+                loaded.model.weight_byte_len(),
+                original.num_parameters() * 4
+            );
 
             let actual = probe_logits(&loaded.model);
             assert!(actual.iter().all(|value| value.is_finite()));
+            let dequantized = loaded.model.dequantize_f32().unwrap();
+            assert_eq!(dequantized.config(), &config);
             let sim = cosine(&expected, &actual);
             let max_diff_observed = expected
                 .iter()
@@ -595,12 +688,20 @@ mod tests {
         let source = dir.join("q4k.safetensors");
         save_model_with_config(&source, &config, 9).unwrap();
         let original = TransformerLM::new(config.clone(), 9).unwrap();
-        let expected = probe_logits(&original);
+        let expected = probe_logits_dyn(&original);
         let output = dir.join("model-q4k.btq");
         quantize_model(&source, &output, QuantMethodArg::Q4K);
 
         let loaded = load_local_model(Some(&output), None, "demo").unwrap();
         assert_eq!(loaded.config, config);
+        assert_eq!(loaded.model.kind(), "quantized");
+        assert!(matches!(loaded.model, LoadedModel::Quantized(_)));
+        assert!(
+            loaded.model.weight_byte_len() < original.num_parameters() * 4,
+            "q4k compact bytes {} must be smaller than F32 bytes {}",
+            loaded.model.weight_byte_len(),
+            original.num_parameters() * 4
+        );
         let actual = probe_logits(&loaded.model);
         assert!(actual.iter().all(|value| value.is_finite()));
         let sim = cosine(&expected, &actual);
@@ -619,14 +720,15 @@ mod tests {
         let raw_source = dir.join("raw.safetensors");
         save_model_with_config(&raw_source, &raw_config, 5).unwrap();
         let raw_original = TransformerLM::new(raw_config.clone(), 5).unwrap();
-        let raw_expected = probe_logits(&raw_original);
+        let raw_expected = probe_logits_dyn(&raw_original);
         let raw_output = dir.join("raw-q4k.btq");
         quantize_model(&raw_source, &raw_output, QuantMethodArg::Q4K);
         let raw_loaded = load_local_model(Some(&raw_output), None, "demo").unwrap();
         assert_eq!(raw_loaded.config, raw_config);
+        assert_eq!(raw_loaded.model.kind(), "quantized");
         let raw_actual = probe_logits(&raw_loaded.model);
         for (a, b) in raw_expected.iter().zip(&raw_actual) {
-            assert!((a - b).abs() < 1e-6, "raw .btq logits differ: {a} vs {b}");
+            assert!((a - b).abs() < 1e-4, "raw .btq logits differ: {a} vs {b}");
         }
 
         let _ = std::fs::remove_dir_all(&dir);

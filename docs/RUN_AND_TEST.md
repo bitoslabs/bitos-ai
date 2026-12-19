@@ -22,6 +22,37 @@ make build
 
 Binary path: `target/debug/bitos-ai`
 
+### 1.1 Apple Silicon (M1/M2/M3/M4) fast path
+
+- `.cargo/config.toml` sets `target-cpu=native` for `aarch64-apple-darwin`.
+- `[profile.release]` enables `lto = "thin"` and `codegen-units = 1`.
+- The CPU matmul kernel uses NEON + `rayon` across all cores (plus AVX2+FMA on x86_64).
+
+```bash
+make build-release
+make bench-m1 SHARD=data/shards/lao_train_32k.bin TOKENIZER=data/tokenizer_lao.json
+# or run training directly:
+time target/release/bitos-ai --config configs/mac-m1.toml train \
+  --stage pretrain --preset nano \
+  --data data/shards/lao_train_32k.bin \
+  --tokenizer data/tokenizer_lao.json \
+  --max-steps 20 --batch-size 8 --grad-accum-steps 1 --lr 3e-4 \
+  --eval-every-steps 0 --output /tmp/nano-m1.safetensors
+```
+
+Notes:
+
+- Always train with `target/release/bitos-ai`; debug builds are ~15–20× slower.
+- `--eval-every-steps 0` skips validation. With any non-zero value, the final training
+  step evaluates the entire validation split (for a 139k-token corpus, 1,452 forward
+  passes at `seq_len=32`), which dominates short runs.
+- Prefer `.bin` shards from `data prepare` over raw `.txt` input to avoid re-tokenizing
+  the corpus on every run.
+- `configs/mac-m1.toml` sets CPU backend, auto threads, `batch_size=8`, and
+  `eval_every_steps=0`; override any value with CLI flags or `BITOS_AI_*` env vars.
+- Use `RELEASE=1` with Make targets to run them with the release binary, e.g.
+  `make train RELEASE=1 CONFIG=configs/mac-m1.toml SHARD=... TOKENIZER=... MAX_STEPS=100`.
+
 ---
 
 ## 2. Makefile Quick Reference
@@ -31,7 +62,7 @@ Run `make help` to print all targets.
 | Target | What it does |
 | :--- | :--- |
 | `make build` | Build `bitos-ai-cli` (debug) |
-| `make build-release` | Release build |
+| `make build-release` | Release build (SIMD + thin LTO) |
 | `make build-metal` | Release build with `metal,http,ws,nostr` |
 | `make build-edge` | Raspberry Pi / edge feature-profile build |
 | `make build-full` | Full distributed cluster feature build |
@@ -49,7 +80,8 @@ Run `make help` to print all targets.
 | `make tokenizer` | Train BPE tokenizer from `CORPUS` |
 | `make data` | Clean/dedup/shard `CORPUS` into `.bin` shard |
 | `make data-nostr-sync` | Ingest public notes from Nostr relays (needs `RELAYS=`) |
-| `make train` | Pretrain `PRESET` on shard, save `MODEL` |
+| `make train` | Pretrain `PRESET` on shard, save `MODEL` (`RELEASE=1 CONFIG=configs/mac-m1.toml` on M1) |
+| `make bench-m1` | 20-step release benchmark with eval disabled (Mac M1) |
 | `make pipeline` | `tokenizer` → `data` → `train` |
 | `make e2e-local` | `pipeline` + non-interactive chat smoke |
 | `make eval` | Evaluate `MODEL` with `--suite` |

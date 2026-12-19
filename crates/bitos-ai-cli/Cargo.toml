@@ -26,7 +26,7 @@ nostr = ["bitos-ai-net/nostr", "bitos-ai-net/nostr-ws"]
 nostr-payments = ["bitos-ai-net/nostr-payments"]
 p2p-quic = ["bitos-ai-net/p2p-quic"]
 lan-mdns = ["bitos-ai-net/lan-mdns"]
-idle-guard = ["bitos-ai-net/idle-guard"]
+idle-guard = ["bitos-ai-net/idle-guard", "dep:sysinfo"]
 parquet = ["bitos-ai-data/parquet"]
 
 [dependencies]
@@ -43,6 +43,7 @@ rustls = { version = "0.23", default-features = false, features = ["ring", "std"
 rustls-pemfile = "2"
 webpki-roots = "0.26"
 data-encoding = "2"
+sysinfo = { version = "0.33", optional = true }
 bitos-ai-core.workspace = true
 bitos-ai-backend.workspace = true
 bitos-ai-tokenizer.workspace = true

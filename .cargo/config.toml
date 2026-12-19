@@ -1,0 +1,8 @@
+# Apple Silicon (M1/M2/M3/M4) native tuning.
+#
+# Only applies when building for macOS arm64; other targets are unaffected.
+# `target-cpu=native` enables the CPU feature set of the host chip (NEON, FP16,
+# dotprod, etc.). For a portable binary that must run on older Apple Silicon,
+# replace `native` with `apple-m1`.
+[target.aarch64-apple-darwin]
+rustflags = ["-C", "target-cpu=native"]

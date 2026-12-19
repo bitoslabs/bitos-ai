@@ -312,7 +312,8 @@ pub fn run_nostr_dvm(
         .with_require_nip44(require_nip44);
 
     let loaded = crate::model_io::load_local_model(model, None, "bitos-nano-dvm")?;
-    let engine = GenerationEngine::new(&loaded.model, &loaded.tokenizer);
+    let inference = loaded.inference_model();
+    let engine = GenerationEngine::new(inference.as_ref(), &loaded.tokenizer);
     let mut gate = build_provider_gate(pow_bits, price_msats, &pubkey_hex);
 
     let mut handled = 0usize;

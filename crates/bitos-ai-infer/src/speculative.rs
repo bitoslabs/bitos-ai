@@ -8,10 +8,11 @@
 //! - Guarantees exact output distribution equivalence with `target_model` alone.
 
 use bitos_ai_core::SeededRng;
-use bitos_ai_model::{ModelKvCache, TransformerLM};
+use bitos_ai_model::ModelKvCache;
 use bitos_ai_tokenizer::{SpecialTokens, Tokenizer};
 
 use crate::error::{InferError, InferResult};
+use crate::inference_model::InferenceModel;
 use crate::stream::Utf8StreamDecoder;
 
 /// Configuration for [`SpeculativeDecoder`].
@@ -155,16 +156,16 @@ fn sample_residual(target_p: &[f32], draft_q: &[f32], rng: &mut SeededRng) -> u3
 
 /// Lossless speculative decoding driver pairing a fast `draft_model` with a `target_model`.
 pub struct SpeculativeDecoder<'a> {
-    draft_model: &'a TransformerLM,
-    target_model: &'a TransformerLM,
+    draft_model: &'a dyn InferenceModel,
+    target_model: &'a dyn InferenceModel,
     tokenizer: &'a dyn Tokenizer,
 }
 
 impl<'a> SpeculativeDecoder<'a> {
     /// Create a [`SpeculativeDecoder`] with matching vocabulary sizes.
     pub fn new(
-        draft_model: &'a TransformerLM,
-        target_model: &'a TransformerLM,
+        draft_model: &'a dyn InferenceModel,
+        target_model: &'a dyn InferenceModel,
         tokenizer: &'a dyn Tokenizer,
     ) -> InferResult<Self> {
         if draft_model.config().vocab_size != target_model.config().vocab_size {
@@ -206,10 +207,10 @@ impl<'a> SpeculativeDecoder<'a> {
             draft_tokens.push(tok);
             draft_probs.push(probs);
 
-            let step_out =
-                self.draft_model
-                    .forward_with_cache(&[tok as usize], 1, 1, draft_cache)?;
-            cur_logits = step_out.data().reshape([vocab])?.to_vec_f32()?;
+            let step_out = self
+                .draft_model
+                .forward_logits(&[tok as usize], 1, 1, draft_cache)?;
+            cur_logits = step_out.reshape([vocab])?.to_vec_f32()?;
         }
         Ok((draft_tokens, draft_probs))
     }
@@ -258,17 +259,15 @@ impl<'a> SpeculativeDecoder<'a> {
         let last_pos = prompt_ids.len() - 1;
         let d_out =
             self.draft_model
-                .forward_with_cache(prompt_ids, 1, prompt_ids.len(), draft_cache)?;
+                .forward_logits(prompt_ids, 1, prompt_ids.len(), draft_cache)?;
         let t_out =
             self.target_model
-                .forward_with_cache(prompt_ids, 1, prompt_ids.len(), target_cache)?;
+                .forward_logits(prompt_ids, 1, prompt_ids.len(), target_cache)?;
         let d_logits = d_out
-            .data()
             .narrow(1, last_pos, 1)?
             .reshape([vocab])?
             .to_vec_f32()?;
         let t_logits = t_out
-            .data()
             .narrow(1, last_pos, 1)?
             .reshape([vocab])?
             .to_vec_f32()?;
@@ -286,17 +285,11 @@ impl<'a> SpeculativeDecoder<'a> {
         let verify_ids: Vec<usize> = draft_tokens.iter().map(|&t| t as usize).collect();
         let target_out = self
             .target_model
-            .forward_with_cache(&verify_ids, 1, k, target_cache)?;
+            .forward_logits(&verify_ids, 1, k, target_cache)?;
         let mut step_logits = Vec::with_capacity(k + 1);
         step_logits.push(target_last_logits.to_vec());
         for i in 0..k {
-            step_logits.push(
-                target_out
-                    .data()
-                    .narrow(1, i, 1)?
-                    .reshape([vocab])?
-                    .to_vec_f32()?,
-            );
+            step_logits.push(target_out.narrow(1, i, 1)?.reshape([vocab])?.to_vec_f32()?);
         }
         Ok(step_logits)
     }
@@ -529,7 +522,7 @@ impl<'a> SpeculativeDecoder<'a> {
 mod tests {
     use bitos_ai_core::nn::Linear;
     use bitos_ai_core::{DType, Device, Tensor, Var};
-    use bitos_ai_model::ModelConfig;
+    use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_tokenizer::{ByteLevelTokenizer, TokenizerResult};
 
     use super::*;
