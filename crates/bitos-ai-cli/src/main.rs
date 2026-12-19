@@ -4,6 +4,7 @@ mod agent;
 mod chat;
 mod cli;
 mod cmd_data;
+mod cmd_nostr;
 mod cmd_quantize;
 mod cmd_train;
 
@@ -285,12 +286,11 @@ fn main() -> Result<()> {
                 lang,
                 dedup,
             } => cmd_data::run_data_prepare(input, output, tokenizer.as_deref(), lang, dedup)?,
-            DataAction::NostrSync { relays, output, .. } => {
-                println!(
-                    "Nostr corpus sync configured (relays={relays}, output={}). Pipeline wiring: EPIC-05.",
-                    output.display()
-                );
-            }
+            DataAction::NostrSync {
+                relays,
+                wot_seed,
+                output,
+            } => cmd_nostr::run_nostr_sync(relays, wot_seed.as_deref(), output)?,
         },
         Commands::Train(args) => cmd_train::run_train(args)?,
         Commands::Eval(args) => run_eval(args)?,
@@ -299,16 +299,23 @@ fn main() -> Result<()> {
         Commands::Nostr { action } => match action {
             NostrAction::Dvm {
                 relays,
+                nsec,
+                model,
                 require_nip44,
                 pow_bits,
                 price_msats,
-                ..
-            } => {
-                // Rule #13: never log `nsec` private keys.
-                println!(
-                    "Nostr NIP-90 DVM configured (relays={relays}, nip44={require_nip44}, pow_bits={pow_bits}, price_msats={price_msats}). Relay client: EPIC-09."
-                );
-            }
+                max_jobs,
+                poll_interval_ms,
+            } => cmd_nostr::run_nostr_dvm(
+                relays,
+                nsec.as_deref(),
+                model.as_deref(),
+                *require_nip44,
+                *pow_bits,
+                *price_msats,
+                *max_jobs,
+                *poll_interval_ms,
+            )?,
         },
         Commands::Worker(args) => run_worker(args)?,
         Commands::Agent(args) => agent::run_agent(args)?,

@@ -22,7 +22,7 @@ q8 = ["bitos-ai-quant/q8"]
 q4 = ["bitos-ai-quant/q4"]
 http = ["bitos-ai-api/http", "dep:tokio"]
 ws = ["bitos-ai-api/ws"]
-nostr = ["bitos-ai-net/nostr"]
+nostr = ["bitos-ai-net/nostr", "bitos-ai-net/nostr-ws"]
 nostr-payments = ["bitos-ai-net/nostr-payments"]
 p2p-quic = ["bitos-ai-net/p2p-quic"]
 lan-mdns = ["bitos-ai-net/lan-mdns"]
@@ -46,6 +46,9 @@ bitos-ai-infer.workspace = true
 bitos-ai-quant.workspace = true
 bitos-ai-net.workspace = true
 bitos-ai-api.workspace = true
+
+[dev-dependencies]
+tungstenite = { version = "0.29", features = ["handshake"] }
 
 [lints]
 workspace = true

@@ -215,6 +215,12 @@ pub enum NostrAction {
         pow_bits: u8,
         #[arg(long, env = "BITOS_AI_PRICE_MSATS", default_value_t = 0)]
         price_msats: u64,
+        /// Stop after processing this many jobs (omit to run continuously).
+        #[arg(long, env = "BITOS_AI_DVM_MAX_JOBS")]
+        max_jobs: Option<usize>,
+        /// Relay poll interval in milliseconds.
+        #[arg(long, env = "BITOS_AI_DVM_POLL_MS", default_value_t = 250)]
+        poll_interval_ms: u64,
     },
 }
 

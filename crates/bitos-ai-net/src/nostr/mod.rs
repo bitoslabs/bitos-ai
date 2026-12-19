@@ -23,6 +23,8 @@ pub mod keys;
 pub mod nip44;
 #[cfg(feature = "nostr")]
 pub mod relay_pool;
+#[cfg(feature = "nostr-ws")]
+pub mod ws_transport;
 
 #[cfg(feature = "nostr")]
 pub use agent_model::{DEFAULT_NOSTR_AGENT_MAX_POLLS, NostrAgentModel};
@@ -66,6 +68,8 @@ pub use nip44::{
 pub use relay_pool::{
     EventDeduplicator, InMemoryRelayBus, ReconnectPolicy, RelayPool, RelayStatus, RelayTransport,
 };
+#[cfg(feature = "nostr-ws")]
+pub use ws_transport::WebSocketRelayTransport;
 
 /// Configuration for the Nostr control plane.
 #[derive(Debug, Clone)]
