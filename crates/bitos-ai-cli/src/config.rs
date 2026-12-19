@@ -365,6 +365,7 @@ impl AppConfig {
             | Commands::Eval(_)
             | Commands::Quantize(_)
             | Commands::Data { .. }
+            | Commands::Lora { .. }
             | Commands::Marketplace(_)
             | Commands::P2p { .. } => Ok(()),
         }
@@ -435,6 +436,9 @@ impl AppConfig {
         }
         if !is_explicit(sub, "rate_limit_rpm") {
             args.rate_limit_rpm = Some(self.network.server.rate_limit_rpm);
+        }
+        if !is_explicit(sub, "max_concurrent_requests") {
+            args.max_concurrent_requests = Some(self.network.server.max_concurrent_requests);
         }
         Ok(())
     }
@@ -1245,6 +1249,7 @@ mod tests {
         assert!(args.nip98_auth);
         assert_eq!(args.rate_limit_rpm, Some(120));
         assert_eq!(args.request_timeout_secs, 120);
+        assert_eq!(args.max_concurrent_requests, Some(16));
     }
 
     #[test]
@@ -1259,6 +1264,8 @@ mod tests {
             "5",
             "--request-timeout-secs",
             "30",
+            "--max-concurrent-requests",
+            "0",
         ]);
         cfg.apply_defaults(&mut cli, &matches).unwrap();
         let Commands::Serve(args) = &cli.command else {
@@ -1267,6 +1274,7 @@ mod tests {
         assert_eq!(args.bind, "127.0.0.1:9999");
         assert_eq!(args.rate_limit_rpm, Some(5));
         assert_eq!(args.request_timeout_secs, 30);
+        assert_eq!(args.max_concurrent_requests, Some(0));
 
         let mut disabled_cfg = custom_config();
         disabled_cfg.network.server.enable_nip98_auth = false;
@@ -1285,6 +1293,7 @@ mod tests {
             panic!("expected serve subcommand");
         };
         assert_eq!(args.rate_limit_rpm, None);
+        assert_eq!(args.max_concurrent_requests, None);
         assert!(!args.nip98_auth);
         assert_eq!(args.bind, "127.0.0.1:8080");
     }

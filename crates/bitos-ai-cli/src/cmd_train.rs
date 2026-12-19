@@ -14,6 +14,7 @@ use bitos_ai_data::{
     DEFAULT_CODE_AND_DOC_EXTENSIONS, DirStream, JsonlStream, MmapShard, TxtStream,
 };
 use bitos_ai_model::{LoraConfig, LoraLinear, ModelConfig, TransformerLM};
+use bitos_ai_net::p2p::LoraAdapter;
 use bitos_ai_net::p2p::diloco::{
     DilocoConfig, DilocoCoordinator, PseudoGradient, RoundOutcome, run_local_diloco_steps,
 };
@@ -90,6 +91,8 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
             }
         }
 
+        export_lora_adapter(&lora, args)?;
+
         let mut merged = model.clone();
         lora.merge_into_model(&mut merged)?;
         if args.output.is_some() {
@@ -155,6 +158,14 @@ fn validate_train_args(args: &TrainArgs) -> Result<()> {
     }
     if !args.lr.is_finite() || args.lr <= 0.0 {
         bail!("--lr must be finite and greater than 0, got {}", args.lr);
+    }
+    if args.adapter_out.is_some() {
+        if args.lora_rank.is_none() {
+            bail!("--adapter-out requires --lora-rank");
+        }
+        if args.adapter_id.trim().is_empty() {
+            bail!("--adapter-id must not be empty when --adapter-out is used");
+        }
     }
     if let Some(rank) = args.lora_rank {
         if rank == 0 {
@@ -258,6 +269,39 @@ fn write_metadata(args: &TrainArgs) -> BTreeMap<String, String> {
         metadata.insert("lora_rank".to_owned(), rank.to_string());
     }
     metadata
+}
+
+/// Write the trained LoRA adapter to `--adapter-out` as a `.btla` blob, if requested.
+fn export_lora_adapter(lora: &LoraModel<'_>, args: &TrainArgs) -> Result<()> {
+    let Some(path) = args.adapter_out.as_deref() else {
+        return Ok(());
+    };
+    let adapter = lora
+        .to_lora_adapter(args.adapter_id.trim().to_owned())
+        .context("failed to build LoRA adapter for export")?;
+    adapter
+        .validate()
+        .context("exported LoRA adapter failed validation")?;
+    let bytes = adapter
+        .encode(ActivationCodec::F32)
+        .context("failed to encode LoRA adapter")?;
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("failed to create adapter directory {}", parent.display()))?;
+    }
+    std::fs::write(path, &bytes)
+        .with_context(|| format!("failed to write LoRA adapter to {}", path.display()))?;
+    println!(
+        "Saved LoRA adapter: id={}, rank={}, modules={}, bytes={}, path={}",
+        adapter.id,
+        adapter.rank,
+        adapter.modules().len(),
+        bytes.len(),
+        path.display()
+    );
+    Ok(())
 }
 
 fn save_model_output(model: &TransformerLM, args: &TrainArgs) -> Result<()> {
@@ -671,6 +715,7 @@ struct LoraLayerAdapters {
 struct LoraModel<'a> {
     base: &'a TransformerLM,
     adapters: Vec<LoraLayerAdapters>,
+    rank: usize,
     scaling: f32,
 }
 
@@ -711,6 +756,7 @@ impl<'a> LoraModel<'a> {
         Ok(Self {
             base,
             adapters,
+            rank,
             scaling,
         })
     }
@@ -857,6 +903,50 @@ impl<'a> LoraModel<'a> {
         }
         Ok(())
     }
+
+    /// Snapshot the trainable adapters as a portable [`LoraAdapter`] keyed by model weight names.
+    ///
+    /// Module keys follow the safetensors naming convention
+    /// `model.layers.{i}.self_attn.{q_proj,k_proj,v_proj,o_proj}.weight` and `alpha` is
+    /// chosen so that `LoraAdapter::scaling()` equals this model's scaling. `base_model`
+    /// is left `None` so adapters can be merged across matching architectures/presets.
+    fn to_lora_adapter(&self, id: String) -> Result<LoraAdapter> {
+        let alpha = self.scaling * (self.rank as f32);
+        let mut adapter = LoraAdapter::new(id, None, self.rank, alpha)
+            .context("failed to initialize exported LoRA adapter")?;
+        for (layer_idx, adapters) in self.adapters.iter().enumerate() {
+            let attn = &adapters.attn;
+            let projections = [
+                ("q_proj", &attn.q),
+                ("k_proj", &attn.k),
+                ("v_proj", &attn.v),
+                ("o_proj", &attn.o),
+            ];
+            for (proj_name, projection) in projections {
+                let module = format!("model.layers.{layer_idx}.self_attn.{proj_name}.weight");
+                let lora_a = copy_adapter_tensor(projection.lora_a.data(), &module, "lora_a")?;
+                let lora_b = copy_adapter_tensor(projection.lora_b.data(), &module, "lora_b")?;
+                adapter
+                    .insert_pair(module, lora_a, lora_b)
+                    .with_context(|| {
+                        format!("failed to export LoRA `{proj_name}` adapter for layer {layer_idx}")
+                    })?;
+            }
+        }
+        adapter
+            .validate()
+            .context("exported LoRA adapter failed validation")?;
+        Ok(adapter)
+    }
+}
+
+fn copy_adapter_tensor(tensor: &Tensor, module: &str, suffix: &str) -> Result<Tensor> {
+    let values = tensor.to_vec_f32().with_context(|| {
+        format!("failed to read LoRA tensor `{module}.{suffix}` for adapter export")
+    })?;
+    Tensor::from_slice(&values, tensor.dims().to_vec()).with_context(|| {
+        format!("failed to copy LoRA tensor `{module}.{suffix}` for adapter export")
+    })
 }
 
 fn merge_lora_weight(adapter: &LoraLinear, scaling: f32) -> Result<Tensor> {
@@ -1263,7 +1353,11 @@ fn print_dpo_summary(history: &[DpoMetrics]) {
 mod tests {
     use std::fs;
 
+    use bitos_ai_model::load_safetensors_auto;
+    use bitos_ai_net::p2p::{LinearMergeConfig, merge_linear};
+
     use super::*;
+    use crate::cli::{LoraMergeArgs, LoraMergeMethodArg};
 
     fn tiny_config() -> ModelConfig {
         let tokenizer = ByteLevelTokenizer::new();
@@ -1292,6 +1386,8 @@ mod tests {
             max_steps: 2,
             lr: 1e-2,
             output: None,
+            adapter_out: None,
+            adapter_id: "bitos-cli-lora".to_owned(),
         }
     }
 
@@ -1635,6 +1731,216 @@ mod tests {
         let mut invalid = base_args(TrainStageArg::Dpo);
         invalid.lora_rank = Some(2);
         assert!(validate_train_args(&invalid).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn lora_adapter_export_names_modules_matches_scaling_and_writes_btla() {
+        let cfg = lora_test_config();
+        let base = TransformerLM::new(cfg.clone(), 42).unwrap();
+        let mut lora = LoraModel::new(&base, 2).unwrap();
+        let tokens: Vec<usize> = (0..48).map(|i| (i % 31) + 1).collect();
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.lora_rank = Some(2);
+        args.max_steps = 5;
+        args.lr = 1e-2;
+        train_lora_pretrain(&mut lora, &args, &tokens, cfg.max_seq_len).unwrap();
+
+        let adapter = lora.to_lora_adapter("bitos-test-lora".to_owned()).unwrap();
+        assert_eq!(adapter.id, "bitos-test-lora");
+        assert_eq!(adapter.rank, 2);
+        assert_eq!(adapter.base_model, None);
+        assert!((adapter.alpha - 4.0).abs() < 1e-6);
+        assert!(
+            (adapter.scaling() - lora.scaling).abs() < 1e-6,
+            "adapter scaling {} must match LoRA model scaling {}",
+            adapter.scaling(),
+            lora.scaling
+        );
+        let modules = adapter.modules();
+        assert_eq!(modules.len(), cfg.n_layers * 4);
+        for layer_idx in 0..cfg.n_layers {
+            for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                let module = format!("model.layers.{layer_idx}.self_attn.{proj}.weight");
+                assert!(
+                    adapter.tensors.contains_key(&format!("{module}.lora_a")),
+                    "missing lora_a tensor for `{module}`"
+                );
+                assert!(
+                    adapter.tensors.contains_key(&format!("{module}.lora_b")),
+                    "missing lora_b tensor for `{module}`"
+                );
+            }
+        }
+
+        let bytes = adapter.encode(ActivationCodec::F32).unwrap();
+        let decoded = LoraAdapter::decode(&bytes).unwrap();
+        assert_eq!(decoded.id, adapter.id);
+        assert_eq!(decoded.rank, adapter.rank);
+        assert_eq!(decoded.alpha, adapter.alpha);
+        assert_eq!(decoded.modules(), modules);
+        for (key, tensor) in &adapter.tensors {
+            let decoded_values = decoded.tensors[key].to_vec_f32().unwrap();
+            let original_values = tensor.to_vec_f32().unwrap();
+            assert_eq!(
+                decoded_values, original_values,
+                "roundtrip mismatch for {key}"
+            );
+        }
+
+        // Single-adapter linear merge + dense delta application must equal LoraModel::merge_into_model.
+        let merged = merge_linear(&[decoded], &LinearMergeConfig::default()).unwrap();
+        let mut manual = base.clone();
+        lora.merge_into_model(&mut manual).unwrap();
+        for layer_idx in 0..cfg.n_layers {
+            for (proj, name) in [
+                ("q_proj", "q_proj"),
+                ("k_proj", "k_proj"),
+                ("v_proj", "v_proj"),
+                ("o_proj", "o_proj"),
+            ] {
+                let module = format!("model.layers.{layer_idx}.self_attn.{proj}.weight");
+                let delta = merged.deltas.get(&module).unwrap();
+                let base_weight = manual_weight_before(&base, layer_idx, name);
+                let expected = manual_weight_after(&manual, layer_idx, name);
+                let applied = base_weight.add(delta).unwrap().to_vec_f32().unwrap();
+                assert_eq!(applied.len(), expected.len());
+                for (got, want) in applied.iter().zip(&expected) {
+                    assert!(
+                        (got - want).abs() < 1e-5,
+                        "merge mismatch for `{module}`: {got} vs {want}"
+                    );
+                }
+            }
+        }
+
+        let out_dir = temp_test_dir("lora_adapter_export");
+        let adapter_path = out_dir.join("nested/adapter.btla");
+        let mut export_args = args;
+        export_args.adapter_out = Some(adapter_path.clone());
+        export_args.adapter_id = "  bitos-test-lora  ".to_owned();
+        export_lora_adapter(&lora, &export_args).unwrap();
+        assert!(adapter_path.exists());
+        let written = fs::read(&adapter_path).unwrap();
+        let decoded_written = LoraAdapter::decode(&written).unwrap();
+        assert_eq!(decoded_written.id, "bitos-test-lora");
+        assert_eq!(decoded_written.modules().len(), cfg.n_layers * 4);
+        let _ = fs::remove_dir_all(&out_dir);
+    }
+
+    fn manual_weight_before(base: &TransformerLM, layer_idx: usize, proj: &str) -> Tensor {
+        let attn = &base.layers[layer_idx].attn;
+        let weight = match proj {
+            "q_proj" => &attn.q_proj.weight,
+            "k_proj" => &attn.k_proj.weight,
+            "v_proj" => &attn.v_proj.weight,
+            "o_proj" => &attn.o_proj.weight,
+            other => panic!("unexpected projection {other}"),
+        };
+        weight.data().clone()
+    }
+
+    fn manual_weight_after(model: &TransformerLM, layer_idx: usize, proj: &str) -> Vec<f32> {
+        let attn = &model.layers[layer_idx].attn;
+        let weight = match proj {
+            "q_proj" => &attn.q_proj.weight,
+            "k_proj" => &attn.k_proj.weight,
+            "v_proj" => &attn.v_proj.weight,
+            "o_proj" => &attn.o_proj.weight,
+            other => panic!("unexpected projection {other}"),
+        };
+        weight.data().to_vec_f32().unwrap()
+    }
+
+    #[test]
+    fn train_validates_lora_adapter_export_args() {
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.adapter_out = Some(PathBuf::from("adapter.btla"));
+        let err = validate_train_args(&args).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--adapter-out requires --lora-rank"),
+            "{err:#}"
+        );
+        assert!(run_train(&args).is_err());
+
+        args.lora_rank = Some(2);
+        args.adapter_id = "   ".to_owned();
+        let err = validate_train_args(&args).unwrap_err();
+        assert!(
+            format!("{err:#}").contains("--adapter-id must not be empty"),
+            "{err:#}"
+        );
+
+        args.adapter_id = "ok-lora".to_owned();
+        assert!(validate_train_args(&args).is_ok());
+
+        let mut dpo = base_args(TrainStageArg::Dpo);
+        dpo.lora_rank = Some(2);
+        dpo.adapter_out = Some(PathBuf::from("adapter.btla"));
+        assert!(validate_train_args(&dpo).is_err());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn trained_lora_adapter_roundtrips_through_lora_merge_cli() {
+        let cfg = lora_test_config();
+        let base = TransformerLM::new(cfg.clone(), 42).unwrap();
+        let mut lora = LoraModel::new(&base, 2).unwrap();
+        let tokens: Vec<usize> = (0..48).map(|i| (i % 31) + 1).collect();
+        let mut args = base_args(TrainStageArg::Pretrain);
+        args.lora_rank = Some(2);
+        args.max_steps = 5;
+        args.lr = 1e-2;
+        train_lora_pretrain(&mut lora, &args, &tokens, cfg.max_seq_len).unwrap();
+
+        let adapter = lora.to_lora_adapter("roundtrip-lora".to_owned()).unwrap();
+        let bytes = adapter.encode(ActivationCodec::F32).unwrap();
+
+        let dir = temp_test_dir("lora_merge_roundtrip");
+        let base_path = dir.join("base.safetensors");
+        let mut base_meta = BTreeMap::new();
+        cfg.insert_safetensors_metadata(&mut base_meta).unwrap();
+        base.save_safetensors(&base_path, &base_meta).unwrap();
+
+        let adapter_path = dir.join("roundtrip.btla");
+        fs::write(&adapter_path, bytes).unwrap();
+        let merged_path = dir.join("merged.safetensors");
+        let delta_path = dir.join("delta.safetensors");
+        let merge_args = LoraMergeArgs {
+            input: vec![adapter_path],
+            method: LoraMergeMethodArg::Linear,
+            weights: None,
+            no_normalize: false,
+            density: 0.2,
+            dropout: 0.9,
+            seed: 42,
+            base_model: Some(base_path),
+            output: merged_path.clone(),
+            delta_out: Some(delta_path),
+            json: false,
+        };
+        let summary = crate::cmd_lora::run_lora_merge(&merge_args).unwrap();
+        assert_eq!(summary.source_adapters, vec!["roundtrip-lora"]);
+        assert_eq!(summary.modules, cfg.n_layers * 4);
+
+        let (loaded_cfg, merged_model) = load_safetensors_auto(&merged_path).unwrap();
+        assert_eq!(loaded_cfg, cfg);
+        let mut manual = base.clone();
+        lora.merge_into_model(&mut manual).unwrap();
+        for layer_idx in 0..cfg.n_layers {
+            for proj in ["q_proj", "k_proj", "v_proj", "o_proj"] {
+                let actual = manual_weight_after(&merged_model, layer_idx, proj);
+                let expected = manual_weight_after(&manual, layer_idx, proj);
+                assert_eq!(actual.len(), expected.len());
+                for (got, want) in actual.iter().zip(&expected) {
+                    assert!(
+                        (got - want).abs() < 1e-5,
+                        "roundtrip mismatch layer {layer_idx} {proj}: {got} vs {want}"
+                    );
+                }
+            }
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]

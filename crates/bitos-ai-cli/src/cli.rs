@@ -59,6 +59,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: HubAction,
     },
+    /// LoRA adapter swarm utilities (merge community `.btla` adapters).
+    Lora {
+        #[command(subcommand)]
+        action: LoraAction,
+    },
     /// Join a LAN (`mDNS`) or Internet (`QUIC`/`Nostr`) compute cluster.
     Worker(WorkerArgs),
     /// Run AI Agent runtime with tool/function calling and memory.
@@ -186,6 +191,16 @@ pub struct TrainArgs {
     /// Optional output `.safetensors` path for the trained model weights.
     #[arg(long, env = "BITOS_AI_TRAIN_OUTPUT")]
     pub output: Option<PathBuf>,
+    /// Optional output `.btla` path for the trained LoRA adapter (requires `--lora-rank`).
+    #[arg(long, env = "BITOS_AI_TRAIN_ADAPTER_OUT")]
+    pub adapter_out: Option<PathBuf>,
+    /// Adapter identifier embedded in the exported `.btla` file.
+    #[arg(
+        long,
+        env = "BITOS_AI_TRAIN_ADAPTER_ID",
+        default_value = "bitos-cli-lora"
+    )]
+    pub adapter_id: String,
 }
 
 #[derive(Debug, Args)]
@@ -273,6 +288,9 @@ pub struct ServeArgs {
     /// PKCS#8 private key file, DER or PEM, for native HTTPS (required with `--tls-cert`).
     #[arg(long, env = "BITOS_AI_TLS_KEY")]
     pub tls_key: Option<PathBuf>,
+    /// Maximum concurrent in-flight requests (0 disables limiting; omit to use config/unlimited).
+    #[arg(long, env = "BITOS_AI_MAX_CONCURRENT_REQUESTS")]
+    pub max_concurrent_requests: Option<usize>,
 }
 
 #[derive(Debug, Subcommand)]
@@ -298,6 +316,75 @@ pub enum NostrAction {
         #[arg(long, env = "BITOS_AI_DVM_POLL_MS", default_value_t = 250)]
         poll_interval_ms: u64,
     },
+}
+
+/// LoRA adapter Swarm subcommands.
+#[derive(Debug, Subcommand)]
+pub enum LoraAction {
+    /// Merge two or more `.btla` LoRA adapters with Linear, TIES, or DARE.
+    Merge(LoraMergeArgs),
+}
+
+/// LoRA swarm merge algorithms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum LoraMergeMethodArg {
+    /// Weighted linear combination of adapter deltas.
+    Linear,
+    /// TIES: trim, elect sign, and merge.
+    Ties,
+    /// DARE: drop entries and rescale survivors.
+    Dare,
+}
+
+impl LoraMergeMethodArg {
+    /// Stable lowercase method name used in metadata and JSON summaries.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Linear => "linear",
+            Self::Ties => "ties",
+            Self::Dare => "dare",
+        }
+    }
+}
+
+/// Arguments for `bitos-ai lora merge`.
+#[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
+pub struct LoraMergeArgs {
+    /// Input `.btla` adapter files (repeatable or comma-separated).
+    #[arg(long, required = true, value_delimiter = ',', value_name = "PATH")]
+    pub input: Vec<PathBuf>,
+    /// Merge algorithm to use.
+    #[arg(long, value_enum, default_value_t = LoraMergeMethodArg::Linear)]
+    pub method: LoraMergeMethodArg,
+    /// Comma-separated per-adapter merge weights (defaults to uniform `1.0`).
+    #[arg(long, value_name = "CSV", allow_hyphen_values = true)]
+    pub weights: Option<String>,
+    /// Do not normalize weights (use a weighted sum instead of a weighted average).
+    #[arg(long, default_value_t = false)]
+    pub no_normalize: bool,
+    /// TIES density: fraction of largest-magnitude entries kept per tensor in `(0, 1]`.
+    #[arg(long, default_value_t = 0.2, allow_hyphen_values = true)]
+    pub density: f32,
+    /// DARE drop probability in `[0, 1)`.
+    #[arg(long, default_value_t = 0.9, allow_hyphen_values = true)]
+    pub dropout: f32,
+    /// Deterministic seed for DARE drop masks.
+    #[arg(long, default_value_t = 42)]
+    pub seed: u64,
+    /// Optional base `.safetensors` model; when provided, applies the merged delta to it.
+    #[arg(long, value_name = "PATH")]
+    pub base_model: Option<PathBuf>,
+    /// Output path: merged `.safetensors` model with `--base-model`, otherwise dense delta map.
+    #[arg(long, value_name = "PATH")]
+    pub output: PathBuf,
+    /// Optional additional path to write the merged dense delta `.safetensors` map.
+    #[arg(long, value_name = "PATH")]
+    pub delta_out: Option<PathBuf>,
+    /// Print a pretty JSON summary instead of human-readable output.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
 }
 
 /// Hub subcommands for the decentralized Model & Dataset Hub (`T-11.1`).
@@ -1234,5 +1321,156 @@ mod tests {
             Cli::try_parse_from(["bitos-ai", "marketplace", "workers"]).is_err(),
             "missing nested workers subcommand must be rejected"
         );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn parses_lora_merge_subcommand_and_defaults() {
+        let defaults = Cli::try_parse_from([
+            "bitos-ai",
+            "lora",
+            "merge",
+            "--input",
+            "a.btla",
+            "--output",
+            "merged.safetensors",
+        ])
+        .unwrap();
+        let Commands::Lora { action } = defaults.command else {
+            panic!("expected lora subcommand");
+        };
+        let LoraAction::Merge(args) = action;
+        assert_eq!(args.input, vec![PathBuf::from("a.btla")]);
+        assert_eq!(args.method, LoraMergeMethodArg::Linear);
+        assert!(args.weights.is_none());
+        assert!(!args.no_normalize);
+        assert!((args.density - 0.2).abs() < 1e-6);
+        assert!((args.dropout - 0.9).abs() < 1e-6);
+        assert_eq!(args.seed, 42);
+        assert!(args.base_model.is_none());
+        assert_eq!(args.output, PathBuf::from("merged.safetensors"));
+        assert!(args.delta_out.is_none());
+        assert!(!args.json);
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "lora",
+            "merge",
+            "--input",
+            "a.btla,b.btla",
+            "--input",
+            "c.btla",
+            "--method",
+            "ties",
+            "--weights",
+            "1,2,3",
+            "--no-normalize",
+            "--density",
+            "0.5",
+            "--dropout",
+            "0.25",
+            "--seed",
+            "7",
+            "--base-model",
+            "base.safetensors",
+            "--output",
+            "out.safetensors",
+            "--delta-out",
+            "delta.safetensors",
+            "--json",
+        ])
+        .unwrap();
+        let Commands::Lora {
+            action: LoraAction::Merge(args),
+        } = parsed.command
+        else {
+            panic!("expected lora merge subcommand");
+        };
+        assert_eq!(
+            args.input,
+            vec![
+                PathBuf::from("a.btla"),
+                PathBuf::from("b.btla"),
+                PathBuf::from("c.btla")
+            ]
+        );
+        assert_eq!(args.method, LoraMergeMethodArg::Ties);
+        assert_eq!(args.weights.as_deref(), Some("1,2,3"));
+        assert!(args.no_normalize);
+        assert!((args.density - 0.5).abs() < 1e-6);
+        assert!((args.dropout - 0.25).abs() < 1e-6);
+        assert_eq!(args.seed, 7);
+        assert_eq!(
+            args.base_model.as_deref(),
+            Some(std::path::Path::new("base.safetensors"))
+        );
+        assert_eq!(args.output, PathBuf::from("out.safetensors"));
+        assert_eq!(
+            args.delta_out.as_deref(),
+            Some(std::path::Path::new("delta.safetensors"))
+        );
+        assert!(args.json);
+        assert_eq!(LoraMergeMethodArg::Linear.as_str(), "linear");
+        assert_eq!(LoraMergeMethodArg::Ties.as_str(), "ties");
+        assert_eq!(LoraMergeMethodArg::Dare.as_str(), "dare");
+
+        let dare = Cli::try_parse_from([
+            "bitos-ai",
+            "lora",
+            "merge",
+            "--input",
+            "a.btla",
+            "--method",
+            "dare",
+            "--output",
+            "out.safetensors",
+        ])
+        .unwrap();
+        assert!(matches!(
+            dare.command,
+            Commands::Lora {
+                action: LoraAction::Merge(LoraMergeArgs {
+                    method: LoraMergeMethodArg::Dare,
+                    ..
+                })
+            }
+        ));
+
+        assert!(Cli::try_parse_from(["bitos-ai", "lora", "merge", "--output", "x"]).is_err());
+        assert!(
+            Cli::try_parse_from([
+                "bitos-ai", "lora", "merge", "--input", "a.btla", "--method", "bogus", "--output",
+                "x"
+            ])
+            .is_err()
+        );
+        assert!(Cli::try_parse_from(["bitos-ai", "lora"]).is_err());
+    }
+
+    #[test]
+    fn parses_train_lora_adapter_export_flags() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "train", "--lora-rank", "4"]).unwrap();
+        let Commands::Train(args) = defaults.command else {
+            panic!("expected train subcommand");
+        };
+        assert!(args.adapter_out.is_none());
+        assert_eq!(args.adapter_id, "bitos-cli-lora");
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "train",
+            "--lora-rank",
+            "4",
+            "--adapter-out",
+            "out/adapter.btla",
+            "--adapter-id",
+            "community-lora",
+        ])
+        .unwrap();
+        let Commands::Train(args) = parsed.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.adapter_out, Some(PathBuf::from("out/adapter.btla")));
+        assert_eq!(args.adapter_id, "community-lora");
     }
 }

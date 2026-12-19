@@ -8,11 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use axum::Json;
+use axum::body::Body;
 use axum::extract::{Request, State};
 use axum::http::header::{AUTHORIZATION, RETRY_AFTER};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use futures_util::StreamExt;
+use tokio::sync::Semaphore;
 
 use crate::dto::{ErrorDetail, ErrorResponse};
 use crate::error::{ApiError, ApiResult};
@@ -242,6 +245,44 @@ fn json_error_response(status: StatusCode, error_type: &str, message: String) ->
         },
     };
     (status, Json(body)).into_response()
+}
+
+/// Axum middleware enforcing the server-side in-flight request cap (`T-08.3`).
+///
+/// Excess requests are rejected with `429 Too Many Requests` and
+/// `Retry-After: 1`. `/health` probes bypass the limiter so liveness checks
+/// still work while the server is saturated.
+///
+/// The acquired permit is attached to the response body stream and released
+/// only when the body is completed or dropped, so long-lived SSE responses
+/// keep counting toward the in-flight limit.
+pub(crate) async fn concurrency_limit_middleware(
+    State(permits): State<Arc<Semaphore>>,
+    req: Request,
+    next: Next,
+) -> Response {
+    if req.uri().path() == "/health" {
+        return next.run(req).await;
+    }
+
+    let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
+        let mut resp = json_error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_error",
+            "too many concurrent requests; retry after 1s".into(),
+        );
+        resp.headers_mut()
+            .insert(RETRY_AFTER, HeaderValue::from_static("1"));
+        return resp;
+    };
+
+    let response = next.run(req).await;
+    let (parts, body) = response.into_parts();
+    let stream = body.into_data_stream().map(move |chunk| {
+        let _permit = &permit;
+        chunk
+    });
+    Response::from_parts(parts, Body::from_stream(stream))
 }
 
 /// Axum middleware enforcing Bearer / NIP-98 auth (`401`), rate limits (`429`), and timeouts (`504`).

@@ -24,7 +24,9 @@ use crate::dto::{
     finish_reason_str,
 };
 use crate::error::{ApiError, ApiResult};
-use crate::security::{SecurityConfig, SecurityState, security_middleware};
+use crate::security::{
+    SecurityConfig, SecurityState, concurrency_limit_middleware, security_middleware,
+};
 use crate::service::{InferenceService, ServiceChatMessage};
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
@@ -34,6 +36,7 @@ static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 pub struct AppState {
     pub inference: Arc<dyn InferenceService>,
     pub(crate) marketplace: Arc<Mutex<MarketplaceCoordinator>>,
+    pub(crate) max_concurrent_requests: Option<usize>,
 }
 
 impl AppState {
@@ -43,6 +46,7 @@ impl AppState {
         Self {
             inference,
             marketplace: Arc::new(Mutex::new(MarketplaceCoordinator::with_defaults())),
+            max_concurrent_requests: None,
         }
     }
 
@@ -50,6 +54,21 @@ impl AppState {
     #[must_use]
     pub fn with_marketplace(mut self, coordinator: MarketplaceCoordinator) -> Self {
         self.marketplace = Arc::new(Mutex::new(coordinator));
+        self
+    }
+
+    /// Cap the number of in-flight HTTP/HTTPS requests handled concurrently.
+    ///
+    /// Excess requests are rejected with `429 Too Many Requests` (OpenAI
+    /// `rate_limit_error` JSON body + `Retry-After: 1`). Streaming responses
+    /// hold their permit until the response body finishes or is dropped.
+    /// `/health` probes are always allowed and never consume a permit.
+    ///
+    /// Passing `0` disables the limit (unlimited in-flight requests), matching
+    /// the default when this builder is not called.
+    #[must_use]
+    pub fn with_max_concurrent_requests(mut self, limit: usize) -> Self {
+        self.max_concurrent_requests = (limit > 0).then_some(limit);
         self
     }
 }
@@ -140,6 +159,18 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
 
     #[cfg(feature = "ws")]
     let router = router.route("/ws/chat", get(crate::ws::ws_chat_handler));
+
+    // Concurrency limiting wraps the handlers (inner layer, applied first),
+    // while security wraps the limiter (outer layer, applied last) so auth and
+    // rate-limit rejections happen before a concurrency permit is consumed.
+    let router = if let Some(limit) = state.max_concurrent_requests {
+        router.layer(axum::middleware::from_fn_with_state(
+            Arc::new(tokio::sync::Semaphore::new(limit)),
+            concurrency_limit_middleware,
+        ))
+    } else {
+        router
+    };
 
     router
         .layer(axum::middleware::from_fn_with_state(
@@ -369,6 +400,7 @@ async fn chat_completions_handler(
 mod tests {
     use axum::body::Body;
     use axum::http::{Request, StatusCode};
+    use bitos_ai_infer::{GenerationOutput, StopReason};
     use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_tokenizer::{ByteLevelTokenizer, Tokenizer};
     use http_body_util::BodyExt;
@@ -629,5 +661,312 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(nip98_resp.status(), StatusCode::OK);
+    }
+
+    #[derive(Default)]
+    struct GateInner {
+        entered: usize,
+        released: bool,
+    }
+
+    struct Gate {
+        inner: Mutex<GateInner>,
+        cv: std::sync::Condvar,
+    }
+
+    impl Gate {
+        fn new() -> Arc<Self> {
+            Arc::new(Self {
+                inner: Mutex::new(GateInner::default()),
+                cv: std::sync::Condvar::new(),
+            })
+        }
+
+        /// Block the calling inference worker until [`Gate::release`] is called.
+        fn enter_and_wait(&self) {
+            let Ok(mut guard) = self.inner.lock() else {
+                return;
+            };
+            guard.entered += 1;
+            self.cv.notify_all();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while !guard.released {
+                let now = std::time::Instant::now();
+                if now >= deadline {
+                    break;
+                }
+                let Ok((next, _)) = self.cv.wait_timeout(guard, deadline - now) else {
+                    return;
+                };
+                guard = next;
+            }
+        }
+
+        fn release(&self) {
+            if let Ok(mut guard) = self.inner.lock() {
+                guard.released = true;
+                self.cv.notify_all();
+            }
+        }
+
+        fn entered(&self) -> usize {
+            match self.inner.lock() {
+                Ok(guard) => guard.entered,
+                Err(_) => 0,
+            }
+        }
+    }
+
+    struct BlockingService {
+        model_id: String,
+        gate: Arc<Gate>,
+    }
+
+    impl BlockingService {
+        fn new(gate: Arc<Gate>) -> Self {
+            Self {
+                model_id: "bitos-blocking-test".to_owned(),
+                gate,
+            }
+        }
+
+        fn output() -> GenerationOutput {
+            GenerationOutput {
+                text: "ok".to_owned(),
+                token_ids: vec![1],
+                prompt_tokens: 1,
+                generated_tokens: 1,
+                stop_reason: StopReason::MaxNewTokens,
+            }
+        }
+    }
+
+    impl InferenceService for BlockingService {
+        fn model_id(&self) -> &str {
+            &self.model_id
+        }
+
+        fn complete(
+            &self,
+            _prompt: &str,
+            _config: &bitos_ai_infer::SamplingConfig,
+        ) -> ApiResult<GenerationOutput> {
+            self.gate.enter_and_wait();
+            Ok(Self::output())
+        }
+
+        fn chat_complete(
+            &self,
+            _messages: &[ServiceChatMessage],
+            _config: &bitos_ai_infer::SamplingConfig,
+        ) -> ApiResult<GenerationOutput> {
+            self.gate.enter_and_wait();
+            Ok(Self::output())
+        }
+
+        fn chat_stream(
+            &self,
+            _messages: &[ServiceChatMessage],
+            _config: &bitos_ai_infer::SamplingConfig,
+        ) -> ApiResult<bitos_ai_infer::TokenStream> {
+            Err(ApiError::Server(
+                "chat_stream is unused in concurrency tests".into(),
+            ))
+        }
+    }
+
+    fn chat_req(stream: bool, auth: Option<&str>) -> Request<Body> {
+        let payload = format!(
+            r#"{{"messages":[{{"role":"user","content":"hi"}}],"max_tokens":1,"temperature":0.0,"stream":{stream}}}"#
+        );
+        let mut builder =
+            Request::post("/v1/chat/completions").header("content-type", "application/json");
+        if let Some(token) = auth {
+            builder = builder.header("authorization", format!("Bearer {token}"));
+        }
+        builder.body(Body::from(payload)).unwrap()
+    }
+
+    async fn wait_for_entered(gate: &Gate, expected: usize) {
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while gate.entered() < expected {
+            assert!(
+                std::time::Instant::now() < deadline,
+                "timed out waiting for {expected} in-flight request(s)"
+            );
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    }
+
+    async fn collect_response(response: Response) -> (StatusCode, Vec<u8>) {
+        let status = response.status();
+        let bytes = response
+            .into_body()
+            .collect()
+            .await
+            .unwrap()
+            .to_bytes()
+            .to_vec();
+        (status, bytes)
+    }
+
+    #[tokio::test]
+    async fn concurrency_limit_returns_429_and_releases_permit() {
+        let gate = Gate::new();
+        let svc: Arc<dyn InferenceService> = Arc::new(BlockingService::new(Arc::clone(&gate)));
+        let app = build_router(AppState::new(svc).with_max_concurrent_requests(1));
+
+        let first = {
+            let app = app.clone();
+            tokio::spawn(async move { app.oneshot(chat_req(false, None)).await.unwrap() })
+        };
+        wait_for_entered(&gate, 1).await;
+
+        let rejected = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.clone().oneshot(chat_req(false, None)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        assert_eq!(rejected.headers().get("retry-after").unwrap(), "1");
+        let (_, rejected_bytes) = collect_response(rejected).await;
+        let err: ErrorResponse = serde_json::from_slice(&rejected_bytes).unwrap();
+        assert_eq!(err.error.error_type, "rate_limit_error");
+
+        // Health probes bypass both security and the concurrency limiter.
+        let health = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(health.status(), StatusCode::OK);
+
+        gate.release();
+        let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, _) = collect_response(first_response).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let after = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            app.clone().oneshot(chat_req(false, None)),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        let (status, _) = collect_response(after).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn concurrency_limit_holds_permit_until_stream_body_finishes() {
+        let gate = Gate::new();
+        gate.release();
+        let svc: Arc<dyn InferenceService> = Arc::new(BlockingService::new(gate));
+        let app = build_router(AppState::new(svc).with_max_concurrent_requests(1));
+
+        let stream_response = app.clone().oneshot(chat_req(true, None)).await.unwrap();
+        assert_eq!(stream_response.status(), StatusCode::OK);
+
+        // The response body has not been consumed, so the SSE stream still owns the permit.
+        let rejected = app.clone().oneshot(chat_req(false, None)).await.unwrap();
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(rejected);
+
+        let (status, bytes) = collect_response(stream_response).await;
+        assert_eq!(status, StatusCode::OK);
+        assert!(String::from_utf8_lossy(&bytes).contains("data: [DONE]"));
+
+        // Draining and dropping the stream releases the permit.
+        let ok = app.clone().oneshot(chat_req(false, None)).await.unwrap();
+        let (status, _) = collect_response(ok).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn zero_concurrent_limit_disables_limiter() {
+        let gate = Gate::new();
+        let svc: Arc<dyn InferenceService> = Arc::new(BlockingService::new(Arc::clone(&gate)));
+        let app = build_router(AppState::new(svc).with_max_concurrent_requests(0));
+
+        let first = {
+            let app = app.clone();
+            tokio::spawn(async move { app.oneshot(chat_req(false, None)).await.unwrap() })
+        };
+        let second = {
+            let app = app.clone();
+            tokio::spawn(async move { app.oneshot(chat_req(false, None)).await.unwrap() })
+        };
+        wait_for_entered(&gate, 2).await;
+        gate.release();
+
+        for task in [first, second] {
+            let response = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let (status, _) = collect_response(response).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn security_auth_runs_before_concurrency_limiter() {
+        let gate = Gate::new();
+        let svc: Arc<dyn InferenceService> = Arc::new(BlockingService::new(Arc::clone(&gate)));
+        let sec = SecurityConfig {
+            bearer_api_keys: vec!["secret-bitos-key".to_owned()],
+            enable_nip98_auth: false,
+            rate_limit_rpm: None,
+            request_timeout_secs: 30,
+        };
+        let app =
+            build_router_with_security(AppState::new(svc).with_max_concurrent_requests(1), sec);
+
+        let first = {
+            let app = app.clone();
+            tokio::spawn(async move {
+                app.oneshot(chat_req(false, Some("secret-bitos-key")))
+                    .await
+                    .unwrap()
+            })
+        };
+        wait_for_entered(&gate, 1).await;
+
+        // Missing auth is rejected before touching the saturated concurrency limiter.
+        let unauth = app.clone().oneshot(chat_req(false, None)).await.unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let (_, unauth_bytes) = collect_response(unauth).await;
+        let err: ErrorResponse = serde_json::from_slice(&unauth_bytes).unwrap();
+        assert_eq!(err.error.error_type, "authentication_error");
+
+        // Authenticated request over the cap gets 429.
+        let rejected = app
+            .clone()
+            .oneshot(chat_req(false, Some("secret-bitos-key")))
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::TOO_MANY_REQUESTS);
+        drop(rejected);
+
+        gate.release();
+        let first_response = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, _) = collect_response(first_response).await;
+        assert_eq!(status, StatusCode::OK);
+
+        let ok = app
+            .clone()
+            .oneshot(chat_req(false, Some("secret-bitos-key")))
+            .await
+            .unwrap();
+        let (status, _) = collect_response(ok).await;
+        assert_eq!(status, StatusCode::OK);
     }
 }

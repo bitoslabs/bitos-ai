@@ -5,6 +5,7 @@ mod chat;
 mod cli;
 mod cmd_data;
 mod cmd_hub;
+mod cmd_lora;
 mod cmd_marketplace;
 mod cmd_nostr;
 mod cmd_p2p;
@@ -242,13 +243,21 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     let rate_limit_summary = security
         .rate_limit_rpm
         .map_or_else(|| "disabled".to_owned(), |rpm| rpm.to_string());
+    let concurrency_summary = args
+        .max_concurrent_requests
+        .map_or_else(|| "unlimited".to_owned(), |limit| limit.to_string());
     println!(
-        "Auth: bearer_keys={}, nip98={}; rate_limit_rpm={}; request_timeout_secs={}",
+        "Auth: bearer_keys={}, nip98={}; rate_limit_rpm={}; request_timeout_secs={}; max_concurrent_requests={}",
         security.bearer_api_keys.len(),
         security.enable_nip98_auth,
         rate_limit_summary,
-        security.request_timeout_secs
+        security.request_timeout_secs,
+        concurrency_summary
     );
+    let mut state = AppState::new(svc);
+    if let Some(limit) = args.max_concurrent_requests {
+        state = state.with_max_concurrent_requests(limit);
+    }
 
     let tls = build_serve_tls(args)?;
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -265,17 +274,12 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     let rt = tokio::runtime::Runtime::new().context("failed to start tokio runtime")?;
     if let Some(tls) = tls {
         rt.block_on(bitos_ai_api::serve_tls_with_security(
-            &args.bind,
-            AppState::new(svc),
-            security,
-            tls,
+            &args.bind, state, security, tls,
         ))
         .context("HTTPS server failed")
     } else {
         rt.block_on(bitos_ai_api::serve_with_security(
-            &args.bind,
-            AppState::new(svc),
-            security,
+            &args.bind, state, security,
         ))
         .context("HTTP server failed")
     }
@@ -489,6 +493,7 @@ fn main() -> Result<()> {
             HubAction::Pull(args) => cmd_hub::run_hub_pull(args)?,
             HubAction::Verify(args) => cmd_hub::run_hub_verify(args)?,
         },
+        Commands::Lora { action } => cmd_lora::run_lora_action(action)?,
         Commands::Worker(args) => cmd_worker::run_worker(args)?,
         Commands::Agent(args) => agent::run_agent(args)?,
         Commands::Marketplace(args) => cmd_marketplace::run_marketplace(args)?,
@@ -592,6 +597,7 @@ mod serve_security_tests {
             request_timeout_secs: 120,
             tls_cert: Vec::new(),
             tls_key: None,
+            max_concurrent_requests: None,
         }
     }
 
