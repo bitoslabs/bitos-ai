@@ -19,7 +19,7 @@ Developer reference for all **Cargo Feature Flags**, **CLI Commands & Options**,
 | `q4` | `bitos-ai-quant` | Yes | INT4 (`Q4_0` / `Q4_K`) quantization and kernels |
 | `http` | `bitos-ai-api` | Yes | OpenAI-compatible HTTP/SSE server (`axum`) |
 | `ws` | `bitos-ai-api` | Yes | Bidirectional WebSocket streaming |
-| `nostr` | `bitos-ai-net` | Yes | Nostr NIP-01, NIP-44, NIP-90 DVM, Discovery, Blossom |
+| `nostr` | `bitos-ai-net` | Yes | Nostr NIP-01, NIP-44, NIP-90 DVM, Discovery, Blossom (HTTP/HTTPS via rustls) |
 | `nostr-ws` | `bitos-ai-net` | Yes | Blocking WebSocket `ws://`/`wss://` relay transport (`tungstenite` + rustls) for live relays |
 | `nostr-payments` | `bitos-ai-net` | No | NIP-57 Lightning Zaps & NIP-60/61 Cashu Ecash |
 | `p2p-quic` | `bitos-ai-net` | No | QUIC P2P data plane (`iroh`/`quinn`) for Pipeline & DiLoCo |
@@ -58,6 +58,7 @@ cargo build --release -p bitos-ai-cli --features "cuda,candle,http,ws,nostr,nost
 | `bitos-ai nostr dvm` | Run a Nostr NIP-90 AI provider node over live WebSocket relays (NIP-44 E2EE requests/results, PoW/Zap/Cashu gate) | `--relays <urls>`, `--nsec <key>`, `--model <path>`, `--tokenizer <file>`, `--require-nip44`, `--pow-bits 16`, `--price-msats 1000`, `--max-jobs`, `--poll-ms 250` |
 | `bitos-ai worker` | Join a LAN (`mDNS`) or Internet (`Nostr`) compute cluster with idle-guard pause/drain, capability heartbeats, and peer discovery | `--role auto\|inference\|trainer\|draft`, `--layers auto\|0..6`, `--cluster-npub <npub>`, `--relays <urls>`, `--lan-mdns`, `--idle-only`, `--max-cpu 50`, `--max-ram 2048`, `--max-temp 70`, `--pause-on-battery`, `--interval-ms 1000`, `--max-cycles` |
 | `bitos-ai agent` | Run AI Agent runtime with tool/function calling & memory | `--model <path>`, `--tokenizer <file>`, `--tools <list>`, `--mode local\|remote\|nostr`, `--relays <urls>`, `--task`, `--workspace`, `--memory` |
+| `bitos-ai hub publish\|search\|pull\|verify` | Publish, search, pull, and SHA-256 verify community models, datasets, tokenizers, and LoRA adapters via Nostr kind `31995` manifests + Blossom (HTTP or HTTPS) | `publish`: `--relays`, `--blossom`, `--nsec`, `--kind model\|lora_adapter\|dataset\|tokenizer`, `--id`, `--version`, `--license`, `--provenance`, `--languages`, `--tags`, `--file <path>` (repeatable), `--manifest <out.json>`; `search`: `--relays`, `--kind`, `--id`, `--language`, `--license`, `--sha256`, `--tag`, `--json`; `pull`: `--relays`, `--blossom`, `--id-or-hash`, `--output <dir>`, `--manifest`; `verify`: `--relays`, `--blossom`, `--id-or-hash`, `--manifest` |
 
 ---
 
@@ -115,3 +116,6 @@ Request bodies accept an optional `now_ms` logical timestamp on mutation endpoin
 4. **Hybrid Edge + Cloud/Nostr Mode:** Local `Nano` draft model on Raspberry Pi/laptop paired with a remote target model via speculative decoding.
 5. **Distributed Cluster Mode:** Multi-device LAN (`mDNS`) or Internet (`Nostr + QUIC iroh + Blossom`) clusters for Pipeline Parallelism, DiLoCo training, and volunteer idle-compute pools.
 6. **AI Agent Mode:** `bitos-ai agent` runs autonomous multi-step tool workflows on top of local or decentralized models.
+7. **Model & Dataset Hub Mode:** `bitos-ai hub` publishes artifact files to Blossom (`http://` or `https://` with rustls/webpki roots), indexes signed kind `31995` manifests on Nostr relays, and searches, pulls, and SHA-256-verifies community models, datasets, tokenizers, and LoRA adapters by ID, `id@version`, or file hash. Pull validates manifest filenames as single safe path components before writing anything.
+
+> **HTTPS endpoints:** Remote HTTP client modes (`chat --mode remote`, `agent --mode remote`), the Rust SDK `ServerClient`, and `HttpBlossomTransport` accept both `http://` and `https://` URLs (TLS 1.2/1.3 via rustls + webpki roots). The SDK and Blossom transport also expose `with_tls_root_cert(...)` for private/self-hosted CAs.

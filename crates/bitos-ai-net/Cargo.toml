@@ -7,7 +7,14 @@ repository.workspace = true
 
 [features]
 default = ["nostr", "nostr-ws", "lan-mdns", "idle-guard"]
-nostr = ["dep:serde", "dep:serde_json", "dep:sha2", "dep:tokio"]
+nostr = [
+    "dep:serde",
+    "dep:serde_json",
+    "dep:sha2",
+    "dep:tokio",
+    "dep:rustls",
+    "dep:webpki-roots",
+]
 nostr-ws = ["nostr", "dep:tungstenite"]
 nostr-payments = ["nostr"]
 p2p-quic = []
@@ -27,6 +34,8 @@ serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 tokio = { workspace = true, optional = true }
 tungstenite = { version = "0.29", features = ["handshake", "rustls-tls-webpki-roots"], optional = true }
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }
+webpki-roots = { version = "0.26", optional = true }
 
 [lints]
 workspace = true

@@ -361,6 +361,7 @@ impl AppConfig {
             Commands::Agent(args) => self.apply_agent(args, matches),
             Commands::Info
             | Commands::Tokenizer { .. }
+            | Commands::Hub { .. }
             | Commands::Eval(_)
             | Commands::Quantize(_)
             | Commands::Data { .. } => Ok(()),

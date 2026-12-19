@@ -1,12 +1,16 @@
 //! Synchronous HTTP/1.1 backend client for the `BitOS` `OpenAI` compatible API (T-11.4).
 //!
 //! Uses only `std::net::TcpStream` (no external HTTP client dependency) and speaks
-//! plain `http://` with optional base-path prefixes, JSON responses, and SSE streaming.
+//! `http://` or `https://` (rustls with `WebPKI` roots) with optional base-path prefixes,
+//! JSON responses, and SSE streaming.
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
+use std::sync::Arc;
 use std::time::Duration;
 
+use rustls::pki_types::{CertificateDer, ServerName};
+use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use serde_json::{Map, Value, json};
 
 use crate::error::{SdkError, SdkResult};
@@ -27,14 +31,64 @@ pub struct ServerClient {
     base_url: String,
     api_key: Option<String>,
     default_model: Option<String>,
+    tls_roots: Vec<Vec<u8>>,
 }
 
-/// Parsed components of an `http://` base URL.
+/// Transport scheme for a parsed endpoint.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Scheme {
+    Http,
+    Https,
+}
+
+impl Scheme {
+    /// Default TCP port for this scheme.
+    const fn default_port(self) -> u16 {
+        match self {
+            Self::Http => 80,
+            Self::Https => 443,
+        }
+    }
+}
+
+/// Parsed components of an `http://` or `https://` base URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct ParsedEndpoint {
+    scheme: Scheme,
     host: String,
     port: u16,
     base_path: String,
+}
+
+/// Transport stream that reads and writes either plain TCP or TLS.
+enum HttpStream {
+    Plain(TcpStream),
+    Tls(Box<StreamOwned<ClientConnection, TcpStream>>),
+}
+
+impl Read for HttpStream {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.read(buf),
+            Self::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for HttpStream {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        match self {
+            Self::Plain(stream) => stream.write(buf),
+            Self::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        match self {
+            Self::Plain(stream) => stream.flush(),
+            Self::Tls(stream) => stream.flush(),
+        }
+    }
 }
 
 /// Parsed HTTP response head.
@@ -55,14 +109,15 @@ struct HttpResponse {
 }
 
 impl ServerClient {
-    /// Create a client targeting `base_url` (for example `http://127.0.0.1:8080`).
+    /// Create a client targeting `base_url` (for example `http://127.0.0.1:8080` or
+    /// `https://api.example.com`).
     ///
     /// Trailing slashes are trimmed. URL validation happens when a request is made.
     #[must_use]
     pub fn new(base_url: impl Into<String>) -> Self {
         let raw = base_url.into();
         let trimmed = raw.trim();
-        let normalized = if trimmed.len() > "http://".len() {
+        let normalized = if trimmed.len() > "https://".len() {
             trimmed.trim_end_matches('/').to_owned()
         } else {
             trimmed.to_owned()
@@ -71,7 +126,19 @@ impl ServerClient {
             base_url: normalized,
             api_key: None,
             default_model: None,
+            tls_roots: Vec::new(),
         }
+    }
+
+    /// Add a DER-encoded root certificate trusted for `https://` endpoints.
+    ///
+    /// May be called more than once to trust additional roots (for example a private CA).
+    /// Certificate bytes are validated when an `https://` connection is established; invalid
+    /// certificate data causes the request to fail with a typed [`SdkError`].
+    #[must_use]
+    pub fn with_tls_root_cert(mut self, cert_der: impl Into<Vec<u8>>) -> Self {
+        self.tls_roots.push(cert_der.into());
+        self
     }
 
     /// Attach a Bearer API key sent as `Authorization: Bearer <key>`.
@@ -134,7 +201,7 @@ impl ServerClient {
 
         let full_path = format!("{}{}", endpoint.base_path, path);
         let host_header = host_header(&endpoint);
-        let mut stream = connect(&endpoint)?;
+        let mut stream = connect(&endpoint, &self.tls_roots)?;
         write_request(
             &mut stream,
             &host_header,
@@ -294,7 +361,7 @@ fn insert_sampling(payload: &mut Map<String, Value>, config: &SamplingConfig, st
     }
 }
 
-/// Parse and validate an `http://host[:port][/base_path]` URL.
+/// Parse and validate an `http(s)://host[:port][/base_path]` URL.
 fn parse_base_url(raw: &str) -> SdkResult<ParsedEndpoint> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -308,17 +375,16 @@ fn parse_base_url(raw: &str) -> SdkResult<ParsedEndpoint> {
         ));
     }
     let lower = trimmed.to_ascii_lowercase();
-    if lower.starts_with("https://") {
+    let (scheme, prefix_len) = if lower.starts_with("https://") {
+        (Scheme::Https, "https://".len())
+    } else if lower.starts_with("http://") {
+        (Scheme::Http, "http://".len())
+    } else {
         return Err(SdkError::InvalidInput(
-            "https URLs are not supported; use http://".to_owned(),
+            "base URL must start with http:// or https://".to_owned(),
         ));
-    }
-    if !lower.starts_with("http://") {
-        return Err(SdkError::InvalidInput(
-            "base URL must start with http://".to_owned(),
-        ));
-    }
-    let rest = &trimmed["http://".len()..];
+    };
+    let rest = &trimmed[prefix_len..];
     if rest.is_empty() {
         return Err(SdkError::InvalidInput(
             "base URL is missing a host".to_owned(),
@@ -345,7 +411,7 @@ fn parse_base_url(raw: &str) -> SdkResult<ParsedEndpoint> {
         ));
     }
 
-    let (host, port) = parse_authority(authority)?;
+    let (host, port) = parse_authority(authority, scheme)?;
     if host.is_empty() {
         return Err(SdkError::InvalidInput(
             "base URL is missing a host".to_owned(),
@@ -359,6 +425,7 @@ fn parse_base_url(raw: &str) -> SdkResult<ParsedEndpoint> {
 
     let base_path = path.trim_end_matches('/').to_owned();
     Ok(ParsedEndpoint {
+        scheme,
         host,
         port,
         base_path,
@@ -366,7 +433,7 @@ fn parse_base_url(raw: &str) -> SdkResult<ParsedEndpoint> {
 }
 
 /// Split an authority into host and port, supporting bracketed IPv6 literals.
-fn parse_authority(authority: &str) -> SdkResult<(String, u16)> {
+fn parse_authority(authority: &str, scheme: Scheme) -> SdkResult<(String, u16)> {
     if let Some(after_open) = authority.strip_prefix('[') {
         let close = after_open.find(']').ok_or_else(|| {
             SdkError::InvalidInput("unterminated IPv6 host in base URL".to_owned())
@@ -374,7 +441,7 @@ fn parse_authority(authority: &str) -> SdkResult<(String, u16)> {
         let host = &after_open[..close];
         let tail = &after_open[close + 1..];
         let port = if tail.is_empty() {
-            80
+            scheme.default_port()
         } else if let Some(port_str) = tail.strip_prefix(':') {
             parse_port(port_str)?
         } else {
@@ -399,7 +466,7 @@ fn parse_authority(authority: &str) -> SdkResult<(String, u16)> {
             }
             Ok((host.to_owned(), parse_port(port_str)?))
         }
-        None => Ok((authority.to_owned(), 80)),
+        None => Ok((authority.to_owned(), scheme.default_port())),
     }
 }
 
@@ -428,15 +495,79 @@ fn host_header(endpoint: &ParsedEndpoint) -> String {
     } else {
         endpoint.host.clone()
     };
-    if endpoint.port == 80 {
+    if endpoint.port == endpoint.scheme.default_port() {
         host
     } else {
         format!("{host}:{}", endpoint.port)
     }
 }
 
+/// Open a plain or TLS transport connection for an endpoint.
+fn connect(endpoint: &ParsedEndpoint, tls_roots: &[Vec<u8>]) -> SdkResult<HttpStream> {
+    let stream = connect_tcp(endpoint)?;
+    match endpoint.scheme {
+        Scheme::Http => Ok(HttpStream::Plain(stream)),
+        Scheme::Https => connect_tls(endpoint, stream, tls_roots),
+    }
+}
+
+/// Build the ring-backed TLS crypto provider used by the SDK and tests.
+///
+/// rustls 0.23.48 deprecates the ring default provider because it lacks post-quantum key
+/// exchange; ring is the provider this crate is built against (aws-lc-rs is disabled).
+#[allow(deprecated)]
+fn tls_crypto_provider() -> Arc<rustls::crypto::CryptoProvider> {
+    Arc::new(rustls::crypto::ring::default_provider())
+}
+
+/// Establish a TLS session over an already-connected TCP stream.
+fn connect_tls(
+    endpoint: &ParsedEndpoint,
+    mut stream: TcpStream,
+    tls_roots: &[Vec<u8>],
+) -> SdkResult<HttpStream> {
+    let mut root_store = RootCertStore {
+        roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
+    };
+    for (index, der) in tls_roots.iter().enumerate() {
+        let cert = CertificateDer::from(der.clone());
+        root_store.add(cert).map_err(|err| {
+            SdkError::Transport(format!(
+                "invalid custom TLS root certificate #{}: {err}",
+                index + 1
+            ))
+        })?;
+    }
+
+    let provider = tls_crypto_provider();
+    let config = ClientConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .map_err(|err| SdkError::Transport(format!("failed to configure TLS versions: {err}")))?
+        .with_root_certificates(root_store)
+        .with_no_client_auth();
+    let server_name = ServerName::try_from(endpoint.host.clone()).map_err(|err| {
+        SdkError::Transport(format!(
+            "invalid TLS server name '{}': {err}",
+            endpoint.host
+        ))
+    })?;
+    let mut connection = ClientConnection::new(Arc::new(config), server_name)
+        .map_err(|err| SdkError::Transport(format!("failed to create TLS connection: {err}")))?;
+    while connection.is_handshaking() {
+        connection.complete_io(&mut stream).map_err(|err| {
+            SdkError::Transport(format!(
+                "TLS handshake with {}:{} failed: {err}",
+                endpoint.host, endpoint.port
+            ))
+        })?;
+    }
+    Ok(HttpStream::Tls(Box::new(StreamOwned::new(
+        connection, stream,
+    ))))
+}
+
 /// Open a TCP connection with a bounded connect timeout.
-fn connect(endpoint: &ParsedEndpoint) -> SdkResult<TcpStream> {
+fn connect_tcp(endpoint: &ParsedEndpoint) -> SdkResult<TcpStream> {
     let addrs = (endpoint.host.as_str(), endpoint.port)
         .to_socket_addrs()
         .map_err(|err| {
@@ -476,7 +607,7 @@ fn connect(endpoint: &ParsedEndpoint) -> SdkResult<TcpStream> {
 /// Serialize and write an HTTP/1.1 request.
 #[allow(clippy::too_many_arguments)]
 fn write_request(
-    stream: &mut TcpStream,
+    stream: &mut HttpStream,
     host_header: &str,
     method: &str,
     full_path: &str,
@@ -516,7 +647,7 @@ fn write_request(
 }
 
 /// Read an HTTP/1.1 response, honouring chunked encoding and `Content-Length`.
-fn read_response(stream: &mut TcpStream) -> SdkResult<HttpResponse> {
+fn read_response(stream: &mut HttpStream) -> SdkResult<HttpResponse> {
     let mut buf = Vec::with_capacity(8192);
     let mut tmp = [0_u8; 8192];
     let mut head: Option<HeadInfo> = None;
@@ -947,11 +1078,19 @@ mod tests {
     use std::cell::RefCell;
     use std::net::TcpListener;
     use std::rc::Rc;
-    use std::sync::mpsc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread;
+
+    use rustls::pki_types::{PrivateKeyDer, PrivatePkcs8KeyDer};
+    use rustls::{ServerConfig, ServerConnection};
 
     use super::*;
     use crate::error::SdkError;
+
+    const CA_CERT_DER: &[u8] = include_bytes!("../tests/fixtures/ca_cert.der");
+    const SERVER_CERT_DER: &[u8] = include_bytes!("../tests/fixtures/server_cert.der");
+    const SERVER_KEY_DER: &[u8] = include_bytes!("../tests/fixtures/server_key_pkcs8.der");
 
     /// Captured HTTP request recorded by [`MockServer`].
     #[derive(Debug)]
@@ -1052,6 +1191,211 @@ mod tests {
             }
             self.captured.recv().unwrap()
         }
+    }
+
+    /// Multi-connection HTTPS mock server for TLS tests.
+    struct HttpsMockServer {
+        port: u16,
+        shutdown: Arc<AtomicBool>,
+        captured: mpsc::Receiver<CapturedRequest>,
+        accept_handle: Option<thread::JoinHandle<()>>,
+        connection_handles: Arc<Mutex<Vec<thread::JoinHandle<()>>>>,
+    }
+
+    impl HttpsMockServer {
+        fn start() -> Self {
+            let provider = tls_crypto_provider();
+            let config = ServerConfig::builder_with_provider(provider)
+                .with_safe_default_protocol_versions()
+                .unwrap()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![
+                        CertificateDer::from(SERVER_CERT_DER.to_vec()),
+                        CertificateDer::from(CA_CERT_DER.to_vec()),
+                    ],
+                    PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(SERVER_KEY_DER.to_vec())),
+                )
+                .unwrap();
+            let config = Arc::new(config);
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            listener.set_nonblocking(true).unwrap();
+            let port = listener.local_addr().unwrap().port();
+            let shutdown = Arc::new(AtomicBool::new(false));
+            let (tx, rx) = mpsc::channel();
+            let connection_handles = Arc::new(Mutex::new(Vec::new()));
+            let loop_shutdown = Arc::clone(&shutdown);
+            let loop_handles = Arc::clone(&connection_handles);
+            let accept_handle = thread::spawn(move || {
+                while !loop_shutdown.load(Ordering::SeqCst) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let config = Arc::clone(&config);
+                            let tx = tx.clone();
+                            let handle = thread::spawn(move || {
+                                handle_https_connection(stream, config, &tx);
+                            });
+                            if let Ok(mut handles) = loop_handles.lock() {
+                                handles.push(handle);
+                            }
+                        }
+                        Err(err) if err.kind() == ErrorKind::WouldBlock => {
+                            thread::sleep(Duration::from_millis(5));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            });
+            Self {
+                port,
+                shutdown,
+                captured: rx,
+                accept_handle: Some(accept_handle),
+                connection_handles,
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("https://localhost:{}", self.port)
+        }
+
+        fn next_request(&self) -> CapturedRequest {
+            self.captured.recv_timeout(Duration::from_secs(10)).unwrap()
+        }
+    }
+
+    impl Drop for HttpsMockServer {
+        fn drop(&mut self) {
+            self.shutdown.store(true, Ordering::SeqCst);
+            if let Some(handle) = self.accept_handle.take() {
+                let _ = handle.join();
+            }
+            let handles = if let Ok(mut guard) = self.connection_handles.lock() {
+                std::mem::take(&mut *guard)
+            } else {
+                Vec::new()
+            };
+            for handle in handles {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    /// Handle one accepted HTTPS connection: read one request and reply, then close.
+    fn handle_https_connection(
+        stream: TcpStream,
+        config: Arc<ServerConfig>,
+        captured: &mpsc::Sender<CapturedRequest>,
+    ) {
+        if stream.set_nonblocking(false).is_err() {
+            return;
+        }
+        let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+        let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+        let Ok(connection) = ServerConnection::new(config) else {
+            return;
+        };
+        let mut tls = StreamOwned::new(connection, stream);
+        let mut buf = Vec::new();
+        let mut tmp = [0_u8; 2048];
+        let header_end = loop {
+            match tls.read(&mut tmp) {
+                Ok(0) | Err(_) => return,
+                Ok(n) => {
+                    buf.extend_from_slice(&tmp[..n]);
+                    if let Some(pos) = find_subsequence(&buf, b"\r\n\r\n") {
+                        break pos + 4;
+                    }
+                }
+            }
+        };
+
+        let head_text = String::from_utf8_lossy(&buf[..header_end - 4]).into_owned();
+        let mut lines = head_text.split("\r\n");
+        let request_line = lines.next().unwrap_or_default();
+        let mut parts = request_line.split_whitespace();
+        let method = parts.next().unwrap_or_default().to_owned();
+        let path = parts.next().unwrap_or_default().to_owned();
+        let mut headers = Vec::new();
+        let mut content_length = 0_usize;
+        for line in lines {
+            if line.is_empty() {
+                continue;
+            }
+            if let Some((name, value)) = line.split_once(':') {
+                let name = name.trim().to_owned();
+                let value = value.trim().to_owned();
+                if name.eq_ignore_ascii_case("content-length") {
+                    content_length = value.parse().unwrap_or(0);
+                }
+                headers.push((name, value));
+            }
+        }
+        while buf.len() < header_end + content_length {
+            match tls.read(&mut tmp) {
+                Ok(0) | Err(_) => break,
+                Ok(n) => buf.extend_from_slice(&tmp[..n]),
+            }
+        }
+        let end = (header_end + content_length).min(buf.len());
+        let body = buf[header_end..end].to_vec();
+
+        let (content_type, payload) = https_response(&path, &body);
+        let _ = captured.send(CapturedRequest {
+            method,
+            path,
+            headers,
+            body,
+        });
+        let head = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        let mut response = head.into_bytes();
+        response.extend_from_slice(payload.as_bytes());
+        if tls.write_all(&response).is_ok() {
+            let _ = tls.flush();
+        }
+        tls.conn.send_close_notify();
+        let _ = tls.flush();
+    }
+
+    /// Choose an `OpenAI`-compatible HTTPS response for a request path and body.
+    fn https_response(path: &str, body: &[u8]) -> (&'static str, String) {
+        let streaming = serde_json::from_slice::<Value>(body)
+            .ok()
+            .and_then(|value| value.get("stream").and_then(Value::as_bool))
+            .unwrap_or(false);
+        if path == "/v1/models" {
+            return (
+                "application/json",
+                r#"{"object":"list","data":[{"id":"tls-model","object":"model","created":1,"owned_by":"bitos-ai"}]}"#.to_owned(),
+            );
+        }
+        if streaming {
+            return ("text/event-stream", tls_sse_body());
+        }
+        (
+            "application/json",
+            r#"{"id":"chatcmpl-tls","object":"chat.completion","created":1,"model":"tls-model","choices":[{"index":0,"message":{"role":"assistant","content":"secure hello"},"finish_reason":"stop"}],"usage":{"prompt_tokens":4,"completion_tokens":2,"total_tokens":6}}"#.to_owned(),
+        )
+    }
+
+    /// Build an SSE chat completion stream body for TLS tests.
+    fn tls_sse_body() -> String {
+        let chunks = [
+            r#"{"id":"s1","object":"chat.completion.chunk","created":1,"model":"tls-model","choices":[{"index":0,"delta":{"content":"TLS "},"finish_reason":null}]}"#,
+            r#"{"id":"s1","object":"chat.completion.chunk","created":1,"model":"tls-model","choices":[{"index":0,"delta":{"content":"stream"},"finish_reason":null}]}"#,
+            r#"{"id":"s1","object":"chat.completion.chunk","created":1,"model":"tls-model","choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#,
+        ];
+        let mut body = String::new();
+        for chunk in chunks {
+            body.push_str("data: ");
+            body.push_str(chunk);
+            body.push_str("\n\n");
+        }
+        body.push_str("data: [DONE]\n\n");
+        body
     }
 
     fn json_response(status: u16, body: &str) -> Vec<u8> {
@@ -1316,11 +1660,12 @@ mod tests {
     #[test]
     fn invalid_base_urls_are_rejected() {
         for url in [
-            "https://127.0.0.1:8080",
             "",
             "   ",
             "http://",
+            "https://",
             "http:///path",
+            "https:///path",
             "http://:8080",
             "http://user:pass@127.0.0.1:8080",
             "http://user@127.0.0.1",
@@ -1331,6 +1676,7 @@ mod tests {
             "http://127.0.0.1:80/path#frag",
             "http://127.0.0.1:80/\r\nX: y",
             "ftp://127.0.0.1",
+            "https://user@localhost",
         ] {
             let mut client = ServerClient::new(url);
             let err = client.health().unwrap_err();
@@ -1357,21 +1703,136 @@ mod tests {
     }
 
     #[test]
+    fn https_models_chat_and_stream_work_with_custom_root() {
+        let server = HttpsMockServer::start();
+        let host = format!("localhost:{}", server.port);
+        let mut client = crate::Client::from(
+            ServerClient::new(server.base_url())
+                .with_tls_root_cert(CA_CERT_DER.to_vec())
+                .with_api_key("test-key")
+                .with_model("tls-model"),
+        );
+
+        let models = client.models().unwrap();
+        assert_eq!(models, vec!["tls-model".to_owned()]);
+        let request = server.next_request();
+        assert_eq!(request.method, "GET");
+        assert_eq!(request.path, "/v1/models");
+        assert_eq!(request.header("host"), Some(host.as_str()));
+        assert_eq!(request.header("authorization"), Some("Bearer test-key"));
+
+        let reply = client.chat("hello over tls", 7).unwrap();
+        assert_eq!(reply.text, "secure hello");
+        assert_eq!(reply.model, "tls-model");
+        assert_eq!(reply.prompt_tokens, 4);
+        assert_eq!(reply.completion_tokens, 2);
+        assert_eq!(reply.finish_reason, "stop");
+        let request = server.next_request();
+        assert_eq!(request.method, "POST");
+        assert_eq!(request.path, "/v1/chat/completions");
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["model"], "tls-model");
+        assert_eq!(body["messages"][0]["role"], "user");
+        assert_eq!(body["messages"][0]["content"], "hello over tls");
+        assert_eq!(body["max_tokens"], 7);
+        assert_eq!(body["stream"], false);
+
+        let mut deltas = Vec::new();
+        let reply = client
+            .stream_chat(
+                &[ChatMessage::user("stream please")],
+                &SamplingConfig::default(),
+                &mut |delta| {
+                    deltas.push(delta.to_owned());
+                    Ok(())
+                },
+            )
+            .unwrap();
+        assert_eq!(deltas, vec!["TLS ".to_owned(), "stream".to_owned()]);
+        assert_eq!(reply.text, "TLS stream");
+        assert_eq!(reply.model, "tls-model");
+        assert_eq!(reply.finish_reason, "stop");
+        let request = server.next_request();
+        assert_eq!(request.path, "/v1/chat/completions");
+        assert_eq!(request.header("accept"), Some("text/event-stream"));
+        let body: Value = serde_json::from_slice(&request.body).unwrap();
+        assert_eq!(body["stream"], true);
+        assert_eq!(body["messages"][0]["content"], "stream please");
+    }
+
+    #[test]
+    fn https_without_trusted_ca_fails_certificate_verification() {
+        let server = HttpsMockServer::start();
+        let mut client = ServerClient::new(server.base_url());
+        let err = client.list_models().unwrap_err();
+        match err {
+            SdkError::Transport(message) => {
+                assert!(message.contains("TLS handshake"), "message was: {message}");
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn https_with_invalid_custom_root_fails() {
+        let server = HttpsMockServer::start();
+        let mut client =
+            ServerClient::new(server.base_url()).with_tls_root_cert(b"not-a-certificate".to_vec());
+        let err = client.list_models().unwrap_err();
+        match err {
+            SdkError::Transport(message) => {
+                assert!(
+                    message.contains("invalid custom TLS root certificate"),
+                    "message was: {message}"
+                );
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    #[test]
     fn parse_base_url_handles_ports_paths_and_ipv6() {
         let parsed = parse_base_url("http://example.com/proxy/v1/").unwrap();
         assert_eq!(
             parsed,
             ParsedEndpoint {
+                scheme: Scheme::Http,
                 host: "example.com".to_owned(),
                 port: 80,
                 base_path: "/proxy/v1".to_owned(),
             }
         );
+        assert_eq!(host_header(&parsed), "example.com");
+
+        let parsed = parse_base_url("https://example.com/proxy/v1/").unwrap();
+        assert_eq!(
+            parsed,
+            ParsedEndpoint {
+                scheme: Scheme::Https,
+                host: "example.com".to_owned(),
+                port: 443,
+                base_path: "/proxy/v1".to_owned(),
+            }
+        );
+        assert_eq!(host_header(&parsed), "example.com");
+
+        let parsed = parse_base_url("https://api.example.com:8443/base/").unwrap();
+        assert_eq!(
+            parsed,
+            ParsedEndpoint {
+                scheme: Scheme::Https,
+                host: "api.example.com".to_owned(),
+                port: 8443,
+                base_path: "/base".to_owned(),
+            }
+        );
+        assert_eq!(host_header(&parsed), "api.example.com:8443");
 
         let parsed = parse_base_url("http://127.0.0.1:8080/").unwrap();
         assert_eq!(
             parsed,
             ParsedEndpoint {
+                scheme: Scheme::Http,
                 host: "127.0.0.1".to_owned(),
                 port: 8080,
                 base_path: String::new(),
@@ -1382,8 +1843,20 @@ mod tests {
         assert_eq!(
             parsed,
             ParsedEndpoint {
+                scheme: Scheme::Http,
                 host: "::1".to_owned(),
                 port: 9000,
+                base_path: "/base".to_owned(),
+            }
+        );
+
+        let parsed = parse_base_url("https://[::1]/base/").unwrap();
+        assert_eq!(
+            parsed,
+            ParsedEndpoint {
+                scheme: Scheme::Https,
+                host: "::1".to_owned(),
+                port: 443,
                 base_path: "/base".to_owned(),
             }
         );

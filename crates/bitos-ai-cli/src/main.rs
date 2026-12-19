@@ -4,6 +4,7 @@ mod agent;
 mod chat;
 mod cli;
 mod cmd_data;
+mod cmd_hub;
 mod cmd_nostr;
 mod cmd_quantize;
 mod cmd_train;
@@ -18,7 +19,7 @@ use bitos_ai_model::ModelConfig;
 use bitos_ai_tokenizer::{BpeTrainer, BpeTrainerConfig, Tokenizer};
 use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
 
-use crate::cli::{Cli, Commands, DataAction, NostrAction, TokenizerAction};
+use crate::cli::{Cli, Commands, DataAction, HubAction, NostrAction, TokenizerAction};
 
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
@@ -433,6 +434,12 @@ fn main() -> Result<()> {
                 *max_jobs,
                 *poll_interval_ms,
             )?,
+        },
+        Commands::Hub { action } => match action {
+            HubAction::Publish(args) => cmd_hub::run_hub_publish(args)?,
+            HubAction::Search(args) => cmd_hub::run_hub_search(args)?,
+            HubAction::Pull(args) => cmd_hub::run_hub_pull(args)?,
+            HubAction::Verify(args) => cmd_hub::run_hub_verify(args)?,
         },
         Commands::Worker(args) => cmd_worker::run_worker(args)?,
         Commands::Agent(args) => agent::run_agent(args)?,

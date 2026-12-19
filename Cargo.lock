@@ -309,12 +309,14 @@ dependencies = [
  "bitos-ai-model",
  "bitos-ai-tokenizer",
  "bitos-ai-train",
+ "rustls",
  "serde",
  "serde_json",
  "sha2",
  "thiserror 2.0.21",
  "tokio",
  "tungstenite",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -333,9 +335,11 @@ dependencies = [
  "bitos-ai-model",
  "bitos-ai-net",
  "bitos-ai-tokenizer",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 2.0.21",
+ "webpki-roots 0.26.11",
 ]
 
 [[package]]
@@ -1554,6 +1558,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
 dependencies = [
  "once_cell",
+ "ring",
  "rustls-pki-types",
  "rustls-webpki",
  "subtle",

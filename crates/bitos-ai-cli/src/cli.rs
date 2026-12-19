@@ -54,6 +54,11 @@ pub enum Commands {
         #[command(subcommand)]
         action: NostrAction,
     },
+    /// Publish, search, pull, or verify community models and datasets on the Hub.
+    Hub {
+        #[command(subcommand)]
+        action: HubAction,
+    },
     /// Join a LAN (`mDNS`) or Internet (`QUIC`/`Nostr`) compute cluster.
     Worker(WorkerArgs),
     /// Run AI Agent runtime with tool/function calling and memory.
@@ -243,6 +248,141 @@ pub enum NostrAction {
     },
 }
 
+/// Hub subcommands for the decentralized Model & Dataset Hub (`T-11.1`).
+#[derive(Debug, Subcommand)]
+pub enum HubAction {
+    /// Publish files to Blossom and advertise the artifact manifest on Nostr relays.
+    #[command(disable_version_flag = true)]
+    Publish(HubPublishArgs),
+    /// Search Hub artifact manifests indexed on Nostr relays.
+    Search(HubSearchArgs),
+    /// Pull and verify all files of a Hub artifact into an output directory.
+    Pull(HubPullArgs),
+    /// Verify a Hub artifact's file SHA-256 hashes without writing artifact files.
+    Verify(HubVerifyArgs),
+}
+
+/// Artifact category accepted by Hub commands.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum HubKindArg {
+    /// Base model weights.
+    Model,
+    /// Low-rank LoRA adapter.
+    #[value(name = "lora_adapter")]
+    LoraAdapter,
+    /// Dataset shards or corpus files.
+    Dataset,
+    /// Tokenizer files.
+    Tokenizer,
+}
+
+/// Arguments for `bitos-ai hub publish`.
+#[derive(Debug, Args)]
+pub struct HubPublishArgs {
+    /// Comma-separated Nostr relay URLs used to publish the manifest.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Blossom HTTP blob server URL (for example `http://127.0.0.1:3000`).
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    pub blossom: String,
+    /// NIP-19 `nsec1...` publisher secret key (never logged).
+    #[arg(long, env = "BITOS_AI_NOSTR_NSEC")]
+    pub nsec: Option<String>,
+    /// Artifact kind.
+    #[arg(long, value_enum)]
+    pub kind: HubKindArg,
+    /// Artifact identifier (for example `bitos/nano-en-th-lo`).
+    #[arg(long)]
+    pub id: String,
+    /// Artifact version string (for example `1.0.0`).
+    #[arg(long = "version", value_name = "VERSION")]
+    pub version: String,
+    /// License identifier or statement (ADR-006).
+    #[arg(long)]
+    pub license: String,
+    /// Provenance or source description (ADR-006).
+    #[arg(long)]
+    pub provenance: String,
+    /// Comma-separated language codes (for example `en,th,lo`).
+    #[arg(long, default_value = "")]
+    pub languages: String,
+    /// Comma-separated tags (for example `q4_0,edge`).
+    #[arg(long, default_value = "")]
+    pub tags: String,
+    /// File to upload to Blossom and reference in the manifest (repeatable).
+    #[arg(long = "file", required = true, value_name = "PATH")]
+    pub files: Vec<PathBuf>,
+    /// Optional path to write the published manifest JSON.
+    #[arg(long, value_name = "PATH")]
+    pub manifest: Option<PathBuf>,
+}
+
+/// Arguments for `bitos-ai hub search`.
+#[derive(Debug, Args)]
+pub struct HubSearchArgs {
+    /// Comma-separated Nostr relay URLs to query.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Filter by artifact kind.
+    #[arg(long, value_enum)]
+    pub kind: Option<HubKindArg>,
+    /// Filter by artifact ID substring (case-insensitive).
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Filter by supported language code.
+    #[arg(long)]
+    pub language: Option<String>,
+    /// Filter by license identifier.
+    #[arg(long)]
+    pub license: Option<String>,
+    /// Filter by exact file SHA-256 hash.
+    #[arg(long)]
+    pub sha256: Option<String>,
+    /// Filter by tag.
+    #[arg(long)]
+    pub tag: Option<String>,
+    /// Print matching manifests as a pretty JSON array.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai hub pull`.
+#[derive(Debug, Args)]
+pub struct HubPullArgs {
+    /// Comma-separated Nostr relay URLs to query for manifests.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Blossom HTTP blob server URL used to download artifact files.
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    pub blossom: String,
+    /// Artifact ID, `id@version`, or any file SHA-256 hash.
+    #[arg(long = "id-or-hash", value_name = "TARGET")]
+    pub id_or_hash: String,
+    /// Output directory for downloaded artifact files.
+    #[arg(long, value_name = "DIR")]
+    pub output: PathBuf,
+    /// Optional path to write the pulled manifest JSON.
+    #[arg(long, value_name = "PATH")]
+    pub manifest: Option<PathBuf>,
+}
+
+/// Arguments for `bitos-ai hub verify`.
+#[derive(Debug, Args)]
+pub struct HubVerifyArgs {
+    /// Comma-separated Nostr relay URLs to query for manifests.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
+    pub relays: String,
+    /// Blossom HTTP blob server URL used to download artifact files for verification.
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER")]
+    pub blossom: String,
+    /// Artifact ID, `id@version`, or any file SHA-256 hash.
+    #[arg(long = "id-or-hash", value_name = "TARGET")]
+    pub id_or_hash: String,
+    /// Optional path to write the verified manifest JSON.
+    #[arg(long, value_name = "PATH")]
+    pub manifest: Option<PathBuf>,
+}
+
 #[derive(Debug, Args)]
 pub struct WorkerArgs {
     #[arg(long, env = "BITOS_AI_WORKER_ROLE", default_value = "auto")]
@@ -366,5 +506,151 @@ mod tests {
         assert!(
             matches!(worker.command, Commands::Worker(ref w) if w.idle_only && w.max_cpu == 50 && w.max_temp == 70)
         );
+    }
+
+    #[test]
+    fn parses_hub_subcommands_and_kind_values() {
+        let publish = Cli::try_parse_from([
+            "bitos-ai",
+            "hub",
+            "publish",
+            "--relays",
+            "ws://127.0.0.1:1",
+            "--blossom",
+            "http://127.0.0.1:2",
+            "--kind",
+            "model",
+            "--id",
+            "x",
+            "--version",
+            "1",
+            "--license",
+            "MIT",
+            "--provenance",
+            "src",
+            "--file",
+            "a.safetensors",
+        ])
+        .unwrap();
+        assert!(matches!(
+            publish.command,
+            Commands::Hub {
+                action: HubAction::Publish(ref p)
+            } if p.relays == "ws://127.0.0.1:1"
+                && p.blossom == "http://127.0.0.1:2"
+                && p.kind == HubKindArg::Model
+                && p.id == "x"
+                && p.version == "1"
+                && p.license == "MIT"
+                && p.provenance == "src"
+                && p.files == vec![PathBuf::from("a.safetensors")]
+                && p.languages.is_empty()
+                && p.tags.is_empty()
+                && p.manifest.is_none()
+        ));
+
+        let lora = Cli::try_parse_from([
+            "bitos-ai",
+            "hub",
+            "publish",
+            "--relays",
+            "ws://127.0.0.1:1",
+            "--blossom",
+            "http://127.0.0.1:2",
+            "--kind",
+            "lora_adapter",
+            "--id",
+            "x",
+            "--version",
+            "1",
+            "--license",
+            "MIT",
+            "--provenance",
+            "src",
+            "--file",
+            "a.bin",
+            "--file",
+            "b.bin",
+            "--languages",
+            "en,th",
+            "--tags",
+            "edge",
+            "--manifest",
+            "m.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            lora.command,
+            Commands::Hub {
+                action: HubAction::Publish(ref p)
+            } if p.kind == HubKindArg::LoraAdapter
+                && p.files.len() == 2
+                && p.languages == "en,th"
+                && p.tags == "edge"
+                && p.manifest.as_deref() == Some(std::path::Path::new("m.json"))
+        ));
+    }
+
+    #[test]
+    fn parses_hub_search_pull_and_verify_subcommands() {
+        let search = Cli::try_parse_from([
+            "bitos-ai",
+            "hub",
+            "search",
+            "--relays",
+            "ws://127.0.0.1:1",
+            "--json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            search.command,
+            Commands::Hub {
+                action: HubAction::Search(ref s)
+            } if s.relays == "ws://127.0.0.1:1" && s.json && s.kind.is_none() && s.id.is_none()
+        ));
+
+        let pull = Cli::try_parse_from([
+            "bitos-ai",
+            "hub",
+            "pull",
+            "--relays",
+            "ws://127.0.0.1:1",
+            "--blossom",
+            "http://127.0.0.1:2",
+            "--id-or-hash",
+            "x@1",
+            "--output",
+            "out",
+            "--manifest",
+            "m.json",
+        ])
+        .unwrap();
+        assert!(matches!(
+            pull.command,
+            Commands::Hub {
+                action: HubAction::Pull(ref p)
+            } if p.id_or_hash == "x@1"
+                && p.output.as_path() == std::path::Path::new("out")
+                && p.manifest.as_deref() == Some(std::path::Path::new("m.json"))
+        ));
+
+        let verify = Cli::try_parse_from([
+            "bitos-ai",
+            "hub",
+            "verify",
+            "--relays",
+            "ws://127.0.0.1:1",
+            "--blossom",
+            "http://127.0.0.1:2",
+            "--id-or-hash",
+            "x",
+        ])
+        .unwrap();
+        assert!(matches!(
+            verify.command,
+            Commands::Hub {
+                action: HubAction::Verify(ref v)
+            } if v.id_or_hash == "x" && v.manifest.is_none()
+        ));
     }
 }

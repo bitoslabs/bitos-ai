@@ -13,6 +13,8 @@ bitos-ai-net.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+webpki-roots = "0.26"
 
 [lints]
 workspace = true
