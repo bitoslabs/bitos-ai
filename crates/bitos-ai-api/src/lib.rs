@@ -6,6 +6,8 @@
 pub mod dto;
 pub mod error;
 #[cfg(feature = "http")]
+pub mod marketplace;
+#[cfg(feature = "http")]
 pub mod routes;
 #[cfg(feature = "http")]
 pub mod security;
@@ -14,6 +16,11 @@ pub mod service;
 pub mod ws;
 
 pub use error::{ApiError, ApiResult};
+#[cfg(feature = "http")]
+pub use marketplace::{
+    CancelJobBody, CompleteJobBody, DepositBody, DepositResponse, FailJobBody, JobReceiptBody,
+    JobsResponse, SubmitJobBody, TickBody, TickResponse, WorkersResponse,
+};
 #[cfg(feature = "http")]
 pub use routes::{AppState, build_router, build_router_with_security, serve, serve_with_security};
 #[cfg(feature = "http")]

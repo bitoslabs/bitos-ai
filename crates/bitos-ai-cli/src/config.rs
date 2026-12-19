@@ -1,0 +1,1460 @@
+//! Runtime TOML configuration loading and precedence resolution.
+//!
+//! Mirrors the schema of `configs/default.toml` into typed sections. Missing
+//! sections or fields fall back to the defaults below, while unknown fields are
+//! rejected so configuration typos fail fast.
+//!
+//! CLI flags and `BITOS_AI_*` environment variables always take precedence over
+//! config values. [`AppConfig::apply_defaults`] only fills arguments that were
+//! not explicitly supplied by the user.
+
+use std::path::Path;
+
+use anyhow::{Context, Result, bail, ensure};
+use clap::ArgMatches;
+use clap::parser::ValueSource;
+use serde::Deserialize;
+
+use crate::cli::{
+    AgentArgs, ChatArgs, Cli, Commands, DataAction, NostrAction, PresetArg, ServeArgs, TrainArgs,
+    TrainStageArg, WorkerArgs,
+};
+
+const MAX_RATE_LIMIT_RPM: u32 = 1_000_000;
+
+/// Top-level runtime configuration.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct AppConfig {
+    pub device: DeviceConfig,
+    pub model: ModelConfig,
+    pub lora: LoraConfig,
+    pub data: DataConfig,
+    pub training: TrainingConfig,
+    pub inference: InferenceConfig,
+    pub network: NetworkConfig,
+    pub worker: WorkerConfig,
+}
+
+/// `[device]` compute backend and threading settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DeviceConfig {
+    pub backend: String,
+    pub threads: usize,
+    pub dtype: String,
+}
+
+impl Default for DeviceConfig {
+    fn default() -> Self {
+        Self {
+            backend: "auto".to_owned(),
+            threads: 0,
+            dtype: "f32".to_owned(),
+        }
+    }
+}
+
+/// `[model]` transformer architecture settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ModelConfig {
+    pub preset: String,
+    pub vocab_size: usize,
+    pub d_model: usize,
+    pub n_layers: usize,
+    pub n_heads: usize,
+    pub n_kv_heads: usize,
+    pub max_seq_len: usize,
+    pub rope_theta: f32,
+    pub tie_embeddings: bool,
+}
+
+impl Default for ModelConfig {
+    fn default() -> Self {
+        Self {
+            preset: "nano".to_owned(),
+            vocab_size: 32_000,
+            d_model: 256,
+            n_layers: 6,
+            n_heads: 8,
+            n_kv_heads: 4,
+            max_seq_len: 512,
+            rope_theta: 10_000.0,
+            tie_embeddings: true,
+        }
+    }
+}
+
+/// `[lora]` low-rank adapter settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct LoraConfig {
+    pub enabled: bool,
+    pub rank: usize,
+    pub alpha: f32,
+    pub dropout: f32,
+    pub target_modules: Vec<String>,
+}
+
+impl Default for LoraConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            rank: 16,
+            alpha: 32.0,
+            dropout: 0.05,
+            target_modules: vec![
+                "q_proj".to_owned(),
+                "k_proj".to_owned(),
+                "v_proj".to_owned(),
+                "o_proj".to_owned(),
+            ],
+        }
+    }
+}
+
+/// `[data]` dataset shard and preprocessing settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DataConfig {
+    pub train_shards: String,
+    pub val_shards: String,
+    pub seq_packing: bool,
+    pub shuffle_seed: u64,
+    pub dedup_threshold: f32,
+    pub languages: Vec<String>,
+}
+
+impl Default for DataConfig {
+    fn default() -> Self {
+        Self {
+            train_shards: "data/shards/train".to_owned(),
+            val_shards: "data/shards/val".to_owned(),
+            seq_packing: true,
+            shuffle_seed: 42,
+            dedup_threshold: 0.85,
+            languages: vec!["en".to_owned(), "th".to_owned()],
+        }
+    }
+}
+
+/// `[training]` optimization and checkpointing settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct TrainingConfig {
+    pub stage: String,
+    pub batch_size: usize,
+    pub grad_accum_steps: usize,
+    pub learning_rate: f32,
+    pub min_lr: f32,
+    pub weight_decay: f32,
+    pub grad_clip: f32,
+    pub warmup_steps: usize,
+    pub max_steps: usize,
+    pub save_every_steps: usize,
+    pub eval_every_steps: usize,
+    pub checkpoint_dir: String,
+}
+
+impl Default for TrainingConfig {
+    fn default() -> Self {
+        Self {
+            stage: "pretrain".to_owned(),
+            batch_size: 16,
+            grad_accum_steps: 4,
+            learning_rate: 3e-4,
+            min_lr: 3e-5,
+            weight_decay: 0.01,
+            grad_clip: 1.0,
+            warmup_steps: 200,
+            max_steps: 10_000,
+            save_every_steps: 500,
+            eval_every_steps: 250,
+            checkpoint_dir: "data/checkpoints".to_owned(),
+        }
+    }
+}
+
+/// `[inference]` sampling and quantization settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct InferenceConfig {
+    pub quantization: String,
+    pub temperature: f32,
+    pub top_k: usize,
+    pub top_p: f32,
+    pub min_p: f32,
+    pub repetition_penalty: f32,
+    pub max_new_tokens: usize,
+    pub speculative_draft_model: String,
+}
+
+impl Default for InferenceConfig {
+    fn default() -> Self {
+        Self {
+            quantization: "none".to_owned(),
+            temperature: 0.7,
+            top_k: 40,
+            top_p: 0.9,
+            min_p: 0.05,
+            repetition_penalty: 1.1,
+            max_new_tokens: 256,
+            speculative_draft_model: String::new(),
+        }
+    }
+}
+
+/// `[network]` server, Nostr and P2P settings.
+#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NetworkConfig {
+    pub server: ServerConfig,
+    pub nostr: NostrConfig,
+    pub p2p: P2pConfig,
+}
+
+/// `[network.server]` HTTP/SSE/WebSocket server settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ServerConfig {
+    pub http_bind: String,
+    pub enable_ws: bool,
+    pub enable_nip98_auth: bool,
+    pub rate_limit_rpm: u32,
+    pub max_concurrent_requests: usize,
+}
+
+impl Default for ServerConfig {
+    fn default() -> Self {
+        Self {
+            http_bind: "127.0.0.1:8080".to_owned(),
+            enable_ws: true,
+            enable_nip98_auth: false,
+            rate_limit_rpm: 60,
+            max_concurrent_requests: 16,
+        }
+    }
+}
+
+/// `[network.nostr]` Nostr control-plane and DVM settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct NostrConfig {
+    pub enabled: bool,
+    pub relays: Vec<String>,
+    pub nsec_env: String,
+    pub dvm_kind_request: u32,
+    pub dvm_kind_result: u32,
+    pub dvm_kind_feedback: u32,
+    pub require_nip44_encryption: bool,
+    pub min_pow_bits: u32,
+    pub blossom_servers: Vec<String>,
+    pub wot_enabled: bool,
+}
+
+impl Default for NostrConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            relays: vec![
+                "wss://relay.damus.io".to_owned(),
+                "wss://nos.lol".to_owned(),
+                "wss://relay.nostr.band".to_owned(),
+            ],
+            nsec_env: "BITOS_AI_NOSTR_NSEC".to_owned(),
+            dvm_kind_request: 5050,
+            dvm_kind_result: 6050,
+            dvm_kind_feedback: 7000,
+            require_nip44_encryption: true,
+            min_pow_bits: 0,
+            blossom_servers: Vec::new(),
+            wot_enabled: true,
+        }
+    }
+}
+
+/// `[network.p2p]` QUIC P2P and DiLoCo settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct P2pConfig {
+    pub enabled: bool,
+    pub quic_port: u16,
+    pub bootstrap_peers: Vec<String>,
+    pub pipeline_layer_range: String,
+    pub diloco_inner_steps: usize,
+    pub activation_compression: String,
+}
+
+impl Default for P2pConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            quic_port: 9090,
+            bootstrap_peers: Vec::new(),
+            pipeline_layer_range: "auto".to_owned(),
+            diloco_inner_steps: 250,
+            activation_compression: "fp16".to_owned(),
+        }
+    }
+}
+
+/// `[worker]` volunteer worker idle-guard and role settings.
+#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct WorkerConfig {
+    pub role: String,
+    pub lan_mdns_discovery: bool,
+    pub idle_only: bool,
+    pub max_cpu_percent: u32,
+    pub max_ram_mb: u64,
+    pub max_temp_celsius: u32,
+    pub pause_on_battery: bool,
+}
+
+impl Default for WorkerConfig {
+    fn default() -> Self {
+        Self {
+            role: "auto".to_owned(),
+            lan_mdns_discovery: true,
+            idle_only: true,
+            max_cpu_percent: 50,
+            max_ram_mb: 2048,
+            max_temp_celsius: 75,
+            pause_on_battery: true,
+        }
+    }
+}
+
+impl AppConfig {
+    /// Validate enum values, ranges and cross-field invariants.
+    pub fn validate(&self) -> Result<()> {
+        self.device.validate()?;
+        self.model.validate()?;
+        self.lora.validate()?;
+        self.data.validate()?;
+        self.training.validate()?;
+        self.inference.validate()?;
+        self.network.validate()?;
+        self.worker.validate()?;
+        Ok(())
+    }
+
+    /// Apply config values only to CLI arguments not explicitly provided.
+    pub fn apply_defaults(&self, cli: &mut Cli, matches: &ArgMatches) -> Result<()> {
+        match &mut cli.command {
+            Commands::Train(args) => self.apply_train(args, matches),
+            Commands::Data {
+                action: DataAction::Prepare { lang, .. },
+            } => self.apply_data_prepare(lang, matches),
+            Commands::Chat(args) => self.apply_chat(args, matches),
+            Commands::Serve(args) => self.apply_serve(args, matches),
+            Commands::Nostr {
+                action:
+                    NostrAction::Dvm {
+                        require_nip44,
+                        pow_bits,
+                        ..
+                    },
+            } => self.apply_nostr_dvm(require_nip44, pow_bits, matches),
+            Commands::Worker(args) => self.apply_worker(args, matches),
+            Commands::Agent(args) => self.apply_agent(args, matches),
+            Commands::Info
+            | Commands::Tokenizer { .. }
+            | Commands::Eval(_)
+            | Commands::Quantize(_)
+            | Commands::Data { .. } => Ok(()),
+        }
+    }
+
+    /// One-line summary of resolved runtime settings (never includes secrets).
+    #[must_use]
+    pub fn summary(&self) -> String {
+        format!(
+            "backend={} preset={} http_bind={} worker_role={}",
+            self.device.backend, self.model.preset, self.network.server.http_bind, self.worker.role
+        )
+    }
+
+    fn apply_train(&self, args: &mut TrainArgs, matches: &ArgMatches) -> Result<()> {
+        let sub = subcommand(matches, "train")?;
+        if !is_explicit(sub, "stage") {
+            args.stage = parse_train_stage(&self.training.stage)?;
+        }
+        if !is_explicit(sub, "preset") {
+            args.preset = parse_preset(&self.model.preset)?;
+        }
+        if self.lora.enabled && !is_explicit(sub, "lora_rank") {
+            args.lora_rank = Some(self.lora.rank);
+        }
+        if !is_explicit(sub, "max_steps") {
+            args.max_steps = self.training.max_steps;
+        }
+        if !is_explicit(sub, "lr") {
+            args.lr = self.training.learning_rate;
+        }
+        Ok(())
+    }
+
+    fn apply_data_prepare(&self, lang: &mut String, matches: &ArgMatches) -> Result<()> {
+        let data = subcommand(matches, "data")?;
+        let prepare = subcommand(data, "prepare")?;
+        if !is_explicit(prepare, "lang") {
+            *lang = self.data.languages.join(",");
+        }
+        Ok(())
+    }
+
+    fn apply_chat(&self, args: &mut ChatArgs, matches: &ArgMatches) -> Result<()> {
+        let sub = subcommand(matches, "chat")?;
+        if !is_explicit(sub, "temp") {
+            args.temp = self.inference.temperature;
+        }
+        if !is_explicit(sub, "top_p") {
+            args.top_p = self.inference.top_p;
+        }
+        if !is_explicit(sub, "max_tokens") {
+            args.max_tokens = self.inference.max_new_tokens;
+        }
+        if !is_explicit(sub, "relays") && !self.network.nostr.relays.is_empty() {
+            args.relays = Some(self.network.nostr.relays.join(","));
+        }
+        Ok(())
+    }
+
+    fn apply_serve(&self, args: &mut ServeArgs, matches: &ArgMatches) -> Result<()> {
+        let sub = subcommand(matches, "serve")?;
+        if !is_explicit(sub, "bind") {
+            args.bind.clone_from(&self.network.server.http_bind);
+        }
+        if !is_explicit(sub, "nip98_auth") {
+            args.nip98_auth = self.network.server.enable_nip98_auth;
+        }
+        if !is_explicit(sub, "rate_limit_rpm") {
+            args.rate_limit_rpm = Some(self.network.server.rate_limit_rpm);
+        }
+        Ok(())
+    }
+
+    fn apply_nostr_dvm(
+        &self,
+        require_nip44: &mut bool,
+        pow_bits: &mut u8,
+        matches: &ArgMatches,
+    ) -> Result<()> {
+        let nostr = subcommand(matches, "nostr")?;
+        let dvm = subcommand(nostr, "dvm")?;
+        if !is_explicit(dvm, "require_nip44") {
+            *require_nip44 = self.network.nostr.require_nip44_encryption;
+        }
+        if !is_explicit(dvm, "pow_bits") {
+            *pow_bits = u8::try_from(self.network.nostr.min_pow_bits)
+                .context("config: [network.nostr].min_pow_bits must fit in u8")?;
+        }
+        Ok(())
+    }
+
+    fn apply_worker(&self, args: &mut WorkerArgs, matches: &ArgMatches) -> Result<()> {
+        let sub = subcommand(matches, "worker")?;
+        if !is_explicit(sub, "role") {
+            args.role.clone_from(&self.worker.role);
+        }
+        if !is_explicit(sub, "lan_mdns") {
+            args.lan_mdns = self.worker.lan_mdns_discovery;
+        }
+        if !is_explicit(sub, "idle_only") {
+            args.idle_only = self.worker.idle_only;
+        }
+        if !is_explicit(sub, "max_cpu") {
+            args.max_cpu = u8::try_from(self.worker.max_cpu_percent)
+                .context("config: [worker].max_cpu_percent must fit in u8")?;
+        }
+        if !is_explicit(sub, "max_ram") {
+            args.max_ram = self.worker.max_ram_mb;
+        }
+        if !is_explicit(sub, "max_temp") {
+            args.max_temp = u8::try_from(self.worker.max_temp_celsius)
+                .context("config: [worker].max_temp_celsius must fit in u8")?;
+        }
+        if !is_explicit(sub, "pause_on_battery") {
+            args.pause_on_battery = self.worker.pause_on_battery;
+        }
+        if !is_explicit(sub, "relays") && !self.network.nostr.relays.is_empty() {
+            args.relays = Some(self.network.nostr.relays.join(","));
+        }
+        Ok(())
+    }
+
+    fn apply_agent(&self, args: &mut AgentArgs, matches: &ArgMatches) -> Result<()> {
+        let sub = subcommand(matches, "agent")?;
+        if !is_explicit(sub, "max_tokens") {
+            args.max_tokens = self.inference.max_new_tokens;
+        }
+        if !is_explicit(sub, "relays") && !self.network.nostr.relays.is_empty() {
+            args.relays = Some(self.network.nostr.relays.join(","));
+        }
+        Ok(())
+    }
+}
+
+/// Parse and validate a configuration from TOML text.
+pub fn from_toml_str(input: &str) -> Result<AppConfig> {
+    let config: AppConfig = toml::from_str(input)?;
+    config.validate()?;
+    Ok(config)
+}
+
+/// Load and validate a configuration file.
+pub fn load(path: &Path) -> Result<AppConfig> {
+    let text = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read config file {}", path.display()))?;
+    from_toml_str(&text).with_context(|| format!("invalid config file {}", path.display()))
+}
+
+/// Load a configuration file if it exists.
+///
+/// A missing file is an error when `explicit` is `true` and `Ok(None)` when it
+/// is `false`. Existing files that are unreadable or invalid always error.
+pub fn load_optional(path: &Path, explicit: bool) -> Result<Option<AppConfig>> {
+    match path.try_exists() {
+        Ok(true) => load(path).map(Some),
+        Ok(false) => {
+            if explicit {
+                bail!("config file not found: {}", path.display());
+            }
+            Ok(None)
+        }
+        Err(err) => {
+            Err(err).with_context(|| format!("failed to inspect config file {}", path.display()))
+        }
+    }
+}
+
+impl DeviceConfig {
+    fn validate(&self) -> Result<()> {
+        ensure_allowed(
+            "[device].backend",
+            &self.backend,
+            &["auto", "cpu", "metal", "cuda", "wgpu", "candle", "burn"],
+        )?;
+        ensure_allowed("[device].dtype", &self.dtype, &["f32", "bf16", "f16"])?;
+        Ok(())
+    }
+}
+
+impl ModelConfig {
+    fn validate(&self) -> Result<()> {
+        ensure_allowed(
+            "[model].preset",
+            &self.preset,
+            &["nano", "small", "base", "large"],
+        )?;
+        ensure!(
+            self.vocab_size > 0,
+            "config: [model].vocab_size must be > 0"
+        );
+        ensure!(self.d_model > 0, "config: [model].d_model must be > 0");
+        ensure!(self.n_layers > 0, "config: [model].n_layers must be > 0");
+        ensure!(self.n_heads > 0, "config: [model].n_heads must be > 0");
+        ensure!(
+            self.n_kv_heads > 0,
+            "config: [model].n_kv_heads must be > 0"
+        );
+        ensure!(
+            self.max_seq_len > 0,
+            "config: [model].max_seq_len must be > 0"
+        );
+        ensure!(
+            self.n_kv_heads <= self.n_heads,
+            "config: [model].n_kv_heads must be <= n_heads"
+        );
+        ensure!(
+            self.d_model.is_multiple_of(self.n_heads),
+            "config: [model].d_model must be divisible by n_heads"
+        );
+        ensure!(
+            self.rope_theta.is_finite() && self.rope_theta > 0.0,
+            "config: [model].rope_theta must be finite and > 0"
+        );
+        Ok(())
+    }
+}
+
+impl LoraConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(self.rank > 0, "config: [lora].rank must be > 0");
+        ensure!(
+            self.alpha.is_finite() && self.alpha > 0.0,
+            "config: [lora].alpha must be finite and > 0"
+        );
+        ensure!(
+            (0.0..=1.0).contains(&self.dropout),
+            "config: [lora].dropout must be within 0.0..=1.0"
+        );
+        Ok(())
+    }
+}
+
+impl DataConfig {
+    fn validate(&self) -> Result<()> {
+        ensure_non_empty("[data].train_shards", &self.train_shards)?;
+        ensure!(
+            (0.0..=1.0).contains(&self.dedup_threshold),
+            "config: [data].dedup_threshold must be within 0.0..=1.0"
+        );
+        Ok(())
+    }
+}
+
+impl TrainingConfig {
+    fn validate(&self) -> Result<()> {
+        ensure_allowed("[training].stage", &self.stage, &["pretrain", "sft", "dpo"])?;
+        ensure!(
+            self.batch_size > 0,
+            "config: [training].batch_size must be > 0"
+        );
+        ensure!(
+            self.grad_accum_steps > 0,
+            "config: [training].grad_accum_steps must be > 0"
+        );
+        ensure!(
+            self.learning_rate.is_finite() && self.learning_rate >= 0.0,
+            "config: [training].learning_rate must be finite and >= 0"
+        );
+        ensure!(
+            self.min_lr.is_finite() && self.min_lr >= 0.0,
+            "config: [training].min_lr must be finite and >= 0"
+        );
+        ensure!(
+            self.weight_decay.is_finite() && self.weight_decay >= 0.0,
+            "config: [training].weight_decay must be finite and >= 0"
+        );
+        ensure!(
+            self.grad_clip.is_finite() && self.grad_clip > 0.0,
+            "config: [training].grad_clip must be finite and > 0"
+        );
+        ensure_non_empty("[training].checkpoint_dir", &self.checkpoint_dir)?;
+        Ok(())
+    }
+}
+
+impl InferenceConfig {
+    fn validate(&self) -> Result<()> {
+        ensure_allowed(
+            "[inference].quantization",
+            &self.quantization,
+            &["none", "q8_0", "q4_k"],
+        )?;
+        ensure!(
+            self.temperature.is_finite() && self.temperature >= 0.0,
+            "config: [inference].temperature must be finite and >= 0"
+        );
+        ensure!(self.top_k > 0, "config: [inference].top_k must be > 0");
+        ensure!(
+            (0.0..=1.0).contains(&self.top_p),
+            "config: [inference].top_p must be within 0.0..=1.0"
+        );
+        ensure!(
+            (0.0..1.0).contains(&self.min_p),
+            "config: [inference].min_p must be within 0.0..1.0"
+        );
+        ensure!(
+            self.repetition_penalty.is_finite() && self.repetition_penalty > 0.0,
+            "config: [inference].repetition_penalty must be finite and > 0"
+        );
+        ensure!(
+            self.max_new_tokens > 0,
+            "config: [inference].max_new_tokens must be > 0"
+        );
+        Ok(())
+    }
+}
+
+impl NetworkConfig {
+    fn validate(&self) -> Result<()> {
+        self.server.validate()?;
+        self.nostr.validate()?;
+        self.p2p.validate()?;
+        Ok(())
+    }
+}
+
+impl ServerConfig {
+    fn validate(&self) -> Result<()> {
+        ensure_non_empty("[network.server].http_bind", &self.http_bind)?;
+        ensure!(
+            self.rate_limit_rpm > 0,
+            "config: [network.server].rate_limit_rpm must be > 0"
+        );
+        ensure!(
+            self.rate_limit_rpm <= MAX_RATE_LIMIT_RPM,
+            "config: [network.server].rate_limit_rpm must be <= {MAX_RATE_LIMIT_RPM}"
+        );
+        ensure!(
+            self.max_concurrent_requests > 0,
+            "config: [network.server].max_concurrent_requests must be > 0"
+        );
+        Ok(())
+    }
+}
+
+impl NostrConfig {
+    fn validate(&self) -> Result<()> {
+        for relay in &self.relays {
+            ensure!(
+                relay.starts_with("ws://") || relay.starts_with("wss://"),
+                "config: [network.nostr].relays entries must start with ws:// or wss:// (got `{relay}`)"
+            );
+        }
+        Ok(())
+    }
+}
+
+impl P2pConfig {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            self.quic_port > 0,
+            "config: [network.p2p].quic_port must be > 0"
+        );
+        ensure!(
+            self.diloco_inner_steps > 0,
+            "config: [network.p2p].diloco_inner_steps must be > 0"
+        );
+        ensure_non_empty(
+            "[network.p2p].pipeline_layer_range",
+            &self.pipeline_layer_range,
+        )?;
+        ensure_allowed(
+            "[network.p2p].activation_compression",
+            &self.activation_compression,
+            &["none", "fp16", "int8"],
+        )?;
+        Ok(())
+    }
+}
+
+impl WorkerConfig {
+    fn validate(&self) -> Result<()> {
+        ensure_allowed(
+            "[worker].role",
+            &self.role,
+            &["auto", "inference", "trainer", "draft", "coordinator"],
+        )?;
+        ensure!(
+            (1..=100).contains(&self.max_cpu_percent),
+            "config: [worker].max_cpu_percent must be within 1..=100"
+        );
+        ensure!(
+            self.max_ram_mb > 0,
+            "config: [worker].max_ram_mb must be > 0"
+        );
+        ensure!(
+            self.max_temp_celsius > 0,
+            "config: [worker].max_temp_celsius must be > 0"
+        );
+        Ok(())
+    }
+}
+
+fn ensure_allowed(field: &str, value: &str, allowed: &[&str]) -> Result<()> {
+    if allowed.contains(&value) {
+        Ok(())
+    } else {
+        bail!(
+            "config: {field} must be one of {} (got `{value}`)",
+            allowed.join(" | ")
+        );
+    }
+}
+
+fn ensure_non_empty(field: &str, value: &str) -> Result<()> {
+    if value.trim().is_empty() {
+        bail!("config: {field} must not be empty");
+    }
+    Ok(())
+}
+
+fn is_explicit(matches: &ArgMatches, arg_id: &str) -> bool {
+    matches!(
+        matches.value_source(arg_id),
+        Some(ValueSource::CommandLine | ValueSource::EnvVariable)
+    )
+}
+
+fn subcommand<'a>(matches: &'a ArgMatches, name: &str) -> Result<&'a ArgMatches> {
+    matches
+        .subcommand_matches(name)
+        .with_context(|| format!("missing `{name}` subcommand matches"))
+}
+
+fn parse_train_stage(value: &str) -> Result<TrainStageArg> {
+    match value {
+        "pretrain" => Ok(TrainStageArg::Pretrain),
+        "sft" => Ok(TrainStageArg::Sft),
+        "dpo" => Ok(TrainStageArg::Dpo),
+        other => bail!("config: [training].stage has invalid value `{other}`"),
+    }
+}
+
+fn parse_preset(value: &str) -> Result<PresetArg> {
+    match value {
+        "nano" => Ok(PresetArg::Nano),
+        "small" => Ok(PresetArg::Small),
+        "base" => Ok(PresetArg::Base),
+        "large" => Ok(PresetArg::Large),
+        other => bail!("config: [model].preset has invalid value `{other}`"),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use clap::{CommandFactory, FromArgMatches};
+
+    use super::*;
+
+    const DEFAULT_TOML: &str = include_str!("../../../configs/default.toml");
+
+    fn parse_cli(args: &[&str]) -> (Cli, ArgMatches) {
+        let matches = Cli::command().try_get_matches_from(args).unwrap();
+        let cli = Cli::from_arg_matches(&matches).unwrap();
+        (cli, matches)
+    }
+
+    fn temp_config_path() -> (PathBuf, PathBuf) {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!(
+            "bitos-ai-config-test-{}-{nanos}",
+            std::process::id()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        (dir, path)
+    }
+
+    fn custom_config() -> AppConfig {
+        AppConfig {
+            training: TrainingConfig {
+                stage: "dpo".to_owned(),
+                learning_rate: 0.001,
+                max_steps: 42,
+                ..TrainingConfig::default()
+            },
+            model: ModelConfig {
+                preset: "small".to_owned(),
+                ..ModelConfig::default()
+            },
+            lora: LoraConfig {
+                enabled: true,
+                rank: 8,
+                ..LoraConfig::default()
+            },
+            data: DataConfig {
+                languages: vec!["ja".to_owned(), "ko".to_owned()],
+                ..DataConfig::default()
+            },
+            inference: InferenceConfig {
+                temperature: 0.2,
+                top_p: 0.8,
+                max_new_tokens: 99,
+                ..InferenceConfig::default()
+            },
+            network: NetworkConfig {
+                server: ServerConfig {
+                    http_bind: "0.0.0.0:9091".to_owned(),
+                    enable_nip98_auth: true,
+                    rate_limit_rpm: 120,
+                    ..ServerConfig::default()
+                },
+                nostr: NostrConfig {
+                    relays: vec![
+                        "wss://relay.example".to_owned(),
+                        "wss://relay2.example".to_owned(),
+                    ],
+                    require_nip44_encryption: false,
+                    min_pow_bits: 16,
+                    ..NostrConfig::default()
+                },
+                p2p: P2pConfig::default(),
+            },
+            worker: WorkerConfig {
+                role: "coordinator".to_owned(),
+                lan_mdns_discovery: false,
+                idle_only: false,
+                max_cpu_percent: 35,
+                max_ram_mb: 1024,
+                max_temp_celsius: 65,
+                pause_on_battery: false,
+            },
+            ..AppConfig::default()
+        }
+    }
+
+    #[test]
+    fn default_toml_parses_and_matches_defaults() {
+        let cfg = from_toml_str(DEFAULT_TOML).unwrap();
+        assert_eq!(cfg, AppConfig::default());
+        assert_eq!(cfg.model.d_model, 256);
+        assert_eq!(cfg.network.server.http_bind, "127.0.0.1:8080");
+        assert_eq!(cfg.worker.role, "auto");
+    }
+
+    #[test]
+    fn partial_config_uses_defaults() {
+        let cfg = from_toml_str(
+            "[model]\nd_model = 128\n[network.server]\nhttp_bind = \"0.0.0.0:9000\"\n",
+        )
+        .unwrap();
+        assert_eq!(cfg.model.d_model, 128);
+        assert_eq!(cfg.model.n_layers, 6);
+        assert_eq!(cfg.network.server.http_bind, "0.0.0.0:9000");
+        assert!(cfg.network.server.enable_ws);
+        assert_eq!(cfg.network.server.rate_limit_rpm, 60);
+        assert_eq!(cfg.worker.role, "auto");
+        assert_eq!(cfg.device.threads, 0);
+    }
+
+    #[test]
+    fn rejects_unknown_fields() {
+        let err = from_toml_str("[device]\nbackend = \"cpu\"\nbogus = 1\n").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("bogus"), "{msg}");
+
+        let err = from_toml_str("[mystery]\nvalue = 1\n").unwrap_err();
+        let msg = format!("{err:#}");
+        assert!(msg.contains("mystery"), "{msg}");
+    }
+
+    #[test]
+    fn rejects_invalid_values() {
+        let cases = [
+            ("[device]\nbackend = \"tpu\"\n", "backend"),
+            ("[device]\ndtype = \"i8\"\n", "dtype"),
+            ("[model]\npreset = \"xl\"\n", "preset"),
+            ("[model]\nvocab_size = 0\n", "vocab_size"),
+            ("[model]\nd_model = 255\n", "d_model"),
+            ("[model]\nn_heads = 0\n", "n_heads"),
+            ("[model]\nn_kv_heads = 16\n", "n_kv_heads"),
+            ("[model]\nmax_seq_len = 0\n", "max_seq_len"),
+            ("[model]\nrope_theta = 0.0\n", "rope_theta"),
+            ("[lora]\nrank = 0\n", "rank"),
+            ("[lora]\nalpha = 0.0\n", "alpha"),
+            ("[lora]\ndropout = 1.5\n", "dropout"),
+            ("[data]\ntrain_shards = \"\"\n", "train_shards"),
+            ("[data]\ndedup_threshold = 1.5\n", "dedup_threshold"),
+            ("[training]\nstage = \"rlhf\"\n", "stage"),
+            ("[training]\nbatch_size = 0\n", "batch_size"),
+            ("[training]\ngrad_accum_steps = 0\n", "grad_accum_steps"),
+            ("[training]\nlearning_rate = -1.0\n", "learning_rate"),
+            ("[training]\ngrad_clip = 0.0\n", "grad_clip"),
+            ("[training]\ncheckpoint_dir = \"\"\n", "checkpoint_dir"),
+            ("[inference]\nquantization = \"q2_k\"\n", "quantization"),
+            ("[inference]\ntemperature = -1.0\n", "temperature"),
+            ("[inference]\ntop_k = 0\n", "top_k"),
+            ("[inference]\ntop_p = 1.5\n", "top_p"),
+            ("[inference]\nmin_p = 1.0\n", "min_p"),
+            (
+                "[inference]\nrepetition_penalty = 0.0\n",
+                "repetition_penalty",
+            ),
+            ("[inference]\nmax_new_tokens = 0\n", "max_new_tokens"),
+            ("[network.server]\nhttp_bind = \"\"\n", "http_bind"),
+            ("[network.server]\nrate_limit_rpm = 0\n", "rate_limit_rpm"),
+            (
+                "[network.server]\nrate_limit_rpm = 1000001\n",
+                "rate_limit_rpm",
+            ),
+            (
+                "[network.server]\nmax_concurrent_requests = 0\n",
+                "max_concurrent_requests",
+            ),
+            (
+                "[network.nostr]\nrelays = [\"http://relay.example\"]\n",
+                "relays",
+            ),
+            ("[network.p2p]\nquic_port = 0\n", "quic_port"),
+            (
+                "[network.p2p]\ndiloco_inner_steps = 0\n",
+                "diloco_inner_steps",
+            ),
+            (
+                "[network.p2p]\npipeline_layer_range = \"\"\n",
+                "pipeline_layer_range",
+            ),
+            (
+                "[network.p2p]\nactivation_compression = \"zstd\"\n",
+                "activation_compression",
+            ),
+            ("[worker]\nrole = \"boss\"\n", "role"),
+            ("[worker]\nmax_cpu_percent = 0\n", "max_cpu_percent"),
+            ("[worker]\nmax_ram_mb = 0\n", "max_ram_mb"),
+            ("[worker]\nmax_temp_celsius = 0\n", "max_temp_celsius"),
+        ];
+        for (toml, needle) in cases {
+            let err = from_toml_str(toml).unwrap_err();
+            let msg = format!("{err:#}");
+            assert!(
+                msg.contains(needle),
+                "expected `{needle}` in `{msg}` for `{toml}`"
+            );
+        }
+    }
+
+    #[test]
+    fn load_reads_valid_file() {
+        let (dir, path) = temp_config_path();
+        fs::write(&path, "[device]\nthreads = 4\n").unwrap();
+        let cfg = load(&path).unwrap();
+        assert_eq!(cfg.device.threads, 4);
+
+        fs::write(&path, "[device]\nbackend = \"nope\"\n").unwrap();
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains(&path.display().to_string()));
+        let msg = format!("{err:#}");
+        assert!(msg.contains("backend"), "{msg}");
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_optional_handles_missing_and_valid_files() {
+        let (dir, path) = temp_config_path();
+        assert!(load_optional(&path, false).unwrap().is_none());
+        let err = load_optional(&path, true).unwrap_err();
+        assert!(err.to_string().contains(&path.display().to_string()));
+
+        fs::write(&path, "[worker]\nrole = \"trainer\"\n").unwrap();
+        let loaded = load_optional(&path, false).unwrap().unwrap();
+        assert_eq!(loaded.worker.role, "trainer");
+        assert!(load_optional(&path, true).unwrap().is_some());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn load_optional_rejects_invalid_existing_file() {
+        let (dir, path) = temp_config_path();
+        fs::write(&path, "[device]\nbackend = \"tpu\"\n").unwrap();
+        assert!(load_optional(&path, false).is_err());
+        assert!(load_optional(&path, true).is_err());
+        assert!(load(&path).is_err());
+
+        fs::write(&path, "this is not toml = [").unwrap();
+        assert!(load_optional(&path, false).is_err());
+        let err = load(&path).unwrap_err();
+        assert!(err.to_string().contains(&path.display().to_string()));
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn summary_reports_resolved_runtime_settings() {
+        let summary = custom_config().summary();
+        assert!(summary.contains("backend=auto"), "{summary}");
+        assert!(summary.contains("preset=small"), "{summary}");
+        assert!(summary.contains("http_bind=0.0.0.0:9091"), "{summary}");
+        assert!(summary.contains("worker_role=coordinator"), "{summary}");
+        assert!(!summary.contains("nsec"), "{summary}");
+
+        let default_summary = AppConfig::default().summary();
+        assert!(default_summary.contains("preset=nano"), "{default_summary}");
+        assert!(
+            default_summary.contains("http_bind=127.0.0.1:8080"),
+            "{default_summary}"
+        );
+    }
+
+    #[test]
+    fn apply_defaults_fills_train_from_config() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train", "--stage", "sft"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert!(matches!(args.stage, TrainStageArg::Sft));
+        assert!(matches!(args.preset, PresetArg::Small));
+        assert_eq!(args.max_steps, 42);
+        assert_eq!(args.lora_rank, Some(8));
+        assert!((args.lr - 0.001).abs() < 1e-6, "lr={}", args.lr);
+    }
+
+    #[test]
+    fn apply_defaults_uses_config_train_stage_when_not_explicit() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert!(matches!(args.stage, TrainStageArg::Dpo));
+        assert!(matches!(args.preset, PresetArg::Small));
+        assert_eq!(args.max_steps, 42);
+    }
+
+    #[test]
+    fn apply_defaults_keeps_explicit_train_flags() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "train",
+            "--stage",
+            "pretrain",
+            "--preset",
+            "large",
+            "--max-steps",
+            "7",
+            "--lr",
+            "0.5",
+            "--lora-rank",
+            "4",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert!(matches!(args.stage, TrainStageArg::Pretrain));
+        assert!(matches!(args.preset, PresetArg::Large));
+        assert_eq!(args.max_steps, 7);
+        assert_eq!(args.lora_rank, Some(4));
+        assert!((args.lr - 0.5).abs() < 1e-6);
+    }
+
+    #[test]
+    fn apply_defaults_skips_lora_rank_when_lora_disabled() {
+        let mut cfg = custom_config();
+        cfg.lora.enabled = false;
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "train"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Train(args) = &cli.command else {
+            panic!("expected train subcommand");
+        };
+        assert_eq!(args.lora_rank, None);
+    }
+
+    #[test]
+    fn apply_defaults_fills_data_prepare_lang() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai", "data", "prepare", "--input", "in.txt", "--output", "out",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Data {
+            action: DataAction::Prepare { lang, .. },
+        } = &cli.command
+        else {
+            panic!("expected data prepare subcommand");
+        };
+        assert_eq!(lang, "ja,ko");
+
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai", "data", "prepare", "--input", "in.txt", "--output", "out", "--lang", "fr",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Data {
+            action: DataAction::Prepare { lang, .. },
+        } = &cli.command
+        else {
+            panic!("expected data prepare subcommand");
+        };
+        assert_eq!(lang, "fr");
+    }
+
+    #[test]
+    fn apply_defaults_fills_chat_from_config() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "chat"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Chat(args) = &cli.command else {
+            panic!("expected chat subcommand");
+        };
+        assert!((args.temp - 0.2).abs() < 1e-6);
+        assert!((args.top_p - 0.8).abs() < 1e-6);
+        assert_eq!(args.max_tokens, 99);
+        assert_eq!(
+            args.relays.as_deref(),
+            Some("wss://relay.example,wss://relay2.example")
+        );
+    }
+
+    #[test]
+    fn apply_defaults_keeps_explicit_chat_flags() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "chat",
+            "--temp",
+            "1.25",
+            "--top-p",
+            "0.5",
+            "--max-tokens",
+            "12",
+            "--relays",
+            "wss://cli.example",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Chat(args) = &cli.command else {
+            panic!("expected chat subcommand");
+        };
+        assert!((args.temp - 1.25).abs() < 1e-6);
+        assert!((args.top_p - 0.5).abs() < 1e-6);
+        assert_eq!(args.max_tokens, 12);
+        assert_eq!(args.relays.as_deref(), Some("wss://cli.example"));
+    }
+
+    #[test]
+    fn apply_defaults_leaves_relays_none_when_config_relays_empty() {
+        let mut cfg = custom_config();
+        cfg.network.nostr.relays.clear();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "chat"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Chat(args) = &cli.command else {
+            panic!("expected chat subcommand");
+        };
+        assert_eq!(args.relays, None);
+    }
+
+    #[test]
+    fn apply_defaults_fills_serve_from_config() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "serve"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(args.bind, "0.0.0.0:9091");
+        assert!(args.nip98_auth);
+        assert_eq!(args.rate_limit_rpm, Some(120));
+        assert_eq!(args.request_timeout_secs, 120);
+    }
+
+    #[test]
+    fn apply_defaults_keeps_explicit_serve_flags() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "serve",
+            "--bind",
+            "127.0.0.1:9999",
+            "--rate-limit-rpm",
+            "5",
+            "--request-timeout-secs",
+            "30",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(args.bind, "127.0.0.1:9999");
+        assert_eq!(args.rate_limit_rpm, Some(5));
+        assert_eq!(args.request_timeout_secs, 30);
+
+        let mut disabled_cfg = custom_config();
+        disabled_cfg.network.server.enable_nip98_auth = false;
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "serve", "--nip98-auth"]);
+        disabled_cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert!(args.nip98_auth);
+    }
+
+    #[test]
+    fn raw_cli_defaults_remain_untouched_without_config() {
+        let (cli, _matches) = parse_cli(&["bitos-ai", "serve"]);
+        let Commands::Serve(args) = &cli.command else {
+            panic!("expected serve subcommand");
+        };
+        assert_eq!(args.rate_limit_rpm, None);
+        assert!(!args.nip98_auth);
+        assert_eq!(args.bind, "127.0.0.1:8080");
+    }
+
+    #[test]
+    fn apply_defaults_fills_nostr_dvm_from_config() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "nostr",
+            "dvm",
+            "--relays",
+            "wss://relay.example",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Nostr {
+            action:
+                NostrAction::Dvm {
+                    require_nip44,
+                    pow_bits,
+                    ..
+                },
+        } = &cli.command
+        else {
+            panic!("expected nostr dvm subcommand");
+        };
+        assert!(!*require_nip44);
+        assert_eq!(*pow_bits, 16);
+    }
+
+    #[test]
+    fn apply_defaults_keeps_explicit_nostr_dvm_flags() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "nostr",
+            "dvm",
+            "--relays",
+            "wss://relay.example",
+            "--require-nip44",
+            "--pow-bits",
+            "4",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Nostr {
+            action:
+                NostrAction::Dvm {
+                    require_nip44,
+                    pow_bits,
+                    ..
+                },
+        } = &cli.command
+        else {
+            panic!("expected nostr dvm subcommand");
+        };
+        assert!(*require_nip44);
+        assert_eq!(*pow_bits, 4);
+    }
+
+    #[test]
+    fn apply_defaults_fills_worker_limits_from_config() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "worker", "--role", "trainer"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Worker(args) = &cli.command else {
+            panic!("expected worker subcommand");
+        };
+        assert_eq!(args.role, "trainer");
+        assert!(!args.lan_mdns);
+        assert!(!args.idle_only);
+        assert_eq!(args.max_cpu, 35);
+        assert_eq!(args.max_ram, 1024);
+        assert_eq!(args.max_temp, 65);
+        assert!(!args.pause_on_battery);
+        assert_eq!(
+            args.relays.as_deref(),
+            Some("wss://relay.example,wss://relay2.example")
+        );
+    }
+
+    #[test]
+    fn apply_defaults_uses_config_worker_role_when_not_explicit() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "worker"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Worker(args) = &cli.command else {
+            panic!("expected worker subcommand");
+        };
+        assert_eq!(args.role, "coordinator");
+    }
+
+    #[test]
+    fn apply_defaults_worker_explicit_flags_win() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "worker",
+            "--role",
+            "trainer",
+            "--lan-mdns",
+            "--idle-only",
+            "--max-cpu",
+            "90",
+            "--max-ram",
+            "4096",
+            "--max-temp",
+            "80",
+            "--pause-on-battery",
+            "--relays",
+            "wss://cli.example",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Worker(args) = &cli.command else {
+            panic!("expected worker subcommand");
+        };
+        assert_eq!(args.role, "trainer");
+        assert!(args.lan_mdns);
+        assert!(args.idle_only);
+        assert_eq!(args.max_cpu, 90);
+        assert_eq!(args.max_ram, 4096);
+        assert_eq!(args.max_temp, 80);
+        assert!(args.pause_on_battery);
+        assert_eq!(args.relays.as_deref(), Some("wss://cli.example"));
+    }
+
+    #[test]
+    fn apply_defaults_fills_agent_from_config() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "agent"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Agent(args) = &cli.command else {
+            panic!("expected agent subcommand");
+        };
+        assert_eq!(args.max_tokens, 99);
+        assert_eq!(
+            args.relays.as_deref(),
+            Some("wss://relay.example,wss://relay2.example")
+        );
+    }
+
+    #[test]
+    fn apply_defaults_keeps_explicit_agent_flags() {
+        let cfg = custom_config();
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "agent",
+            "--max-tokens",
+            "42",
+            "--relays",
+            "wss://cli.example",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Agent(args) = &cli.command else {
+            panic!("expected agent subcommand");
+        };
+        assert_eq!(args.max_tokens, 42);
+        assert_eq!(args.relays.as_deref(), Some("wss://cli.example"));
+    }
+
+    #[test]
+    fn apply_defaults_leaves_configless_commands_untouched() {
+        let cfg = custom_config();
+        for args in [
+            vec!["bitos-ai", "info"],
+            vec!["bitos-ai", "tokenizer", "train", "--input", "corpus.txt"],
+            vec!["bitos-ai", "eval", "--model", "model.safetensors"],
+            vec![
+                "bitos-ai",
+                "quantize",
+                "--input",
+                "model.safetensors",
+                "--output",
+                "model.btq",
+            ],
+            vec![
+                "bitos-ai",
+                "data",
+                "nostr-sync",
+                "--relays",
+                "wss://relay.example",
+                "--output",
+                "out.bin",
+            ],
+        ] {
+            let (mut cli, matches) = parse_cli(&args);
+            cfg.apply_defaults(&mut cli, &matches).unwrap();
+        }
+    }
+}

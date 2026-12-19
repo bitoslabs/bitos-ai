@@ -63,7 +63,16 @@ cargo build --release -p bitos-ai-cli --features "cuda,candle,http,ws,nostr,nost
 
 ## 3. Configuration Schema (`configs/default.toml`)
 
-All options can be overridden via CLI flags or `BITOS_AI_*` environment variables:
+Every subcommand loads the TOML file selected by global `--config <path>` (or `BITOS_AI_CONFIG`, default `configs/default.toml`) at startup. Resolution precedence is:
+
+1. Explicit CLI flag (e.g. `--lr 0.001`)
+2. `BITOS_AI_*` environment variable
+3. Value from the TOML config file
+4. Built-in default
+
+A missing config file at the implicit default path is ignored (built-in defaults are used); a missing or invalid file at an explicitly supplied path is an error. Unknown TOML keys and out-of-range/invalid enum values are rejected. Config values act as defaults for each command's matching flags (`train`: `[training]`, `[model].preset`, `[lora]`; `chat`/`agent`: `[inference]`, `[network.nostr].relays`; `serve`: `[network.server]`; `nostr dvm`: `[network.nostr]`; `worker`: `[worker]`, `[network.nostr].relays`; `data prepare`: `[data].languages`), while flags/env still override them. `bitos-ai info` reports whether the config was loaded and its resolved summary.
+
+Schema:
 - `[device]`: `backend` (`auto` | `cpu` | `metal` | `cuda` | `wgpu` | `candle` | `burn`), `threads`, `dtype`
 - `[model]`: `preset`, `vocab_size`, `d_model`, `n_layers`, `n_heads`, `n_kv_heads`, `max_seq_len`, `rope_theta`, `tie_embeddings`
 - `[lora]`: `enabled`, `rank`, `alpha`, `dropout`, `target_modules`
@@ -74,6 +83,27 @@ All options can be overridden via CLI flags or `BITOS_AI_*` environment variable
 - `[network.nostr]`: `enabled`, `relays`, `nsec_env`, `dvm_kind_request`, `dvm_kind_result`, `dvm_kind_feedback`, `require_nip44_encryption`, `min_pow_bits`, `blossom_servers`, `wot_enabled`
 - `[network.p2p]`: `enabled`, `quic_port`, `bootstrap_peers`, `pipeline_layer_range`, `diloco_inner_steps`, `activation_compression`
 - `[worker]`: `role`, `lan_mdns_discovery`, `idle_only`, `max_cpu_percent`, `max_ram_mb`, `max_temp_celsius`, `pause_on_battery`
+
+---
+
+### Marketplace HTTP API (`bitos-ai serve`)
+
+The API server exposes the in-memory compute marketplace coordinator under the same Bearer / NIP-98 auth, rate-limit, and request-timeout middleware as the OpenAI endpoints (state is per server process):
+
+| Method & Path | Purpose |
+| :--- | :--- |
+| `GET /v1/marketplace/workers` | List registered worker profiles |
+| `POST /v1/marketplace/workers` | Register or update a worker profile |
+| `DELETE /v1/marketplace/workers/{worker_id}` | Deregister a worker (`404` if unknown) |
+| `GET /v1/marketplace/jobs` | List active job assignments and settlement history |
+| `POST /v1/marketplace/jobs` | Budget-cap and escrow a job, schedule it to the best worker |
+| `POST /v1/marketplace/jobs/{job_id}/complete` | Settle escrow for an active job (`settlement_ref` proof) |
+| `POST /v1/marketplace/jobs/{job_id}/fail` | Fail an active job and refund its escrow |
+| `POST /v1/marketplace/jobs/{job_id}/cancel` | Cancel an active job and refund its escrow |
+| `POST /v1/marketplace/escrow/deposit` | Credit a requester balance on a Lightning/Cashu rail |
+| `POST /v1/marketplace/tick` | Expire stale workers/heartbeats and refund overdue escrows |
+
+Request bodies accept an optional `now_ms` logical timestamp on mutation endpoints for deterministic testing/time-travel; otherwise wall-clock milliseconds are used.
 
 ---
 

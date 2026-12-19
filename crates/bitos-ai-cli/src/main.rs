@@ -8,6 +8,7 @@ mod cmd_nostr;
 mod cmd_quantize;
 mod cmd_train;
 mod cmd_worker;
+mod config;
 mod model_io;
 
 use anyhow::{Context, Result, bail};
@@ -15,7 +16,7 @@ use bitos_ai_backend::{Backend, CpuBackend};
 use bitos_ai_core::{DType, Shape};
 use bitos_ai_model::ModelConfig;
 use bitos_ai_tokenizer::{BpeTrainer, BpeTrainerConfig, Tokenizer};
-use clap::Parser;
+use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
 
 use crate::cli::{Cli, Commands, DataAction, NostrAction, TokenizerAction};
 
@@ -73,7 +74,10 @@ fn enabled_features() -> Vec<&'static str> {
     feats
 }
 
-fn run_info(config_path: &std::path::Path) -> Result<()> {
+fn run_info(
+    config_path: &std::path::Path,
+    loaded_config: Option<&config::AppConfig>,
+) -> Result<()> {
     let backend = CpuBackend::new();
     let nano = ModelConfig::nano();
     nano.validate().context("default model preset is invalid")?;
@@ -88,7 +92,18 @@ fn run_info(config_path: &std::path::Path) -> Result<()> {
         "BitOS Intelligence (bitos-ai) v{}",
         env!("CARGO_PKG_VERSION")
     );
-    println!("Config path:      {}", config_path.display());
+    println!(
+        "Config:           {} ({})",
+        config_path.display(),
+        if loaded_config.is_some() {
+            "loaded"
+        } else {
+            "built-in defaults"
+        }
+    );
+    if let Some(cfg) = loaded_config {
+        println!("Config summary:   {}", cfg.summary());
+    }
     println!(
         "Backend:          {} ({})",
         backend.name(),
@@ -346,13 +361,32 @@ fn run_eval(args: &cli::EvalArgs) -> Result<()> {
     Ok(())
 }
 
+/// Resolve parsed CLI arguments with precedence: explicit CLI flags > `BITOS_AI_*` env vars
+/// > TOML config file > built-in defaults.
+fn resolve_cli(matches: &clap::ArgMatches) -> Result<(Cli, Option<config::AppConfig>)> {
+    let mut cli = Cli::from_arg_matches(matches).context("failed to parse CLI arguments")?;
+    let config_is_explicit = matches.value_source("config") != Some(ValueSource::DefaultValue);
+    let loaded = config::load_optional(&cli.config, config_is_explicit)
+        .with_context(|| format!("failed to load config {}", cli.config.display()))?;
+    if let Some(cfg) = &loaded {
+        cfg.apply_defaults(&mut cli, matches)
+            .with_context(|| format!("failed to apply config {}", cli.config.display()))?;
+    }
+    Ok((cli, loaded))
+}
+
 fn main() -> Result<()> {
     init_tracing();
-    let cli = Cli::parse();
-    tracing::info!(config = %cli.config.display(), "starting bitos-ai CLI");
+    let matches = Cli::command().get_matches();
+    let (cli, loaded_config) = resolve_cli(&matches)?;
+    tracing::info!(
+        config = %cli.config.display(),
+        config_loaded = loaded_config.is_some(),
+        "starting bitos-ai CLI"
+    );
 
     match &cli.command {
-        Commands::Info => run_info(&cli.config)?,
+        Commands::Info => run_info(&cli.config, loaded_config.as_ref())?,
         Commands::Tokenizer { action } => match action {
             TokenizerAction::Train {
                 input,
@@ -556,5 +590,76 @@ mod serve_security_tests {
         short.request_timeout_secs = 30;
         let cfg = build_serve_security(&short).unwrap();
         assert_eq!(cfg.request_timeout_secs, 30);
+    }
+}
+
+#[cfg(test)]
+mod cli_config_tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::*;
+
+    fn temp_config(contents: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "bitos-ai-main-config-{}-{nanos}.toml",
+            std::process::id()
+        ));
+        std::fs::write(&path, contents).unwrap();
+        path
+    }
+
+    #[test]
+    fn resolve_cli_loads_config_and_cli_flags_win() {
+        let path = temp_config(
+            "[training]\nstage = \"sft\"\nlearning_rate = 0.05\nmax_steps = 7\n[model]\npreset = \"small\"\n",
+        );
+        let matches = Cli::command()
+            .try_get_matches_from([
+                "bitos-ai",
+                "--config",
+                path.to_str().unwrap(),
+                "train",
+                "--lr",
+                "0.2",
+            ])
+            .unwrap();
+        let (cli, loaded) = resolve_cli(&matches).unwrap();
+        assert!(loaded.is_some());
+        match &cli.command {
+            Commands::Train(t) => {
+                assert!(matches!(t.stage, cli::TrainStageArg::Sft));
+                assert!(matches!(t.preset, cli::PresetArg::Small));
+                assert_eq!(t.max_steps, 7);
+                assert!((t.lr - 0.2).abs() < 1e-6);
+            }
+            other => panic!("expected train command, got {other:?}"),
+        }
+        let _ = std::fs::remove_file(path);
+    }
+
+    #[test]
+    fn resolve_cli_rejects_missing_or_invalid_explicit_config() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let missing = std::env::temp_dir().join(format!("bitos-ai-missing-{nanos}.toml"));
+        let matches = Cli::command()
+            .try_get_matches_from(["bitos-ai", "--config", missing.to_str().unwrap(), "info"])
+            .unwrap();
+        assert!(resolve_cli(&matches).is_err());
+
+        let invalid = temp_config("[device]\nbackend = \"quantum\"\n");
+        let matches = Cli::command()
+            .try_get_matches_from(["bitos-ai", "--config", invalid.to_str().unwrap(), "info"])
+            .unwrap();
+        let err = resolve_cli(&matches).unwrap_err();
+        assert!(err.to_string().contains("failed to load config"));
+        let _ = std::fs::remove_file(invalid);
     }
 }

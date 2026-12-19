@@ -4,16 +4,17 @@
 //! so async worker threads are never blocked (Rule #7).
 
 use std::convert::Infallible;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use axum::extract::State;
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Json, Router};
+use bitos_ai_net::marketplace::MarketplaceCoordinator;
 use futures_util::stream;
 
 use crate::dto::{
@@ -32,13 +33,24 @@ static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 #[derive(Clone)]
 pub struct AppState {
     pub inference: Arc<dyn InferenceService>,
+    pub(crate) marketplace: Arc<Mutex<MarketplaceCoordinator>>,
 }
 
 impl AppState {
     /// Wrap an [`InferenceService`] implementation into shared router state.
     #[must_use]
     pub fn new(inference: Arc<dyn InferenceService>) -> Self {
-        Self { inference }
+        Self {
+            inference,
+            marketplace: Arc::new(Mutex::new(MarketplaceCoordinator::with_defaults())),
+        }
+    }
+
+    /// Replace the default marketplace coordinator with a custom instance.
+    #[must_use]
+    pub fn with_marketplace(mut self, coordinator: MarketplaceCoordinator) -> Self {
+        self.marketplace = Arc::new(Mutex::new(coordinator));
+        self
     }
 }
 
@@ -95,7 +107,36 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
         .route("/health", get(health_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/completions", post(completions_handler))
-        .route("/v1/chat/completions", post(chat_completions_handler));
+        .route("/v1/chat/completions", post(chat_completions_handler))
+        .route(
+            "/v1/marketplace/workers",
+            get(crate::marketplace::list_workers).post(crate::marketplace::register_worker),
+        )
+        .route(
+            "/v1/marketplace/workers/{worker_id}",
+            delete(crate::marketplace::deregister_worker),
+        )
+        .route(
+            "/v1/marketplace/jobs",
+            get(crate::marketplace::list_jobs).post(crate::marketplace::submit_job),
+        )
+        .route(
+            "/v1/marketplace/jobs/{job_id}/complete",
+            post(crate::marketplace::complete_job),
+        )
+        .route(
+            "/v1/marketplace/jobs/{job_id}/fail",
+            post(crate::marketplace::fail_job),
+        )
+        .route(
+            "/v1/marketplace/jobs/{job_id}/cancel",
+            post(crate::marketplace::cancel_job),
+        )
+        .route(
+            "/v1/marketplace/escrow/deposit",
+            post(crate::marketplace::deposit),
+        )
+        .route("/v1/marketplace/tick", post(crate::marketplace::tick));
 
     #[cfg(feature = "ws")]
     let router = router.route("/ws/chat", get(crate::ws::ws_chat_handler));

@@ -38,3 +38,34 @@ pub enum ApiError {
     #[error(transparent)]
     Net(#[from] NetError),
 }
+
+#[cfg(feature = "http")]
+mod http_response {
+    use axum::Json;
+    use axum::http::StatusCode;
+    use axum::response::{IntoResponse, Response};
+
+    use super::ApiError;
+    use crate::dto::{ErrorDetail, ErrorResponse};
+
+    impl IntoResponse for ApiError {
+        fn into_response(self) -> Response {
+            let (status, error_type) = match &self {
+                Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
+                Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "authentication_error"),
+                Self::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
+                Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found_error"),
+                Self::Server(_) | Self::Infer(_) | Self::Net(_) => {
+                    (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+                }
+            };
+            let body = ErrorResponse {
+                error: ErrorDetail {
+                    message: self.to_string(),
+                    error_type: error_type.to_owned(),
+                },
+            };
+            (status, Json(body)).into_response()
+        }
+    }
+}

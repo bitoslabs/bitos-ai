@@ -96,6 +96,18 @@ impl MarketplaceCoordinator {
         self.active_jobs.get(job_id).map(|job| &job.assignment)
     }
 
+    /// All active job assignments sorted deterministically by `job_id`.
+    #[must_use]
+    pub fn active_assignments(&self) -> Vec<JobAssignment> {
+        let mut assignments: Vec<JobAssignment> = self
+            .active_jobs
+            .values()
+            .map(|job| job.assignment.clone())
+            .collect();
+        assignments.sort_by(|a, b| a.job_id.cmp(&b.job_id));
+        assignments
+    }
+
     /// Number of currently active (uncompleted) jobs.
     #[must_use]
     pub fn active_jobs_len(&self) -> usize {
@@ -559,6 +571,42 @@ mod tests {
                 .submit_job(&job_request("job-none", "requester", 10_000, 100, 100), 1)
                 .is_err()
         );
+    }
+
+    #[test]
+    fn active_assignments_are_sorted_by_job_id() {
+        let mut coordinator = MarketplaceCoordinator::with_defaults();
+        coordinator
+            .register_worker(worker("worker-a", 100, 150.0, 50.0, 9_000))
+            .unwrap();
+        coordinator
+            .register_worker(worker("worker-b", 100, 150.0, 50.0, 9_000))
+            .unwrap();
+        coordinator
+            .deposit("requester", &PaymentRail::Lightning, 10_000)
+            .unwrap();
+
+        coordinator
+            .submit_job(&job_request("job-z", "requester", 1_000, 1_000, 1_000), 0)
+            .unwrap();
+        coordinator
+            .submit_job(&job_request("job-a", "requester", 1_000, 1_000, 1_000), 0)
+            .unwrap();
+
+        let ids: Vec<String> = coordinator
+            .active_assignments()
+            .into_iter()
+            .map(|assignment| assignment.job_id)
+            .collect();
+        assert_eq!(ids, vec!["job-a".to_owned(), "job-z".to_owned()]);
+
+        let settlement = coordinator
+            .complete_job("job-a", 200, 100.0, "ref", 1)
+            .unwrap();
+        assert_eq!(settlement.job_id, "job-a");
+        let remaining = coordinator.active_assignments();
+        assert_eq!(remaining.len(), 1);
+        assert_eq!(remaining[0].job_id, "job-z");
     }
 
     #[test]
