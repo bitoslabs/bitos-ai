@@ -5,11 +5,12 @@
 
 use std::collections::VecDeque;
 use std::convert::Infallible;
+use std::future::{Future, IntoFuture};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::State;
+use axum::extract::{DefaultBodyLimit, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
@@ -19,6 +20,9 @@ use bitos_ai_infer::{StreamChunk, TokenStream};
 use bitos_ai_net::marketplace::MarketplaceCoordinator;
 use futures_util::StreamExt;
 use futures_util::stream;
+
+use crate::http_middleware::{RequestContext, request_context_middleware};
+use crate::readiness::{Readiness, ReadinessHandle};
 
 use crate::dto::{
     ChatChoice, ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk, ChatCompletionRequest,
@@ -34,6 +38,11 @@ use crate::service::{InferenceService, ServiceChatMessage};
 
 static NEXT_REQ_ID: AtomicU64 = AtomicU64::new(1);
 
+/// Default maximum request body size (1 MiB).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 1_048_576;
+/// Default graceful-shutdown drain window in seconds.
+pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 30;
+
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
@@ -42,6 +51,9 @@ pub struct AppState {
     pub(crate) max_concurrent_requests: Option<usize>,
     #[cfg_attr(not(feature = "ws"), allow(dead_code))]
     pub(crate) enable_ws: bool,
+    pub(crate) readiness: ReadinessHandle,
+    pub(crate) max_body_bytes: usize,
+    pub(crate) shutdown_grace_secs: u64,
 }
 
 impl AppState {
@@ -53,7 +65,51 @@ impl AppState {
             marketplace: Arc::new(Mutex::new(MarketplaceCoordinator::with_defaults())),
             max_concurrent_requests: None,
             enable_ws: true,
+            readiness: ReadinessHandle::new(Readiness::Ready),
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            shutdown_grace_secs: DEFAULT_SHUTDOWN_GRACE_SECS,
         }
+    }
+
+    /// Set the initial readiness state (defaults to [`Readiness::Ready`]).
+    ///
+    /// Call [`AppState::readiness_handle`] before moving the state into the
+    /// router to flip readiness once the model/listener is ready.
+    #[must_use]
+    pub fn with_readiness(mut self, readiness: Readiness) -> Self {
+        self.readiness = ReadinessHandle::new(readiness);
+        self
+    }
+
+    /// Share a readiness handle created by the load phase.
+    #[must_use]
+    pub fn with_readiness_handle(mut self, handle: ReadinessHandle) -> Self {
+        self.readiness = handle;
+        self
+    }
+
+    /// Cloneable handle for publishing readiness transitions.
+    #[must_use]
+    pub fn readiness_handle(&self) -> ReadinessHandle {
+        self.readiness.clone()
+    }
+
+    /// Maximum accepted request body size in bytes (`0` restores the 1 MiB default).
+    #[must_use]
+    pub fn with_max_body_bytes(mut self, max_body_bytes: usize) -> Self {
+        self.max_body_bytes = if max_body_bytes == 0 {
+            DEFAULT_MAX_BODY_BYTES
+        } else {
+            max_body_bytes
+        };
+        self
+    }
+
+    /// Graceful-shutdown drain window in seconds (`0` disables waiting).
+    #[must_use]
+    pub fn with_shutdown_grace_secs(mut self, grace_secs: u64) -> Self {
+        self.shutdown_grace_secs = grace_secs;
+        self
     }
 
     /// Replace the default marketplace coordinator with a custom instance.
@@ -139,9 +195,12 @@ pub fn build_router(state: AppState) -> Router {
 /// Build the OpenAI-compatible Axum [`Router`] enforcing Bearer / NIP-98 auth, rate limiting, and timeouts.
 pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> Router {
     let sec_state = SecurityState::new(security);
+    let max_body_bytes = state.max_body_bytes;
     let router = Router::new()
         .route("/", get(crate::ui::chat_ui_handler))
         .route("/health", get(health_handler))
+        .route("/health/live", get(health_live_handler))
+        .route("/health/ready", get(health_ready_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/completions", post(completions_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
@@ -182,9 +241,9 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
         router
     };
 
-    // Concurrency limiting wraps the handlers (inner layer, applied first),
-    // while security wraps the limiter (outer layer, applied last) so auth and
-    // rate-limit rejections happen before a concurrency permit is consumed.
+    // Layer order (inner → outer): body limit → concurrency limiter → security
+    // → request-context (request id, access log, 413 normalization).
+    let router = router.layer(DefaultBodyLimit::max(max_body_bytes));
     let router = if let Some(limit) = state.max_concurrent_requests {
         router.layer(axum::middleware::from_fn_with_state(
             Arc::new(tokio::sync::Semaphore::new(limit)),
@@ -199,7 +258,103 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
             sec_state,
             security_middleware,
         ))
+        .layer(axum::middleware::from_fn_with_state(
+            RequestContext { max_body_bytes },
+            request_context_middleware,
+        ))
         .with_state(state)
+}
+
+/// Resolve when the process receives SIGINT or SIGTERM (Unix) / Ctrl-C.
+pub async fn shutdown_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let mut terminate = signal(SignalKind::terminate());
+        let mut interrupt = signal(SignalKind::interrupt());
+        match (&mut terminate, &mut interrupt) {
+            (Ok(terminate), Ok(interrupt)) => {
+                tokio::select! {
+                    _ = terminate.recv() => {}
+                    _ = interrupt.recv() => {}
+                }
+            }
+            _ => {
+                let _ = tokio::signal::ctrl_c().await;
+            }
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
+}
+
+/// Serve a router on a bound listener with graceful shutdown and a drain timeout.
+pub(crate) async fn serve_router_with_shutdown<L, F>(
+    listener: L,
+    router: Router,
+    shutdown: F,
+    grace_secs: u64,
+) -> ApiResult<()>
+where
+    L: axum::serve::Listener + Send + 'static,
+    L::Addr: std::fmt::Debug,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let server = axum::serve(listener, router)
+        .with_graceful_shutdown(shutdown)
+        .into_future();
+    if grace_secs == 0 {
+        return server
+            .await
+            .map_err(|err| ApiError::Server(format!("HTTP server exited with error: {err}")));
+    }
+    if let Ok(result) = tokio::time::timeout(Duration::from_secs(grace_secs), server).await {
+        result.map_err(|err| ApiError::Server(format!("HTTP server exited with error: {err}")))
+    } else {
+        tracing::warn!(
+            grace_secs,
+            "graceful shutdown timed out; dropping remaining connections"
+        );
+        Ok(())
+    }
+}
+
+/// Serve the API on an already-bound listener with graceful shutdown support.
+pub async fn serve_listener_with_security_and_shutdown<L, F>(
+    listener: L,
+    state: AppState,
+    security: SecurityConfig,
+    shutdown: F,
+) -> ApiResult<()>
+where
+    L: axum::serve::Listener + Send + 'static,
+    L::Addr: std::fmt::Debug,
+    F: Future<Output = ()> + Send + 'static,
+{
+    let readiness = state.readiness_handle();
+    let grace_secs = state.shutdown_grace_secs;
+    let router = build_router_with_security(state, security);
+    readiness.mark_ready();
+    serve_router_with_shutdown(listener, router, shutdown, grace_secs).await
+}
+
+/// Bind and serve the OpenAI-compatible HTTP/SSE server with explicit security policy
+/// and a caller-provided shutdown signal.
+pub async fn serve_with_security_and_shutdown<F>(
+    bind_addr: &str,
+    state: AppState,
+    security: SecurityConfig,
+    shutdown: F,
+) -> ApiResult<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let listener = tokio::net::TcpListener::bind(bind_addr)
+        .await
+        .map_err(|err| ApiError::Server(format!("failed to bind {bind_addr}: {err}")))?;
+    serve_listener_with_security_and_shutdown(listener, state, security, shutdown).await
 }
 
 /// Bind and serve the OpenAI-compatible HTTP/SSE server with explicit security policy
@@ -209,13 +364,7 @@ pub async fn serve_with_security(
     state: AppState,
     security: SecurityConfig,
 ) -> ApiResult<()> {
-    let listener = tokio::net::TcpListener::bind(bind_addr)
-        .await
-        .map_err(|err| ApiError::Server(format!("failed to bind {bind_addr}: {err}")))?;
-    let router = build_router_with_security(state, security);
-    axum::serve(listener, router)
-        .await
-        .map_err(|err| ApiError::Server(format!("HTTP server exited with error: {err}")))
+    serve_with_security_and_shutdown(bind_addr, state, security, shutdown_signal()).await
 }
 
 /// Bind and serve the OpenAI-compatible HTTP/SSE server with default development security.
@@ -223,12 +372,44 @@ pub async fn serve(bind_addr: &str, state: AppState) -> ApiResult<()> {
     serve_with_security(bind_addr, state, SecurityConfig::default()).await
 }
 
-async fn health_handler() -> Json<HealthResponse> {
-    Json(HealthResponse {
-        status: "ok".to_owned(),
+fn probe_payload(status: &str) -> HealthResponse {
+    HealthResponse {
+        status: status.to_owned(),
         service: "bitos-ai".to_owned(),
         version: env!("CARGO_PKG_VERSION").to_owned(),
-    })
+    }
+}
+
+/// Backward-compatible readiness summary endpoint (`200` when ready, `503` otherwise).
+async fn health_handler(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
+    let readiness = state.readiness.get();
+    let code = if readiness == Readiness::Ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    let status = if readiness == Readiness::Ready {
+        "ok"
+    } else {
+        readiness.label()
+    };
+    (code, Json(probe_payload(status)))
+}
+
+/// Liveness probe: always `200` while the process is running.
+async fn health_live_handler() -> (StatusCode, Json<HealthResponse>) {
+    (StatusCode::OK, Json(probe_payload("ok")))
+}
+
+/// Readiness probe: `200 ready` only when the model is loaded and serving.
+async fn health_ready_handler(State(state): State<AppState>) -> (StatusCode, Json<HealthResponse>) {
+    let readiness = state.readiness.get();
+    let code = if readiness == Readiness::Ready {
+        StatusCode::OK
+    } else {
+        StatusCode::SERVICE_UNAVAILABLE
+    };
+    (code, Json(probe_payload(readiness.label())))
 }
 
 async fn models_handler(State(state): State<AppState>) -> Json<ModelsListResponse> {
@@ -1767,5 +1948,215 @@ mod tests {
             assert!(err.error.message.contains("unsupported option"), "{path}");
             assert!(!String::from_utf8_lossy(&bytes).contains("[DONE]"));
         }
+    }
+
+    #[tokio::test]
+    async fn health_probes_reflect_readiness_transitions() {
+        let state = test_state().with_readiness(Readiness::Loading);
+        let handle = state.readiness_handle();
+        let app = build_router(state);
+
+        let live = app
+            .clone()
+            .oneshot(Request::get("/health/live").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(live.status(), StatusCode::OK);
+
+        let ready = app
+            .clone()
+            .oneshot(Request::get("/health/ready").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = ready.into_body().collect().await.unwrap().to_bytes();
+        let payload: HealthResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload.status, "loading");
+
+        let summary = app
+            .clone()
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(summary.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        handle.set(Readiness::Unavailable);
+        let unavailable = app
+            .clone()
+            .oneshot(Request::get("/health/ready").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unavailable.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let bytes = unavailable.into_body().collect().await.unwrap().to_bytes();
+        let payload: HealthResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload.status, "unavailable");
+
+        handle.mark_ready();
+        let ready = app
+            .clone()
+            .oneshot(Request::get("/health/ready").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(ready.status(), StatusCode::OK);
+        let bytes = ready.into_body().collect().await.unwrap().to_bytes();
+        let payload: HealthResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(payload.status, "ready");
+
+        let summary = app
+            .oneshot(Request::get("/health").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(summary.status(), StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn request_id_is_propagated_or_generated() {
+        let app = test_router();
+        let propagated = app
+            .clone()
+            .oneshot(
+                Request::get("/health/live")
+                    .header("x-request-id", "trace-abc-123")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            propagated.headers().get("x-request-id").unwrap(),
+            "trace-abc-123"
+        );
+
+        let generated = app
+            .clone()
+            .oneshot(
+                Request::get("/health/live")
+                    .header("x-request-id", "bad id with spaces")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        let value = generated
+            .headers()
+            .get("x-request-id")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(value.starts_with("req-"), "{value}");
+
+        let missing = app
+            .oneshot(Request::get("/health/live").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert!(missing.headers().get("x-request-id").is_some());
+    }
+
+    #[tokio::test]
+    async fn oversized_body_returns_openai_413_with_request_id() {
+        let app = build_router(test_state().with_max_body_bytes(256));
+        let payload = format!(
+            r#"{{"messages":[{{"role":"user","content":"{}"}}],"max_tokens":1}}"#,
+            "x".repeat(512)
+        );
+        let response = app
+            .clone()
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .header("content-length", payload.len().to_string())
+                    .body(Body::from(payload.clone()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        assert!(response.headers().get("x-request-id").is_some());
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.error_type, "invalid_request_error");
+
+        // Body limit without an explicit Content-Length header (chunked/stream path).
+        let response = app
+            .oneshot(
+                Request::post("/v1/chat/completions")
+                    .header("content-type", "application/json")
+                    .body(Body::from(payload))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::PAYLOAD_TOO_LARGE);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.error_type, "invalid_request_error");
+    }
+
+    #[tokio::test]
+    async fn graceful_shutdown_drains_in_flight_request() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let gate = Gate::new();
+        let svc: Arc<dyn InferenceService> = Arc::new(BlockingService::new(Arc::clone(&gate)));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let state = AppState::new(svc)
+            .with_readiness(Readiness::Loading)
+            .with_shutdown_grace_secs(5);
+        let readiness = state.readiness_handle();
+        let server = tokio::spawn(async move {
+            serve_listener_with_security_and_shutdown(
+                listener,
+                state,
+                SecurityConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while readiness.get() != Readiness::Ready {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let payload = r#"{"messages":[{"role":"user","content":"hi"}],"max_tokens":1}"#;
+        let request = format!(
+            "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            payload.len(),
+            payload
+        );
+        stream.write_all(request.as_bytes()).await.unwrap();
+        wait_for_entered(&gate, 1).await;
+
+        // Begin graceful shutdown while the request is still in flight.
+        let _ = shutdown_tx.send(());
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(
+            !server.is_finished(),
+            "server must drain the in-flight request"
+        );
+
+        gate.release();
+        let mut response = String::new();
+        tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            stream.read_to_string(&mut response),
+        )
+        .await
+        .unwrap()
+        .unwrap();
+        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_ok(), "server exited with error: {result:?}");
+        assert_eq!(readiness.get(), Readiness::Ready);
     }
 }

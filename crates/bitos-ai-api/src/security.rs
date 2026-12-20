@@ -253,6 +253,11 @@ fn is_public_ui_request(req: &Request) -> bool {
     matches!(*req.method(), Method::GET | Method::HEAD) && req.uri().path() == "/"
 }
 
+/// Health probe paths (`/health`, `/health/live`, `/health/ready`).
+fn is_health_probe_path(path: &str) -> bool {
+    matches!(path, "/health" | "/health/live" | "/health/ready")
+}
+
 /// Axum middleware enforcing the server-side in-flight request cap (`T-08.3`).
 ///
 /// Excess requests are rejected with `429 Too Many Requests` and
@@ -267,7 +272,7 @@ pub(crate) async fn concurrency_limit_middleware(
     req: Request,
     next: Next,
 ) -> Response {
-    if req.uri().path() == "/health" || is_public_ui_request(&req) {
+    if is_health_probe_path(req.uri().path()) || is_public_ui_request(&req) {
         return next.run(req).await;
     }
 
@@ -298,7 +303,7 @@ pub async fn security_middleware(
     next: Next,
 ) -> Response {
     // Always allow unauthenticated health probes and the embedded chat UI page.
-    if req.uri().path() == "/health" || is_public_ui_request(&req) {
+    if is_health_probe_path(req.uri().path()) || is_public_ui_request(&req) {
         return next.run(req).await;
     }
 

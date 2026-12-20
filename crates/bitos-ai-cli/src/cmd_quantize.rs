@@ -620,17 +620,19 @@ fn artifact_metadata(input: &Path, st: &MmapSafetensors) -> Result<BTreeMap<Stri
 /// Quantize a `.safetensors` checkpoint into a self-contained `.btq` artifact.
 pub fn run_quantize(args: &QuantizeArgs) -> Result<()> {
     let (format, format_tag, method_label) = resolve_method(args.method);
+    let resolved_input = crate::model_io::resolve_model_spec(&args.input)?;
+    let input_path = resolved_input.weights_path;
 
-    let st = MmapSafetensors::open(&args.input)
-        .with_context(|| format!("failed to open safetensors input {}", args.input.display()))?;
+    let st = MmapSafetensors::open(&input_path)
+        .with_context(|| format!("failed to open safetensors input {}", input_path.display()))?;
     if st.tensors().is_empty() {
         bail!(
             "safetensors input {} contains no tensors",
-            args.input.display()
+            input_path.display()
         );
     }
 
-    let metadata = artifact_metadata(&args.input, &st)?;
+    let metadata = artifact_metadata(&input_path, &st)?;
 
     let mut entries: Vec<QuantArtifactEntry> = Vec::with_capacity(st.tensors().len());
     let mut quantized_count = 0usize;

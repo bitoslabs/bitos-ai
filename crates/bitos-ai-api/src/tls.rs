@@ -5,6 +5,7 @@
 //! same router, middleware, and security policy as plain HTTP.
 
 use std::fmt;
+use std::future::Future;
 use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -20,7 +21,9 @@ use tokio_rustls::server::TlsStream;
 use tokio_rustls::{TlsAcceptor, rustls};
 
 use crate::error::{ApiError, ApiResult};
-use crate::routes::{AppState, build_router_with_security};
+#[cfg(test)]
+use crate::routes::build_router_with_security;
+use crate::routes::{AppState, serve_listener_with_security_and_shutdown, shutdown_signal};
 use crate::security::SecurityConfig;
 
 /// DER certificate chain (leaf first) and PKCS#8 DER private key for native HTTPS serving.
@@ -159,6 +162,24 @@ impl Listener for TlsListener {
     }
 }
 
+/// Bind and serve HTTPS (TLS) with explicit security config and caller-provided
+/// shutdown signal, reusing [`build_router_with_security`].
+pub async fn serve_tls_with_security_and_shutdown<F>(
+    bind_addr: &str,
+    state: AppState,
+    security: SecurityConfig,
+    tls: TlsConfig,
+    shutdown: F,
+) -> ApiResult<()>
+where
+    F: Future<Output = ()> + Send + 'static,
+{
+    let listener = TlsListener::bind(bind_addr, tls).await?;
+    serve_listener_with_security_and_shutdown(listener, state, security, shutdown)
+        .await
+        .map_err(|err| ApiError::Server(format!("HTTPS server exited with error: {err}")))
+}
+
 /// Bind and serve HTTPS (TLS) with explicit security config, reusing [`build_router_with_security`].
 pub async fn serve_tls_with_security(
     bind_addr: &str,
@@ -166,11 +187,7 @@ pub async fn serve_tls_with_security(
     security: SecurityConfig,
     tls: TlsConfig,
 ) -> ApiResult<()> {
-    let listener = TlsListener::bind(bind_addr, tls).await?;
-    let router = build_router_with_security(state, security);
-    axum::serve(listener, router)
-        .await
-        .map_err(|err| ApiError::Server(format!("HTTPS server exited with error: {err}")))
+    serve_tls_with_security_and_shutdown(bind_addr, state, security, tls, shutdown_signal()).await
 }
 
 /// Bind and serve HTTPS (TLS) with default development security.

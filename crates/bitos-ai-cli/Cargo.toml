@@ -39,6 +39,7 @@ rayon.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 toml = "0.8"
+toml_edit = "0.22"
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = "2"
 webpki-roots = "0.26"
@@ -49,6 +50,7 @@ bitos-ai-core.workspace = true
 bitos-ai-backend.workspace = true
 bitos-ai-tokenizer.workspace = true
 bitos-ai-model.workspace = true
+bitos-ai-store.workspace = true
 bitos-ai-data.workspace = true
 bitos-ai-train.workspace = true
 bitos-ai-infer.workspace = true

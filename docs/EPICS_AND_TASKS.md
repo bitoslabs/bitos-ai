@@ -1,6 +1,6 @@
 # Full System Epics & Developer Task Backlog — BitOS Intelligence
 
-Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-11`). Every task has a unique ID, priority (`P0`/`P1`/`P2`), target crate, and concrete **Definition of Done (DoD)**.
+Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-12`). Every task has a unique ID, priority (`P0`/`P1`/`P2`), target crate, and concrete **Definition of Done (DoD)**.
 
 - **Priority:** `P0` = Core MVP | `P1` = Production / real-world usage | `P2` = Advanced / scale-out / ecosystem
 - **Status:** `[ ]` Todo | `[/]` In Progress | `[x]` Done
@@ -22,6 +22,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-11`)
 | **EPIC-09** | Nostr Control Plane & Decentralized Economy | `bitos-ai-net` | M4 |
 | **EPIC-10** | Multi-Device Edge (Raspberry Pi), Idle Workers & Distributed Compute | `bitos-ai-net`, `bitos-ai-infer`, `bitos-ai-train` | M4–M6 |
 | **EPIC-11** | Ecosystem: Model/Dataset Hubs, Compute Marketplace, Agents & SDK | `bitos-ai-api`, `bitos-ai-net`, `bitos-ai-cli` | M7 |
+| **EPIC-12** | Production System Support (model store, doctor, probes, observability, packaging) | `bitos-ai-store`, `bitos-ai-model`, `bitos-ai-api`, `bitos-ai-cli` | M8 |
 
 ---
 
@@ -251,3 +252,34 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-11`)
   - *DoD:* Agent autonomously executes multi-step tool workflows using local or Nostr-hosted models.
 - [x] **T-11.4 [P2]** **Developer SDKs**: ergonomic Rust SDK crate + TypeScript/Python thin clients targeting `bitos-ai-api` and Nostr NIP-90.
   - *DoD:* External apps can invoke local, server, or Nostr AI inference in `< 10` lines of code.
+
+---
+
+## EPIC-12: Production System Support — Model Store, Diagnostics, Observability & Packaging
+
+**Goal:** Make `bitos-ai` operable in mass production. Covers the model store, diagnostics, observability, and packaging tasks below.
+
+- [x] **T-12.1 [P0]** Home paths (`BITOS_AI_HOME`/XDG), `ModelRegistry` v2 (list/get/remove/resolve, metadata, schema migration, atomic save + file locking), and new `bitos-ai-store` crate (`paths`, `registry`, `store`, `download`, `gc`).
+  - *DoD:* `model import`/`resolve`/`verify` work through the store; registry survives concurrent writes and crash (temp+rename); `bitos-ai-core` stays dependency-free.
+- [x] **T-12.2 [P0]** `model` CLI commands: `list`, `show`, `import`, `remove`, `verify`, `default`, `path` (all with `--json`); `--model <id|path>` resolution in `chat`, `serve`, `eval`, `agent`, `quantize`, `nostr dvm`.
+  - *DoD:* Every model-aware command accepts registered IDs or explicit paths; ambiguous/unknown IDs fail with actionable errors; `--allow-demo` gates demo fallback.
+- [x] **T-12.3 [P0]** Complete `info --json` (all compiled Cargo features incl. `candle`, `burn`, `parquet`, `nostr-payments`, `p2p-quic`, hardware, store summary) and `config show|validate|init|path`.
+  - *DoD:* `info --json` parses as valid JSON; `config validate` reports precise field errors; `config init` writes an atomic commented default.
+- [x] **T-12.4 [P0]** `doctor` self-check (`--json`, safe `--fix`), runtime state file, `ps`, `bench`.
+  - *DoD:* `doctor` checks config, backend/features, store permissions, disk space, model integrity, port availability, TLS keys, stale locks; `ps` lists running servers with pid/port/model and omits stale entries.
+- [x] **T-12.5 [P0]** Server probes, graceful shutdown & hardening: `/health/live`, `/health/ready` (503 until ready), SIGTERM/SIGINT drain with `--shutdown-grace-secs`, `--max-body-bytes`, request IDs, access logs, safe-default loopback bind + non-loopback no-auth warning.
+  - *DoD:* Ready returns 503 while loading and 200 after; shutdown drains in-flight requests; oversized body returns 413; no secrets in logs.
+- [ ] **T-12.6 [P1]** Store-backed model catalog in API: `/v1/models` from store (fallback single loaded), `/v1/models/{id}`, per-request model validation (`404 model_not_found`), model metadata fields.
+  - *DoD:* Catalog matches `bitos-ai model list`; unknown model id returns OpenAI-shaped 404; single-model clients remain compatible.
+- [ ] **T-12.7 [P1]** Prometheus `/metrics` (requests, latency, tokens, active requests, loaded models, queue depth) and structured JSON logging (`BITOS_AI_LOG_FORMAT=json`, optional log file).
+  - *DoD:* `/metrics` is valid Prometheus text and gated by flag/auth; JSON logs carry request IDs and redact secrets.
+- [ ] **T-12.8 [P1]** Resumable verified downloads for `model pull` (Hub/Blossom/HTTP, `.part` + `.lock` + resume + SHA-256 verify), `model verify --all`, disk-usage/GC command; wire `hub pull` and `lora pull` into the store.
+  - *DoD:* Interrupted pull resumes without re-downloading verified ranges; corrupted blob fails closed; GC reports and removes only unreferenced files.
+- [ ] **T-12.9 [P1]** HTTP hardening & auth: CORS allowlist, bounded queue (`--max-queue`, `--queue-timeout-secs` → 503 + `Retry-After`), named/scoped API keys + admin key, constant-time compare, secret-redaction test.
+  - *DoD:* Queue overflow returns 503 with `Retry-After`; admin routes are inaccessible without admin key; rate/concurrency behavior documented.
+- [ ] **T-12.10 [P1]** Multi-model runtime: lazy load/unload with LRU eviction (`--max-loaded-models`, `--keep-alive`), admin load/unload/reload endpoints, LoRA adapter attachment.
+  - *DoD:* Server switches models on demand within memory cap; in-flight requests finish; eviction policy is logged and observable via metrics.
+- [ ] **T-12.11 [P2]** Packaging & release pipeline: release binaries (Linux x86_64/aarch64 incl. musl edge, macOS), SHA-256 checksums + signing, install script, Dockerfile, systemd unit, shell completions, man pages, `--version` build info.
+  - *DoD:* CI produces verified artifacts; Docker image runs non-root with healthcheck; `bitos-ai completion <shell>` works for bash/zsh/fish/powershell.
+- [ ] **T-12.12 [P2]** Compatibility policy & support bundle: artifact/registry version migration tests, `doctor --bundle` redacted diagnostics archive, update `FEATURES_AND_OPTIONS.md` and `RUN_AND_TEST.md`.
+  - *DoD:* Registry/artifact compatibility matrix documented and tested; support bundle contains no secrets or model weights.

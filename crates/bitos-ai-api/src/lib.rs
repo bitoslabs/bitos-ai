@@ -8,7 +8,11 @@ pub mod blossom;
 pub mod dto;
 pub mod error;
 #[cfg(feature = "http")]
+pub(crate) mod http_middleware;
+#[cfg(feature = "http")]
 pub mod marketplace;
+#[cfg(feature = "http")]
+pub mod readiness;
 #[cfg(feature = "http")]
 pub mod routes;
 #[cfg(feature = "http")]
@@ -25,17 +29,28 @@ pub mod ws;
 pub use blossom::{BlossomServerConfig, BlossomStore, serve_blossom};
 pub use error::{ApiError, ApiResult};
 #[cfg(feature = "http")]
+pub use http_middleware::REQUEST_ID_HEADER;
+#[cfg(feature = "http")]
 pub use marketplace::{
     CancelJobBody, CompleteJobBody, DepositBody, DepositResponse, FailJobBody, JobReceiptBody,
     JobsResponse, SubmitJobBody, TickBody, TickResponse, WorkersResponse,
 };
 #[cfg(feature = "http")]
-pub use routes::{AppState, build_router, build_router_with_security, serve, serve_with_security};
+pub use readiness::{Readiness, ReadinessHandle};
+#[cfg(feature = "http")]
+pub use routes::{
+    AppState, build_router, build_router_with_security, serve,
+    serve_listener_with_security_and_shutdown, serve_with_security,
+    serve_with_security_and_shutdown, shutdown_signal,
+};
 #[cfg(feature = "http")]
 pub use security::{KIND_NIP98_HTTP_AUTH, RateLimiter, SecurityConfig, SecurityState};
 pub use service::{InferenceService, LocalInferenceService, ServiceChatMessage};
 #[cfg(feature = "http")]
-pub use tls::{TlsConfig, TlsListener, serve_tls, serve_tls_with_security};
+pub use tls::{
+    TlsConfig, TlsListener, serve_tls, serve_tls_with_security,
+    serve_tls_with_security_and_shutdown,
+};
 #[cfg(feature = "ws")]
 pub use ws::{WsClientMessage, WsServerMessage, drive_ws_session, ws_chat_handler};
 

@@ -1,0 +1,42 @@
+/* Responsive */
+@media (max-width: 1279px) {
+  .inspector {
+    position: fixed; inset: 0 0 0 auto; z-index: 40; width: 330px; max-width: 88vw;
+    transform: translateX(100%); transition: transform 0.26s cubic-bezier(0.16, 1, 0.3, 1);
+    background: var(--panel-strong);
+  }
+  .inspector.open { transform: none; }
+}
+@media (max-width: 1023px) {
+  .sidebar {
+    position: fixed; inset: 0 auto 0 0; z-index: 40; width: 282px; max-width: 86vw;
+    transform: translateX(-100%); transition: transform 0.26s cubic-bezier(0.16, 1, 0.3, 1);
+    background: var(--panel-strong);
+  }
+  .sidebar.open { transform: none; }
+}
+@media (min-width: 1024px) {
+  #sidebarToggle { display: none; }
+}
+@media (min-width: 1280px) {
+  #inspectorToggle { display: none; }
+}
+@media (max-width: 640px) {
+  .chat-inner { padding: 18px 12px 6px; gap: 18px; }
+  .composer-dock { padding: 4px 10px calc(10px + env(safe-area-inset-bottom)); }
+  .starters { grid-template-columns: 1fr; }
+  .hero h1 { font-size: 21px; text-wrap: balance; }
+  .topbar { padding: 0 8px; gap: 4px; }
+  .topbar-left, .topbar-right { gap: 2px; }
+  .model-btn { padding: 5px 7px; gap: 5px; }
+  .model-btn .model-name { max-width: 72px; }
+  #paletteBtn { padding: 7px; }
+  #paletteBtn span { display: none; }
+  .msg.user .col { max-width: 92%; }
+  .hint { display: none; }
+  .toasts { right: 10px; bottom: 84px; left: 10px; align-items: stretch; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { animation-duration: 0.001ms !important; animation-iteration-count: 1 !important; transition-duration: 0.001ms !important; }
+  .chat-scroll { scroll-behavior: auto; }
+}

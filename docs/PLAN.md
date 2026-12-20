@@ -2,7 +2,7 @@
 
 **BitOS Intelligence** is an open-source, **Local-First · Native Rust · Decentralized Compute** AI infrastructure designed for both **research** (building native LLMs from scratch) and **production** (running private local models, OpenAI-compatible servers, Raspberry Pi / idle-compute clusters, and Nostr-coordinated AI networks).
 
-See [`docs/adr/ADR.md`](./adr/ADR.md) for architectural decisions and [`docs/EPICS_AND_TASKS.md`](./EPICS_AND_TASKS.md) for the full 11-Epic developer backlog.
+See [`docs/adr/ADR.md`](./adr/ADR.md) for architectural decisions and [`docs/EPICS_AND_TASKS.md`](./EPICS_AND_TASKS.md) for the full 12-Epic developer backlog.
 
 ---
 
@@ -10,7 +10,7 @@ See [`docs/adr/ADR.md`](./adr/ADR.md) for architectural decisions and [`docs/EPI
 
 ```text
 bitos-ai/
-├── Cargo.toml                  # 12-crate Cargo Workspace (Apache-2.0)
+├── Cargo.toml                  # 13-crate Cargo Workspace (Apache-2.0)
 ├── README.md
 ├── CONTRIBUTING.md
 ├── SECURITY.md
@@ -21,6 +21,7 @@ bitos-ai/
 │   ├── bitos-ai-backend/       # Backend trait, CPU/SIMD, Metal, CUDA, wgpu, Candle/Burn adapters
 │   ├── bitos-ai-tokenizer/     # Byte-level BPE Trainer, Encoder/Decoder, Chat Templates
 │   ├── bitos-ai-model/         # Transformer (RoPE, GQA, SwiGLU, KV-Cache), External Loader, Registry
+│   ├── bitos-ai-store/         # Local model store: paths, registry v2, atomic metadata, locking, runtime state
 │   ├── bitos-ai-data/          # Ingestion, Cleaning, Dedup, WoT Nostr sync, mmap Shards, DataLoader
 │   ├── bitos-ai-train/         # Optimizers, Pretraining, SFT, DPO, LoRA, Evaluation, DiLoCo
 │   ├── bitos-ai-infer/         # Generation, Sampling, Streaming, Continuous Batching, Speculative Decoding
@@ -40,7 +41,7 @@ bitos-ai/
     ├── FEATURES_AND_OPTIONS.md
     ├── NOSTR_INTERNET_AI.md
     ├── adr/ADR.md
-    └── archive/                # Archived Thai notes & early drafts
+    └── ...
 ```
 
 ---

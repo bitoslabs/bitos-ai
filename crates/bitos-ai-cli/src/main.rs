@@ -3,11 +3,15 @@
 mod agent;
 mod chat;
 mod cli;
+mod cmd_bench;
 mod cmd_blossom;
+mod cmd_config;
 mod cmd_data;
+mod cmd_doctor;
 mod cmd_hub;
 mod cmd_lora;
 mod cmd_marketplace;
+mod cmd_model;
 mod cmd_nostr;
 mod cmd_p2p;
 mod cmd_quantize;
@@ -59,6 +63,12 @@ fn enabled_features() -> Vec<&'static str> {
     if cfg!(feature = "wgpu") {
         feats.push("wgpu");
     }
+    if cfg!(feature = "candle") {
+        feats.push("candle");
+    }
+    if cfg!(feature = "burn") {
+        feats.push("burn");
+    }
     if cfg!(feature = "q8") {
         feats.push("q8");
     }
@@ -74,11 +84,20 @@ fn enabled_features() -> Vec<&'static str> {
     if cfg!(feature = "nostr") {
         feats.push("nostr");
     }
+    if cfg!(feature = "nostr-payments") {
+        feats.push("nostr-payments");
+    }
+    if cfg!(feature = "p2p-quic") {
+        feats.push("p2p-quic");
+    }
     if cfg!(feature = "lan-mdns") {
         feats.push("lan-mdns");
     }
     if cfg!(feature = "idle-guard") {
         feats.push("idle-guard");
+    }
+    if cfg!(feature = "parquet") {
+        feats.push("parquet");
     }
     feats
 }
@@ -130,9 +149,42 @@ fn configure_device(config: &config::AppConfig) -> Result<()> {
     Ok(())
 }
 
+/// Environment variable overriding the external work root (builds, data, checkpoints).
+const EXTERNAL_ROOT_ENV: &str = "BITOS_AI_EXTERNAL_ROOT";
+/// Default external HDD work root on macOS (`MTS-HHD`).
+const DEFAULT_EXTERNAL_ROOT: &str = "/Volumes/MTS-HHD/bitos-ai";
+
+fn external_root_path() -> std::path::PathBuf {
+    std::env::var_os(EXTERNAL_ROOT_ENV)
+        .filter(|value| !value.is_empty())
+        .map_or_else(
+            || std::path::PathBuf::from(DEFAULT_EXTERNAL_ROOT),
+            std::path::PathBuf::from,
+        )
+}
+
+fn external_root_mounted(root: &std::path::Path) -> bool {
+    if root.is_dir() {
+        return true;
+    }
+    root.parent().is_some_and(std::path::Path::is_dir)
+}
+
+fn format_bytes(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KiB", "MiB", "GiB", "TiB"];
+    let mut value = bytes as f64;
+    let mut unit = 0;
+    while value >= 1024.0 && unit + 1 < UNITS.len() {
+        value /= 1024.0;
+        unit += 1;
+    }
+    format!("{value:.1} {}", UNITS[unit])
+}
+
 fn run_info(
     config_path: &std::path::Path,
     loaded_config: Option<&config::AppConfig>,
+    json: bool,
 ) -> Result<()> {
     let backend = CpuBackend::new();
     let nano = ModelConfig::nano();
@@ -143,6 +195,74 @@ fn run_info(
     backend
         .synchronize()
         .context("CPU backend synchronization failed")?;
+
+    let store = bitos_ai_store::Store::resolve();
+    let model_count = store.list_models().map_or(0, |models| models.len());
+    let features = enabled_features();
+    let available: Vec<String> = bitos_ai_backend::available_backends()
+        .iter()
+        .map(|kind| format!("{kind:?}").to_ascii_lowercase())
+        .collect();
+    let external_root = external_root_path();
+    let external_mounted = external_root_mounted(&external_root);
+    let external_free_bytes = if external_mounted {
+        crate::cmd_doctor::free_disk_bytes(&external_root)
+    } else {
+        None
+    };
+
+    if json {
+        let value = serde_json::json!({
+            "name": "bitos-ai",
+            "version": env!("CARGO_PKG_VERSION"),
+            "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
+            "config": {
+                "path": config_path,
+                "loaded": loaded_config.is_some(),
+                "summary": loaded_config.map(config::AppConfig::summary),
+            },
+            "backend": {
+                "active": backend.name(),
+                "device": format!("{:?}", backend.device()),
+                "available": available,
+            },
+            "features": features,
+            "hardware": {
+                "arch": std::env::consts::ARCH,
+                "os": std::env::consts::OS,
+                "cpu_threads": std::thread::available_parallelism().map_or(1, std::num::NonZeroUsize::get),
+            },
+            "store": {
+                "home": store.paths().home(),
+                "models_dir": store.paths().models_dir(),
+                "registry": store.paths().registry_file(),
+                "registry_exists": store.paths().registry_file().is_file(),
+                "model_count": model_count,
+            },
+            "external_storage": {
+                "env": EXTERNAL_ROOT_ENV,
+                "root": external_root,
+                "mounted": external_mounted,
+                "available_bytes": external_free_bytes,
+                "target_dir": external_root.join("target"),
+                "data_dir": external_root.join("data"),
+                "checkpoints_dir": external_root.join("checkpoints"),
+            },
+            "model_presets": {
+                "nano": nano.estimated_param_count(),
+                "small": ModelConfig::small().estimated_param_count(),
+                "base": ModelConfig::base().estimated_param_count(),
+                "large": ModelConfig::large().estimated_param_count(),
+            },
+            "sample_tensor": {
+                "shape": sample.shape().dims(),
+                "dtype": format!("{:?}", sample.dtype()),
+                "numel": sample.numel(),
+            },
+        });
+        println!("{}", serde_json::to_string_pretty(&value)?);
+        return Ok(());
+    }
 
     println!(
         "BitOS Intelligence (bitos-ai) v{}",
@@ -165,7 +285,7 @@ fn run_info(
         backend.name(),
         backend.device()
     );
-    println!("Enabled features: {}", enabled_features().join(", "));
+    println!("Enabled features: {}", features.join(", "));
     println!(
         "Model presets:    Nano ({:.1}M) | Small ({:.1}M) | Base ({:.1}M) | Large ({:.2}B)",
         (nano.estimated_param_count() as f64) / 1e6,
@@ -179,6 +299,32 @@ fn run_info(
         sample.dtype(),
         sample.numel()
     );
+    println!(
+        "Model store:      {} ({} model(s))",
+        store.paths().models_dir().display(),
+        model_count
+    );
+    if external_mounted {
+        let free = external_free_bytes.map_or_else(
+            || "free space unknown".to_owned(),
+            |bytes| format!("{} free", format_bytes(bytes)),
+        );
+        println!(
+            "External storage: {} (mounted, {free}; override with {EXTERNAL_ROOT_ENV})",
+            external_root.display()
+        );
+        println!(
+            "External paths:   target={} data={} checkpoints={}",
+            external_root.join("target").display(),
+            external_root.join("data").display(),
+            external_root.join("checkpoints").display()
+        );
+    } else {
+        println!(
+            "External storage: {} (not mounted; set {EXTERNAL_ROOT_ENV} or mount MTS-HHD)",
+            external_root.display()
+        );
+    }
     Ok(())
 }
 
@@ -382,6 +528,16 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     }
 
     let security = build_serve_security(args)?;
+    if !is_loopback_bind(&args.bind) && !security.auth_enabled() {
+        tracing::warn!(
+            bind = %args.bind,
+            "binding a non-loopback address without authentication; configure --api-key or --nip98-auth and firewall this port"
+        );
+        eprintln!(
+            "WARNING: binding non-loopback address {} without authentication; configure --api-key or --nip98-auth",
+            args.bind
+        );
+    }
     let rate_limit_summary = security
         .rate_limit_rpm
         .map_or_else(|| "disabled".to_owned(), |rpm| rpm.to_string());
@@ -390,14 +546,20 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
         .map_or_else(|| "unlimited".to_owned(), |limit| limit.to_string());
     let ws_summary = if args.enable_ws { "on" } else { "off" };
     println!(
-        "Auth: bearer_keys={}, nip98={}; rate_limit_rpm={}; request_timeout_secs={}; max_concurrent_requests={}; ws={ws_summary}",
+        "Auth: bearer_keys={}, nip98={}; rate_limit_rpm={}; request_timeout_secs={}; max_concurrent_requests={}; max_body_bytes={}; shutdown_grace_secs={}; ws={ws_summary}",
         security.bearer_api_keys.len(),
         security.enable_nip98_auth,
         rate_limit_summary,
         security.request_timeout_secs,
-        concurrency_summary
+        concurrency_summary,
+        args.max_body_bytes,
+        args.shutdown_grace_secs
     );
-    let mut state = AppState::new(svc).with_ws_enabled(args.enable_ws);
+    let mut state = AppState::new(svc)
+        .with_ws_enabled(args.enable_ws)
+        .with_readiness(bitos_ai_api::Readiness::Loading)
+        .with_max_body_bytes(args.max_body_bytes)
+        .with_shutdown_grace_secs(args.shutdown_grace_secs);
     if let Some(limit) = args.max_concurrent_requests {
         state = state.with_max_concurrent_requests(limit);
     }
@@ -414,8 +576,23 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
         "Starting BitOS Intelligence OpenAI API server on {scheme}://{}",
         args.bind
     );
+    let runtime_paths = bitos_ai_store::StorePaths::resolve();
+    let port = args
+        .bind
+        .rsplit_once(':')
+        .and_then(|(_, port)| port.parse::<u16>().ok())
+        .unwrap_or(0);
+    let runtime_record = bitos_ai_store::RuntimeRecord::new(
+        std::process::id(),
+        args.bind.clone(),
+        port,
+        info.target_model_name.clone(),
+    );
+    if let Err(err) = bitos_ai_store::write_runtime_state(&runtime_paths, &runtime_record) {
+        tracing::warn!(error = %err, "failed to write runtime state file");
+    }
     let rt = tokio::runtime::Runtime::new().context("failed to start tokio runtime")?;
-    if let Some(tls) = tls {
+    let result = if let Some(tls) = tls {
         rt.block_on(bitos_ai_api::serve_tls_with_security(
             &args.bind, state, security, tls,
         ))
@@ -425,7 +602,33 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
             &args.bind, state, security,
         ))
         .context("HTTP server failed")
+    };
+    let _ = bitos_ai_store::remove_runtime_state(&runtime_paths, std::process::id());
+    result
+}
+
+/// Returns true when the `host:port` bind address only listens on loopback
+/// (`127.0.0.0/8`, `::1`, or `localhost`).
+#[cfg(feature = "http")]
+fn is_loopback_bind(bind: &str) -> bool {
+    let trimmed = bind.trim();
+    if let Some(rest) = trimmed.strip_prefix('[')
+        && let Some((host, _)) = rest.split_once(']')
+    {
+        return host
+            .parse::<std::net::Ipv6Addr>()
+            .is_ok_and(|ip| ip.is_loopback());
     }
+    if let Some((host, _)) = trimmed.rsplit_once(':') {
+        let host = host.trim_matches(|c| c == '[' || c == ']');
+        if host.eq_ignore_ascii_case("localhost") {
+            return true;
+        }
+        return host
+            .parse::<std::net::IpAddr>()
+            .is_ok_and(|ip| ip.is_loopback());
+    }
+    trimmed.eq_ignore_ascii_case("localhost")
 }
 
 #[cfg(not(feature = "http"))]
@@ -569,13 +772,43 @@ fn run_eval(args: &cli::EvalArgs) -> Result<()> {
     Ok(())
 }
 
+/// True when the parsed command is `bitos-ai config init` (which may create a missing `--config` file).
+fn is_config_init_command(matches: &clap::ArgMatches) -> bool {
+    matches
+        .subcommand()
+        .is_some_and(|(name, sub)| name == "config" && sub.subcommand_name() == Some("init"))
+}
+
 /// Resolve parsed CLI arguments with precedence: explicit CLI flags > `BITOS_AI_*` env vars
 /// > TOML config file > built-in defaults.
 fn resolve_cli(matches: &clap::ArgMatches) -> Result<(Cli, Option<config::AppConfig>)> {
     let mut cli = Cli::from_arg_matches(matches).context("failed to parse CLI arguments")?;
     let config_is_explicit = matches.value_source("config") != Some(ValueSource::DefaultValue);
-    let loaded = config::load_optional(&cli.config, config_is_explicit)
-        .with_context(|| format!("failed to load config {}", cli.config.display()))?;
+    let allow_missing_config = is_config_init_command(matches);
+    let (config_path, config_explicit) = if config_is_explicit {
+        (cli.config.clone(), !allow_missing_config)
+    } else {
+        let home_config = bitos_ai_store::StorePaths::resolve().config_file();
+        if home_config.is_file() {
+            (home_config, true)
+        } else {
+            (cli.config.clone(), false)
+        }
+    };
+    let doctor_command = matches
+        .subcommand()
+        .is_some_and(|(name, _)| name == "doctor");
+    let loaded = match config::load_optional(&config_path, config_explicit) {
+        Ok(loaded) => loaded,
+        Err(_) if doctor_command && config_path.is_file() => None,
+        Err(err) => {
+            return Err(err)
+                .with_context(|| format!("failed to load config {}", config_path.display()));
+        }
+    };
+    if loaded.is_some() || config_path != cli.config {
+        cli.config = config_path;
+    }
     if let Some(cfg) = &loaded {
         cfg.apply_defaults(&mut cli, matches)
             .with_context(|| format!("failed to apply config {}", cli.config.display()))?;
@@ -587,6 +820,11 @@ fn main() -> Result<()> {
     init_tracing();
     let matches = Cli::command().get_matches();
     let (cli, loaded_config) = resolve_cli(&matches)?;
+    let allow_demo = cli.allow_demo
+        || loaded_config
+            .as_ref()
+            .is_none_or(|cfg| cfg.model.allow_demo);
+    model_io::set_demo_fallback_allowed(allow_demo);
     if let Some(cfg) = &loaded_config {
         configure_device(cfg)
             .with_context(|| format!("failed to apply device config {}", cli.config.display()))?;
@@ -598,7 +836,12 @@ fn main() -> Result<()> {
     );
 
     match &cli.command {
-        Commands::Info => run_info(&cli.config, loaded_config.as_ref())?,
+        Commands::Info(args) => run_info(&cli.config, loaded_config.as_ref(), args.json)?,
+        Commands::Config { action } => cmd_config::run_config_action(action, &cli.config)?,
+        Commands::Doctor(args) => cmd_doctor::run_doctor(args, &cli.config)?,
+        Commands::Ps(args) => cmd_doctor::run_ps(args)?,
+        Commands::Bench(args) => cmd_bench::run_bench(args)?,
+        Commands::Model { action } => cmd_model::run_model_action(action, &cli.config)?,
         Commands::Tokenizer { action } => match action {
             TokenizerAction::Train {
                 input,
@@ -778,6 +1021,8 @@ mod serve_security_tests {
             enable_ws: true,
             draft_model: None,
             draft_k: 4,
+            max_body_bytes: 1_048_576,
+            shutdown_grace_secs: 30,
         }
     }
 

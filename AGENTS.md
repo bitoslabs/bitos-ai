@@ -10,7 +10,7 @@ Instructions and engineering rules for AI coding agents and human contributors w
 - **License:** Apache-2.0 (source code only; model weights & datasets carry separate provenance/licenses per `ADR-006`).
 - **Key Docs:**
   - `docs/PLAN.md` — Master roadmap & milestones (`M0`–`M7`)
-  - `docs/EPICS_AND_TASKS.md` — Full task backlog (`EPIC-01`..`EPIC-11`, `T-01.1`..`T-11.4`)
+  - `docs/EPICS_AND_TASKS.md` — Full task backlog (`EPIC-01`..`EPIC-12`, `T-01.1`..`T-12.12`)
   - `docs/CODING_ARCHITECTURE.md` — Architecture patterns (Hexagonal + Data-Oriented Design + SOLID/SRP) & Rust coding rules
   - `docs/FEATURES_AND_OPTIONS.md` — Cargo features, CLI flags, config schema
   - `docs/NOSTR_INTERNET_AI.md` — Nostr Control Plane + QUIC Data Plane + Edge/Idle-Compute design
@@ -29,6 +29,7 @@ bitos-ai-cli (composition root)
  ├── bitos-ai-train (Pretrain/SFT/DPO/Eval) ──▶ bitos-ai-core, bitos-ai-model, bitos-ai-data
  ├── bitos-ai-infer (Generation/Sampling)   ──▶ bitos-ai-core, bitos-ai-model, bitos-ai-tokenizer, bitos-ai-quant
  ├── bitos-ai-quant (Q8_0/Q4_0/Q4_K)        ──▶ bitos-ai-core
+ ├── bitos-ai-store (Model store/Registry)   ──▶ bitos-ai-model, bitos-ai-core
  ├── bitos-ai-data  (Shards/DataLoader)     ──▶ bitos-ai-tokenizer
  ├── bitos-ai-model (Transformer/Registry)  ──▶ bitos-ai-core
  ├── bitos-ai-backend (CPU/Metal/CUDA/etc.) ──▶ bitos-ai-core

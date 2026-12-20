@@ -14,6 +14,7 @@ http = [
     "dep:serde_json",
     "dep:futures-util",
     "dep:tokio-rustls",
+    "dep:tracing",
 ]
 ws = ["http", "axum/ws"]
 
@@ -25,7 +26,8 @@ bitos-ai-tokenizer.workspace = true
 thiserror.workspace = true
 
 axum = { workspace = true, optional = true }
-tokio = { workspace = true, optional = true, features = ["time", "io-util"] }
+tokio = { workspace = true, optional = true, features = ["time", "io-util", "signal"] }
+tracing = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }

@@ -8,6 +8,8 @@ dtype = "f32"               # f32 | bf16 | f16
 
 [model]
 preset = "nano"             # nano | small | base | large
+default_model = ""          # registered model id used when --model is omitted
+allow_demo = true           # allow deterministic demo model fallback when no model is configured
 vocab_size = 32000
 d_model = 256
 n_layers = 6

@@ -28,7 +28,7 @@ use rustls::{ClientConfig, ClientConnection, RootCertStore, StreamOwned};
 use crate::cli::{ChatArgs, RuntimeModeArg};
 use crate::model_io::{LoadedLocalModel, LoadedTokenizer, load_local_model};
 
-const DEFAULT_SYSTEM_PROMPT: &str =
+pub(crate) const DEFAULT_SYSTEM_PROMPT: &str =
     "You are BitOS Intelligence, a helpful local-first AI assistant.";
 const DRAFT_K_MIN: usize = 1;
 const DRAFT_K_MAX: usize = 16;

@@ -9,7 +9,7 @@
 ## Documentation
 
 - [Master Plan & Roadmap (`M0`–`M7`)](docs/PLAN.md)
-- [Full System Epics & Developer Task Backlog (`EPIC-01`..`EPIC-11`)](docs/EPICS_AND_TASKS.md)
+- [Full System Epics & Developer Task Backlog (`EPIC-01`..`EPIC-12`)](docs/EPICS_AND_TASKS.md)
 - [Architecture Decision Records (`ADR-001`..`ADR-008`)](docs/adr/ADR.md)
 - [Coding Architecture & Rust Engineering Rules](docs/CODING_ARCHITECTURE.md)
 - [AI Agent & Developer Instructions](AGENTS.md)
@@ -26,6 +26,7 @@
 | `bitos-ai-backend` | `Backend` trait, CPU/SIMD, Metal, CUDA, wgpu, optional Candle/Burn adapters |
 | `bitos-ai-tokenizer` | Multilingual Byte-level BPE trainer, encoder/decoder, chat templates |
 | `bitos-ai-model` | Decoder-only Transformer (RoPE, GQA, SwiGLU, KV-Cache), external model loader & Model Registry |
+| `bitos-ai-store` | Local model store: home/XDG paths, registry v2, atomic metadata, locking, runtime state |
 | `bitos-ai-data` | Ingestion, cleaning, deduplication, Nostr WoT collector, `mmap` shards, DataLoader |
 | `bitos-ai-train` | AdamW, Pre-training, SFT, DPO, LoRA, evaluation benchmarks, DiLoCo |
 | `bitos-ai-infer` | Autoregressive generation, sampling, streaming, continuous batching, speculative decoding |

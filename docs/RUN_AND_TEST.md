@@ -53,6 +53,34 @@ Notes:
 - Use `RELEASE=1` with Make targets to run them with the release binary, e.g.
   `make train RELEASE=1 CONFIG=configs/mac-m1.toml SHARD=... TOKENIZER=... MAX_STEPS=100`.
 
+### 1.2 Easy runner & external HDD (`MTS-HHD`)
+
+For quick runs and to keep large build/output data on the external drive, use
+`scripts/run.sh` (or the `make hello` / `make build-ext` shortcuts):
+
+```bash
+./scripts/run.sh build            # release build into /Volumes/MTS-HHD/bitos-ai/target
+./scripts/run.sh info --json      # info includes external_storage paths/mount/space
+./scripts/run.sh hello            # one-shot "Hello" chat smoke (lao-nano-1)
+./scripts/run.sh sabaidee         # one-shot Lao "ສະບາຍດີ" chat smoke
+./scripts/run.sh chat             # interactive chat with lao-nano-1
+./scripts/run.sh train --stage sft --resume data/model.safetensors \
+  --data data/corpus/train.txt --tokenizer data/tokenizer_lao.json --max-steps 300
+```
+
+How it chooses storage:
+
+- External root defaults to `/Volumes/MTS-HHD/bitos-ai` with subdirectories
+  `target/`, `data/`, `checkpoints/`.
+- Override the root with `BITOS_AI_EXTERNAL_ROOT=/path/to/root`.
+- If the drive is not mounted, `run.sh` falls back to the repository-local
+  `target/` and `data/`. Force local with `BITOS_AI_USE_EXTERNAL=0`.
+- `bitos-ai info` shows the resolved external root, mount status, free space,
+  and the `target`/`data`/`checkpoints` paths (JSON field `external_storage`).
+- `make external-info` prints the paths and `df -h`; `make build-ext` builds into
+  `$(EXTERNAL_ROOT)/target`; `make hello` / `make hello-lao` run quick smoke
+  checks against `HELLO_MODEL` (`data/lao-nano-1.safetensors` by default).
+
 ---
 
 ## 2. Makefile Quick Reference
@@ -222,8 +250,7 @@ Example corpus (`data/corpus/train.txt`) — each non-empty line is a document:
 ```text
 BitOS Intelligence is a local-first Rust AI system.
 ສະບາຍດີ! ຍິນດີຕ້ອນຮັບສູ່ BitOS Intelligence ພາສາລາວ.
-Janjao, also known as Chanthavong Nounta, is a builder of BitOS Intelligence.
-Janjao ຫຼື Chanthavong Nounta ແມ່ນນັກສ້າງ ແລະ ຜູ້ພັດທະນາທີ່ສ້າງ BitOS.
+ບິດທິໂອເອັສ ເປັນລະບົບ AI ທີ່ຂຽນດ້ວຍ Rust ແລະ ຮັບຮອງພາສາລາວ, ໄທ ແລະ ອັງກິດ.
 ```
 
 ### Step 2 — Train tokenizer

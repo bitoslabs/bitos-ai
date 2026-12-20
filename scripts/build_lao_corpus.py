@@ -10,12 +10,14 @@ Inputs (all under datasets/lao/, gitignored):
   - yunshan/{train,dev,test}.txt            GKLMIP/Yunshan-Cup-2020 (license unspecified)
   - data/corpus/lao_chat.jsonl              starter instruction data (messages format)
   - data/corpus/lao_domains.jsonl           domain chat data (garden, farmer, farm, frame, live, market, pharmacy)
+  - data/corpus/owner_chat.jsonl            owner/identity chat data generated from owner.txt
 
 Outputs (data/corpus/, gitignored):
   - lao_wiki.txt       one Wikipedia article per line
   - lao_parallel.txt   Lao sentences from the Thai-Lao parallel corpus
   - lao_chat.txt       starter chat samples flattened to one line each
   - lao_domains.txt    domain chat samples flattened to one line each
+  - owner_chat.txt     owner/identity chat samples flattened to one line each
   - lao_mot.txt        MOT news articles (articles only; no audio/video/photo captions)
   - lao_fineweb2.txt   FineWeb-2 Lao web documents (one document per line)
   - lao_hvulao.txt     HVULao_NLP training sentences (test 1k held out)
@@ -288,6 +290,11 @@ def main() -> None:
         default=DEFAULT_OUT_DIR / "lao_domains.jsonl",
     )
     parser.add_argument(
+        "--owner-chat-jsonl",
+        type=Path,
+        default=DEFAULT_OUT_DIR / "owner_chat.jsonl",
+    )
+    parser.add_argument(
         "--skip-full",
         action="store_true",
         help="Do not write lao_full.txt (train.txt + lao_fineweb2.txt)",
@@ -316,6 +323,7 @@ def main() -> None:
     )
     chat_docs = dedup(parse_chat_jsonl(args.chat_jsonl))
     domain_docs = dedup(parse_chat_jsonl(args.domain_chat_jsonl))
+    owner_chat_docs = dedup(parse_chat_jsonl(args.owner_chat_jsonl))
 
     fineweb_parquet = data_dir / "fineweb2" / "lao_Laoo_train.parquet"
     mot_root = data_dir / "mot" / "extracted" / "lao_lao_voanews"
@@ -333,6 +341,7 @@ def main() -> None:
     write_lines(out_dir / "lao_parallel.txt", parallel_docs)
     write_lines(out_dir / "lao_chat.txt", chat_docs)
     write_lines(out_dir / "lao_domains.txt", domain_docs)
+    write_lines(out_dir / "owner_chat.txt", owner_chat_docs)
 
     mot_docs = dedup(extract_mot(mot_root))
     write_lines(out_dir / "lao_mot.txt", mot_docs)
@@ -358,6 +367,7 @@ def main() -> None:
         + parallel_docs
         + chat_docs
         + domain_docs
+        + owner_chat_docs
         + mot_docs
         + hvulao_docs
         + yunshan_docs
@@ -380,12 +390,20 @@ def main() -> None:
             "documents": len(domain_docs),
             "license": "repository-generated (Apache-2.0); no third-party text copied",
         },
+        "generated_owner_chat": {
+            "file": "data/corpus/owner_chat.jsonl",
+            "generator": "local owner-chat generator (kept outside the public repo)",
+            "source": "data/corpus/owner.txt",
+            "documents": len(owner_chat_docs),
+            "license": "repository-generated (Apache-2.0); no third-party text copied",
+        },
         "counts": {
             "base": len(base_docs),
             "wiki": len(wiki_docs),
             "parallel": len(parallel_docs),
             "chat": len(chat_docs),
             "domain_chat": len(domain_docs),
+            "owner_chat": len(owner_chat_docs),
             "mot_articles": len(mot_docs),
             "hvulao_train": len(hvulao_docs),
             "yunshan_train_dev": len(yunshan_docs),
@@ -517,6 +535,7 @@ def main() -> None:
     print(f"Wrote {out_dir / 'lao_parallel.txt'} ({len(parallel_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_chat.txt'} ({len(chat_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_domains.txt'} ({len(domain_docs)} docs)")
+    print(f"Wrote {out_dir / 'owner_chat.txt'} ({len(owner_chat_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_mot.txt'} ({len(mot_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_hvulao.txt'} ({len(hvulao_docs)} docs)")
     print(f"Wrote {out_dir / 'lao_yunshan.txt'} ({len(yunshan_docs)} docs)")
@@ -539,7 +558,9 @@ def main() -> None:
             yunshan_dev,
             yunshan_test,
             args.domain_chat_jsonl,
+            args.owner_chat_jsonl,
             out_dir / "lao_domains.txt",
+            out_dir / "owner_chat.txt",
             out_dir / "train.txt",
             full_path,
         ]

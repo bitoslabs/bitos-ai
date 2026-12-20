@@ -7,6 +7,7 @@
 
 use std::path::Path;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use anyhow::{Context, Result, bail};
 use bitos_ai_infer::{InferenceModel, QuantizedTransformer};
@@ -24,6 +25,14 @@ const DEFAULT_DEMO_MAX_SEQ_LEN: usize = 512;
 const DEFAULT_DEMO_ROPE_THETA: f32 = 10_000.0;
 const DEFAULT_DEMO_RMS_NORM_EPS: f32 = 1e-5;
 const DEFAULT_DEMO_SEED: u64 = 42;
+
+/// Whether the built-in demo model may be used when `--model` is omitted.
+static DEMO_FALLBACK_ALLOWED: AtomicBool = AtomicBool::new(true);
+
+/// Configure whether the built-in demo model fallback is permitted (from config/CLI).
+pub fn set_demo_fallback_allowed(allowed: bool) {
+    DEMO_FALLBACK_ALLOWED.store(allowed, Ordering::Relaxed);
+}
 
 /// Loaded tokenizer variant supporting the built-in byte-level tokenizer and BPE files.
 #[derive(Debug, Clone)]
@@ -301,12 +310,57 @@ fn load_btq_model(model_path: &Path) -> Result<(ModelConfig, LoadedModel)> {
 
 /// Load a real `.safetensors` or `.btq` model when `model_path` is provided, otherwise build
 /// the deterministic tiny demo model and byte-level tokenizer.
+/// Resolved model argument (direct file path or registered model id/hash).
+pub struct ResolvedModelSpec {
+    pub weights_path: std::path::PathBuf,
+    pub tokenizer_path: Option<std::path::PathBuf>,
+    pub model_name: Option<String>,
+}
+
+/// Resolve a `--model` argument that may be either an existing file path or a
+/// registered model id/SHA-256 from the local store.
+pub fn resolve_model_spec(spec: &Path) -> Result<ResolvedModelSpec> {
+    if spec.is_file() {
+        return Ok(ResolvedModelSpec {
+            weights_path: spec.to_path_buf(),
+            tokenizer_path: None,
+            model_name: None,
+        });
+    }
+    let store = bitos_ai_store::Store::resolve();
+    let raw = spec.to_string_lossy();
+    match store.resolve_model_arg(&raw) {
+        Ok(resolved) => Ok(ResolvedModelSpec {
+            weights_path: resolved.weights_path,
+            tokenizer_path: resolved.tokenizer_path,
+            model_name: resolved.entry.map(|entry| entry.id),
+        }),
+        Err(bitos_ai_store::StoreError::ModelNotFound(_)) => {
+            bail!("model file does not exist: {}", spec.display())
+        }
+        Err(err) => Err(err).with_context(|| {
+            format!(
+                "failed to resolve model `{}` from the local store (set BITOS_AI_HOME or import with `bitos-ai model import`)",
+                spec.display()
+            )
+        }),
+    }
+}
+
 pub fn load_local_model(
     model_path: Option<&Path>,
     tokenizer_path: Option<&Path>,
     default_demo_name: &str,
 ) -> Result<LoadedLocalModel> {
     let Some(model_path) = model_path else {
+        if !DEMO_FALLBACK_ALLOWED.load(Ordering::Relaxed) {
+            bail!(
+                "no --model configured and demo fallback is disabled by config ([model].allow_demo = false); configure `[model].default_model`, pass `--model <id|path>`, or pass `--allow-demo`"
+            );
+        }
+        tracing::warn!(
+            "no --model configured; using deterministic demo model (run `bitos-ai model list` / `bitos-ai model default <id>`)"
+        );
         let tokenizer = LoadedTokenizer::byte();
         let config = demo_config(tokenizer.vocab_size());
         let model = TransformerLM::new(config.clone(), DEFAULT_DEMO_SEED)
@@ -319,9 +373,12 @@ pub fn load_local_model(
         });
     };
 
-    if !model_path.exists() {
-        bail!("model file does not exist: {}", model_path.display());
-    }
+    let resolved = resolve_model_spec(model_path)?;
+    let model_path = resolved.weights_path.as_path();
+    let tokenizer_path = tokenizer_path.or(resolved.tokenizer_path.as_deref());
+    let model_name = resolved
+        .model_name
+        .unwrap_or_else(|| model_path.display().to_string());
 
     let (config, model) = if has_btq_extension(model_path) {
         load_btq_model(model_path)?
@@ -346,7 +403,7 @@ pub fn load_local_model(
         config,
         model,
         tokenizer,
-        model_name: model_path.display().to_string(),
+        model_name,
     })
 }
 

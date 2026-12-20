@@ -14,13 +14,20 @@ endif
 CONFIG ?= configs/default.toml
 CONFIG_FLAG := --config "$(CONFIG)"
 
+# External HDD work root (MTS-HHD) for builds/outputs; override with EXTERNAL_ROOT=...
+EXTERNAL_ROOT ?= /Volumes/MTS-HHD/bitos-ai
+EXTERNAL_TARGET ?= $(EXTERNAL_ROOT)/target
+
 # Training pipeline inputs/outputs
 DATA_DIR ?= data
 CORPUS ?= $(DATA_DIR)/corpus/train.txt
 TOKENIZER ?= $(DATA_DIR)/tokenizer.json
+TOKENIZER_LAO ?= $(DATA_DIR)/tokenizer_lao.json
 SHARDS ?= $(DATA_DIR)/shards
 SHARD ?= $(SHARDS)/train.bin
-MODEL ?= $(DATA_DIR)/nano-lao.safetensors
+MODEL ?= $(DATA_DIR)/lao-nano-1.safetensors
+HELLO_MODEL ?= $(DATA_DIR)/lao-nano-1.safetensors
+HELLO_MAX_TOKENS ?= 60
 QUANTIZED ?= $(DATA_DIR)/nano-q4.btq
 ADAPTER ?= $(DATA_DIR)/adapter.btla
 NOSTR_OUTPUT ?= $(DATA_DIR)/nostr.bin
@@ -53,9 +60,9 @@ ARGS ?=
 .PHONY: help build build-release build-metal build-edge build-full info check \
 	fmt fmt-check clippy test test-backend test-chat test-e2e all-features \
 	edge-check e2e e2e-local pipeline tokenizer data data-nostr-sync train \
-	bench-m1 eval chat chat-demo chat-model serve serve-demo chat-remote quantize \
+	bench-m1 eval chat chat-demo chat-model hello hello-lao serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
-	clean-artifacts check-corpus
+	clean-artifacts check-corpus external-info build-ext run
 
 help:
 	@echo "BitOS Intelligence — make targets"
@@ -66,7 +73,9 @@ help:
 	@echo "  make build-metal       Release build with Metal + HTTP/WS + Nostr"
 	@echo "  make build-edge        Edge/Raspberry Pi feature profile build"
 	@echo "  make build-full        Full distributed cluster feature build"
-	@echo "  make info              Show hardware/features/config info"
+	@echo "  make build-ext         Release build into $(EXTERNAL_TARGET)"
+	@echo "  make external-info     Show external HDD ($(EXTERNAL_ROOT)) paths and free space"
+	@echo "  make info              Show hardware/features/config/external-storage info"
 	@echo "  make fmt               Format workspace"
 	@echo "  make fmt-check         Check formatting"
 	@echo "  make clippy            Clippy all targets + all features (-D warnings)"
@@ -94,9 +103,12 @@ help:
 	@echo "  make chat              Interactive local chat (demo model)"
 	@echo "  make chat-demo         Alias for make chat"
 	@echo "  make chat-model        Interactive local chat with $(MODEL)"
+	@echo "  make hello             One-shot chat smoke: sends 'Hello' to $(HELLO_MODEL)"
+	@echo "  make hello-lao         One-shot Lao greeting smoke: sends 'ສະບາຍດີ'"
 	@echo "  make serve             Start HTTP API server with $(MODEL)"
 	@echo "  make serve-demo        Start HTTP API server with demo model"
 	@echo "  make chat-remote       Chat against $(ENDPOINT)"
+	@echo "  make run ARGS=...      Easy runner script (scripts/run.sh; uses external HDD when mounted)"
 	@echo ""
 	@echo "All other CLI commands (ARGS is passed to the subcommand):"
 	@echo "  make blossom ARGS=...       Blossom BUD-01 blob server (defaults if ARGS empty)"
@@ -119,6 +131,9 @@ help:
 	@echo "  make bench-m1"
 	@echo "  make hub ARGS=\"search --relays wss://relay.example --kind dataset\""
 	@echo "  make p2p ARGS=\"keygen --output certs --nodes 2\""
+	@echo "  make hello HELLO_MODEL=$(HELLO_MODEL) RELEASE=1"
+	@echo "  make build-ext EXTERNAL_ROOT=/Volumes/MTS-HHD/bitos-ai"
+	@echo "  make run ARGS=\"hello\"  (or: ./scripts/run.sh hello)"
 	@echo "See docs/RUN_AND_TEST.md for full details."
 
 build:
@@ -138,6 +153,22 @@ build-full:
 
 info: $(BUILD_TARGET)
 	$(BIN) info
+
+external-info:
+	@echo "External root:   $(EXTERNAL_ROOT)"
+	@echo "External target: $(EXTERNAL_TARGET)"
+	@if [ -d "$(EXTERNAL_ROOT)" ]; then \
+		du -sh "$(EXTERNAL_ROOT)" 2>/dev/null || true; \
+		df -h "$(EXTERNAL_ROOT)"; \
+	else \
+		echo "External root not found (is MTS-HHD mounted?)"; \
+	fi
+
+build-ext:
+	CARGO_TARGET_DIR="$(EXTERNAL_TARGET)" $(CARGO) build --release -p bitos-ai-cli --features "simd"
+
+run:
+	./scripts/run.sh $(ARGS)
 
 fmt:
 	$(CARGO) fmt --all
@@ -239,6 +270,16 @@ chat-demo: chat
 
 chat-model: $(BUILD_TARGET)
 	$(BIN) chat --mode local --model "$(MODEL)" --tokenizer "$(TOKENIZER)" $(CHAT_ARGS)
+
+hello: $(BUILD_TARGET)
+	@printf 'Hello\n/exit\n' | $(BIN) $(CONFIG_FLAG) chat --mode local \
+		--model "$(HELLO_MODEL)" --tokenizer "$(TOKENIZER_LAO)" \
+		--max-tokens "$(HELLO_MAX_TOKENS)"
+
+hello-lao: $(BUILD_TARGET)
+	@printf 'ສະບາຍດີ\n/exit\n' | $(BIN) $(CONFIG_FLAG) chat --mode local \
+		--model "$(HELLO_MODEL)" --tokenizer "$(TOKENIZER_LAO)" \
+		--max-tokens "$(HELLO_MAX_TOKENS)"
 
 serve: $(BUILD_TARGET)
 	$(BIN) serve --bind "$(BIND)" --model "$(MODEL)" --tokenizer "$(TOKENIZER)" $(SERVE_ARGS)

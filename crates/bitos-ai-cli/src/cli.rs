@@ -21,15 +21,36 @@ pub struct Cli {
     )]
     pub config: PathBuf,
 
+    /// Allow falling back to the built-in deterministic demo model when `--model` is omitted.
+    #[arg(long, global = true)]
+    pub allow_demo: bool,
+
     /// Subcommand to execute.
     #[command(subcommand)]
     pub command: Commands,
 }
 
 #[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
 pub enum Commands {
     /// Show hardware, enabled Cargo features, backend & model preset info.
-    Info,
+    Info(InfoArgs),
+    /// Inspect, validate, or initialize the runtime configuration file.
+    Config {
+        #[command(subcommand)]
+        action: ConfigAction,
+    },
+    /// Diagnose configuration, backend, store permissions, models, and server readiness.
+    Doctor(DoctorArgs),
+    /// List running BitOS Intelligence server processes from runtime state.
+    Ps(PsArgs),
+    /// Benchmark inference latency and throughput for a model id or file path.
+    Bench(BenchArgs),
+    /// Manage locally installed models (import, list, show, verify, remove, default).
+    Model {
+        #[command(subcommand)]
+        action: ModelAction,
+    },
     /// Train or inspect the multilingual Byte-level BPE tokenizer (EN/TH/LO/code).
     Tokenizer {
         #[command(subcommand)]
@@ -78,6 +99,246 @@ pub enum Commands {
         #[command(subcommand)]
         action: P2pAction,
     },
+}
+
+/// Arguments for `bitos-ai info`.
+#[derive(Debug, Args)]
+pub struct InfoArgs {
+    /// Print the system information as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Configuration subcommands (`bitos-ai config ...`).
+#[derive(Debug, Subcommand)]
+pub enum ConfigAction {
+    /// Print the resolved configuration and its source path.
+    Show(ConfigShowArgs),
+    /// Validate the configuration file and report errors.
+    Validate(ConfigValidateArgs),
+    /// Write a commented default configuration file.
+    Init(ConfigInitArgs),
+    /// Print the effective configuration file path.
+    Path(ConfigPathArgs),
+}
+
+/// Arguments for `bitos-ai config show`.
+#[derive(Debug, Args)]
+pub struct ConfigShowArgs {
+    /// Print the configuration as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai config validate`.
+#[derive(Debug, Args)]
+pub struct ConfigValidateArgs {
+    /// Print the validation result as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai config init`.
+#[derive(Debug, Args)]
+pub struct ConfigInitArgs {
+    /// Overwrite an existing configuration file.
+    #[arg(long)]
+    pub force: bool,
+    /// Write the configuration to this path instead of the effective config path.
+    #[arg(long)]
+    pub output: Option<PathBuf>,
+    /// Print the written path as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai config path`.
+#[derive(Debug, Args)]
+pub struct ConfigPathArgs {
+    /// Print the path as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai doctor`.
+#[derive(Debug, Args)]
+pub struct DoctorArgs {
+    /// Print structured check results as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Apply safe fixes (create dirs, chmod, clean stale locks/runtime/temp files).
+    #[arg(long)]
+    pub fix: bool,
+}
+
+/// Arguments for `bitos-ai ps`.
+#[derive(Debug, Args)]
+pub struct PsArgs {
+    /// Print running servers as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai bench`.
+#[derive(Debug, Args)]
+pub struct BenchArgs {
+    /// Registered model id / SHA-256 prefix or a model file path.
+    pub model: String,
+    /// Number of prompt tokens to prefill (default 32).
+    #[arg(long, default_value_t = 32)]
+    pub prompt_tokens: usize,
+    /// Number of output tokens to generate (default 16).
+    #[arg(long, default_value_t = 16)]
+    pub output_tokens: usize,
+    /// Print benchmark metrics as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Local model store subcommands (`bitos-ai model ...`).
+#[derive(Debug, Subcommand)]
+#[allow(clippy::large_enum_variant)]
+pub enum ModelAction {
+    /// List installed models from the local store.
+    List(ModelListArgs),
+    /// Show metadata for an installed model id/hash or a model file path.
+    Show(ModelShowArgs),
+    /// Import a model weights file (and optional tokenizer) into the local store.
+    #[command(disable_version_flag = true)]
+    Import(ModelImportArgs),
+    /// Remove one or more models from the local store.
+    Remove(ModelRemoveArgs),
+    /// Verify SHA-256 checksums of installed models.
+    Verify(ModelVerifyArgs),
+    /// Show or set the default model used when `--model` is omitted.
+    Default(ModelDefaultArgs),
+    /// Print the resolved weights path for a model id/hash or file path.
+    Path(ModelPathArgs),
+}
+
+/// Sort order for `bitos-ai model list`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum ModelSortArg {
+    Name,
+    Size,
+    Modified,
+}
+
+/// Arguments for `bitos-ai model list`.
+#[derive(Debug, Args)]
+pub struct ModelListArgs {
+    /// Print the model list as a JSON array.
+    #[arg(long)]
+    pub json: bool,
+    /// Sort order: name, size, or modified.
+    #[arg(long, value_enum, default_value_t = ModelSortArg::Name)]
+    pub sort: ModelSortArg,
+}
+
+/// Arguments for `bitos-ai model show`.
+#[derive(Debug, Args)]
+pub struct ModelShowArgs {
+    /// Registered model id / SHA-256 (prefix) or a model file path.
+    pub model: String,
+    /// Print the model metadata as JSON.
+    #[arg(long)]
+    pub json: bool,
+    /// Show all metadata fields (including tokenizer and timestamps).
+    #[arg(long)]
+    pub verbose: bool,
+}
+
+/// Arguments for `bitos-ai model import`.
+#[derive(Debug, Args)]
+pub struct ModelImportArgs {
+    /// Path to a `.safetensors`, `.btq`, or other model weights file.
+    pub path: PathBuf,
+    /// Model identifier to register (defaults to the source file stem).
+    #[arg(long)]
+    pub id: Option<String>,
+    /// Model version string (default `0.1.0`).
+    #[arg(long)]
+    pub version: Option<String>,
+    /// Architecture label (default `unknown`).
+    #[arg(long)]
+    pub architecture: Option<String>,
+    /// License identifier or statement (ADR-006; default `unspecified`).
+    #[arg(long)]
+    pub license: Option<String>,
+    /// Provenance/source description (defaults to the source path).
+    #[arg(long)]
+    pub provenance: Option<String>,
+    /// Optional tokenizer JSON copied into the local store alongside the model.
+    #[arg(long)]
+    pub tokenizer: Option<PathBuf>,
+    /// Quantization label (`none`, `q8_0`, `q4_0`, `q4_k`).
+    #[arg(long)]
+    pub quantization: Option<String>,
+    /// Format override (defaults to file extension).
+    #[arg(long)]
+    pub format: Option<String>,
+    /// Tag to attach to the model entry (repeatable).
+    #[arg(long = "tag")]
+    pub tags: Vec<String>,
+    /// Replace an existing entry with the same id.
+    #[arg(long)]
+    pub force: bool,
+    /// Print the registered model entry as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai model remove`.
+#[derive(Debug, Args)]
+pub struct ModelRemoveArgs {
+    /// Model ids or SHA-256 prefixes to remove.
+    #[arg(required = true, num_args = 1..)]
+    pub ids: Vec<String>,
+    /// Also delete model/tokenizer files owned by the local store.
+    #[arg(long)]
+    pub delete_files: bool,
+    /// Confirm deletion without prompting.
+    #[arg(long)]
+    pub yes: bool,
+    /// Print a JSON summary.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai model verify`.
+#[derive(Debug, Args)]
+pub struct ModelVerifyArgs {
+    /// Model ids or SHA-256 prefixes to verify (omit with `--all`).
+    pub ids: Vec<String>,
+    /// Verify every registered model.
+    #[arg(long)]
+    pub all: bool,
+    /// Print verification outcomes as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai model default`.
+#[derive(Debug, Args)]
+pub struct ModelDefaultArgs {
+    /// Registered model id to set as the default (omit to show current default).
+    pub model: Option<String>,
+    /// Clear the configured default model.
+    #[arg(long, conflicts_with = "model")]
+    pub clear: bool,
+    /// Print the result as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai model path`.
+#[derive(Debug, Args)]
+pub struct ModelPathArgs {
+    /// Registered model id / SHA-256 (prefix) or a model file path.
+    pub model: String,
+    /// Print the resolved paths as JSON.
+    #[arg(long)]
+    pub json: bool,
 }
 
 /// P2P subcommands for the QUIC P2P stack.
@@ -517,6 +778,12 @@ pub struct ServeArgs {
     /// Draft tokens proposed per target verification step (1..=16; default 4).
     #[arg(long, env = "BITOS_AI_DRAFT_K", default_value_t = 4)]
     pub draft_k: usize,
+    /// Maximum accepted HTTP request body size in bytes (default 1 MiB).
+    #[arg(long, env = "BITOS_AI_MAX_BODY_BYTES", default_value_t = 1_048_576)]
+    pub max_body_bytes: usize,
+    /// Seconds to drain in-flight requests on SIGINT/SIGTERM before exiting (0 = no drain wait).
+    #[arg(long, env = "BITOS_AI_SHUTDOWN_GRACE_SECS", default_value_t = 30)]
+    pub shutdown_grace_secs: u64,
 }
 
 #[derive(Debug, Args)]

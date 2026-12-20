@@ -23,7 +23,9 @@ use bitos_ai_net::p2p::diloco::{
     DilocoConfig, DilocoCoordinator, PseudoGradient, RoundOutcome, run_local_diloco_steps,
 };
 use bitos_ai_net::p2p::tensor_wire::ActivationCodec;
-use bitos_ai_tokenizer::{ChatMessage, ChatTemplate, SpecialTokenLookup, SpecialTokens, Tokenizer};
+use bitos_ai_tokenizer::{
+    ChatMessage, ChatRole, ChatTemplate, SpecialTokenLookup, SpecialTokens, Tokenizer,
+};
 use bitos_ai_train::{
     AdamW, AdamWConfig, DpoConfig, DpoExample, DpoMetrics, DpoTrainer, LrSchedule, LrScheduler,
     PrecisionMode, PretrainConfig, PretrainTrainer, SFT_IGNORE_INDEX, SftConfig, SftMetrics,
@@ -123,8 +125,7 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
                 print_lora_summary("LoRA pretrain", &losses);
             }
             TrainStageArg::Sft => {
-                let docs = load_documents_or_synthetic(args.data.as_deref())?;
-                let samples = build_sft_samples(&docs, &tokenizer, &cfg)?;
+                let samples = load_sft_samples(args.data.as_deref(), &tokenizer, &cfg)?;
                 println!("SFT samples: {}", samples.len());
                 let losses = train_lora_sft(&mut lora, args, &samples)?;
                 print_lora_summary("LoRA SFT", &losses);
@@ -180,8 +181,7 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
             }
         }
         TrainStageArg::Sft => {
-            let docs = load_documents_or_synthetic(args.data.as_deref())?;
-            let samples = build_sft_samples(&docs, &tokenizer, &cfg)?;
+            let samples = load_sft_samples(args.data.as_deref(), &tokenizer, &cfg)?;
             println!("SFT samples: {}", samples.len());
             let history = train_sft(&mut model, args, &samples)?;
             print_sft_summary(&history);
@@ -1559,6 +1559,164 @@ fn print_lora_summary(label: &str, losses: &[f32]) {
 // ---------------------------------------------------------------------------
 // SFT sample construction
 // ---------------------------------------------------------------------------
+
+fn load_sft_samples<T>(
+    data: Option<&Path>,
+    tokenizer: &T,
+    cfg: &ModelConfig,
+) -> Result<Vec<SftSample>>
+where
+    T: Tokenizer + SpecialTokenLookup,
+{
+    if let Some(path) = data
+        && let Some(conversations) = try_load_chat_jsonl(path)?
+    {
+        return build_chat_sft_samples(&conversations, tokenizer, cfg);
+    }
+    let docs = load_documents_or_synthetic(data)?;
+    build_sft_samples(&docs, tokenizer, cfg)
+}
+
+/// Parse a `.jsonl` file whose records contain a `messages` array. Returns `Ok(None)` when
+/// the file is not chat JSONL so the caller can fall back to plain-text document loading.
+fn try_load_chat_jsonl(path: &Path) -> Result<Option<Vec<Vec<ChatMessage>>>> {
+    if !path.is_file() {
+        return Ok(None);
+    }
+    let ext = path
+        .extension()
+        .and_then(|value| value.to_str())
+        .map(str::to_ascii_lowercase);
+    if !matches!(ext.as_deref(), Some("jsonl" | "json")) {
+        return Ok(None);
+    }
+    let raw = std::fs::read_to_string(path)
+        .with_context(|| format!("failed to read {} as UTF-8", path.display()))?;
+    let mut conversations = Vec::new();
+    let mut saw_json = false;
+    let mut saw_messages = false;
+    for (line_no, line) in raw.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(record) = serde_json::from_str::<serde_json::Value>(trimmed) else {
+            return Ok(None);
+        };
+        saw_json = true;
+        let Some(messages) = record.get("messages").and_then(serde_json::Value::as_array) else {
+            if conversations.is_empty() {
+                return Ok(None);
+            }
+            bail!(
+                "{}:{}: expected a `messages` array in every chat JSONL record",
+                path.display(),
+                line_no + 1
+            );
+        };
+        saw_messages = true;
+        let mut parsed = Vec::with_capacity(messages.len());
+        for (idx, message) in messages.iter().enumerate() {
+            let role = message
+                .get("role")
+                .and_then(serde_json::Value::as_str)
+                .with_context(|| {
+                    format!(
+                        "{}:{}: message {idx} is missing a string `role`",
+                        path.display(),
+                        line_no + 1
+                    )
+                })?;
+            let content = message
+                .get("content")
+                .and_then(serde_json::Value::as_str)
+                .with_context(|| {
+                    format!(
+                        "{}:{}: message {idx} is missing string `content`",
+                        path.display(),
+                        line_no + 1
+                    )
+                })?;
+            let role = match role {
+                "system" => ChatRole::System,
+                "user" => ChatRole::User,
+                "assistant" => ChatRole::Assistant,
+                "tool" => ChatRole::Tool,
+                other => bail!(
+                    "{}:{}: unsupported role `{other}` (expected system|user|assistant|tool)",
+                    path.display(),
+                    line_no + 1
+                ),
+            };
+            parsed.push(ChatMessage::new(role, content));
+        }
+        conversations.push(parsed);
+    }
+    if saw_json && saw_messages && !conversations.is_empty() {
+        Ok(Some(conversations))
+    } else {
+        Ok(None)
+    }
+}
+
+fn build_chat_sft_samples<T>(
+    conversations: &[Vec<ChatMessage>],
+    tokenizer: &T,
+    cfg: &ModelConfig,
+) -> Result<Vec<SftSample>>
+where
+    T: Tokenizer + SpecialTokenLookup,
+{
+    let template = ChatTemplate::new();
+    let mut samples = Vec::new();
+    for (conv_idx, conversation) in conversations.iter().enumerate() {
+        if conversation.is_empty() {
+            continue;
+        }
+        if !conversation
+            .iter()
+            .any(|m| m.role == ChatRole::Assistant && !m.content.trim().is_empty())
+        {
+            bail!("chat SFT conversation {conv_idx} has no non-empty assistant message");
+        }
+        let mut messages = Vec::with_capacity(conversation.len() + 1);
+        if conversation[0].role != ChatRole::System {
+            messages.push(ChatMessage::system(crate::chat::DEFAULT_SYSTEM_PROMPT));
+        }
+        messages.extend(conversation.iter().cloned());
+
+        let encoded = template
+            .encode_messages(tokenizer, &messages, false)
+            .with_context(|| format!("failed to encode chat SFT conversation {conv_idx}"))?;
+        if encoded.input_ids.len() > cfg.max_seq_len {
+            bail!(
+                "chat SFT conversation {conv_idx} encoded to {} tokens, exceeding model max_seq_len {}",
+                encoded.input_ids.len(),
+                cfg.max_seq_len
+            );
+        }
+        let (inputs, targets) = encoded.shifted_sft_pair(SFT_IGNORE_INDEX);
+        if inputs.is_empty() {
+            continue;
+        }
+        validate_token_ids_u32(&inputs, cfg.vocab_size, "SFT input")?;
+        for &target in &targets {
+            if target != SFT_IGNORE_INDEX && target >= cfg.vocab_size {
+                bail!(
+                    "SFT target token {target} is >= model vocab_size {}",
+                    cfg.vocab_size
+                );
+            }
+        }
+        let sample =
+            SftSample::from_u32_pair(&inputs, targets).context("failed to build SFT sample")?;
+        samples.push(sample);
+    }
+    if samples.is_empty() {
+        bail!("no usable chat SFT samples could be built from the provided JSONL");
+    }
+    Ok(samples)
+}
 
 fn build_sft_samples<T>(docs: &[String], tokenizer: &T, cfg: &ModelConfig) -> Result<Vec<SftSample>>
 where

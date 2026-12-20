@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use anyhow::{Context, Result, bail, ensure};
 use clap::ArgMatches;
 use clap::parser::ValueSource;
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 
 use crate::cli::{
     ActivationCodecArg, AgentArgs, ChatArgs, Cli, Commands, DataAction, DtypeArg, HubAction,
@@ -24,7 +24,7 @@ use crate::cli::{
 const MAX_RATE_LIMIT_RPM: u32 = 1_000_000;
 
 /// Top-level runtime configuration.
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct AppConfig {
     pub device: DeviceConfig,
@@ -38,7 +38,7 @@ pub struct AppConfig {
 }
 
 /// `[device]` compute backend and threading settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DeviceConfig {
     pub backend: String,
@@ -57,10 +57,14 @@ impl Default for DeviceConfig {
 }
 
 /// `[model]` transformer architecture settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ModelConfig {
     pub preset: String,
+    /// Default registered model id used when `--model` is omitted (empty = none).
+    pub default_model: String,
+    /// Permits the deterministic demo model fallback when no `--model` is configured.
+    pub allow_demo: bool,
     pub vocab_size: usize,
     pub d_model: usize,
     pub n_layers: usize,
@@ -75,6 +79,8 @@ impl Default for ModelConfig {
     fn default() -> Self {
         Self {
             preset: "nano".to_owned(),
+            default_model: String::new(),
+            allow_demo: true,
             vocab_size: 32_000,
             d_model: 256,
             n_layers: 6,
@@ -88,7 +94,7 @@ impl Default for ModelConfig {
 }
 
 /// `[lora]` low-rank adapter settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct LoraConfig {
     pub enabled: bool,
@@ -116,7 +122,7 @@ impl Default for LoraConfig {
 }
 
 /// `[data]` dataset shard and preprocessing settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DataConfig {
     pub train_shards: String,
@@ -141,7 +147,7 @@ impl Default for DataConfig {
 }
 
 /// `[training]` optimization and checkpointing settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct TrainingConfig {
     pub stage: String,
@@ -178,7 +184,7 @@ impl Default for TrainingConfig {
 }
 
 /// `[inference]` sampling and quantization settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct InferenceConfig {
     pub quantization: String,
@@ -207,7 +213,7 @@ impl Default for InferenceConfig {
 }
 
 /// `[network]` server, Nostr and P2P settings.
-#[derive(Debug, Clone, PartialEq, Default, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Default, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NetworkConfig {
     pub server: ServerConfig,
@@ -216,7 +222,7 @@ pub struct NetworkConfig {
 }
 
 /// `[network.server]` HTTP/SSE/WebSocket server settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct ServerConfig {
     pub http_bind: String,
@@ -239,7 +245,7 @@ impl Default for ServerConfig {
 }
 
 /// `[network.nostr]` Nostr control-plane and DVM settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct NostrConfig {
     pub enabled: bool,
@@ -280,7 +286,7 @@ impl Default for NostrConfig {
 }
 
 /// `[network.p2p]` QUIC P2P and DiLoCo settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct P2pConfig {
     pub enabled: bool,
@@ -305,7 +311,7 @@ impl Default for P2pConfig {
 }
 
 /// `[worker]` volunteer worker idle-guard and role settings.
-#[derive(Debug, Clone, PartialEq, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Deserialize, Serialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct WorkerConfig {
     pub role: String,
@@ -372,6 +378,7 @@ impl AppConfig {
                         kind_feedback,
                         reconnect_initial_ms,
                         reconnect_max_ms,
+                        model,
                         ..
                     },
             } => self.apply_nostr_dvm(
@@ -384,6 +391,7 @@ impl AppConfig {
                 kind_feedback,
                 reconnect_initial_ms,
                 reconnect_max_ms,
+                model,
                 matches,
             ),
             Commands::Hub { action } => self.apply_hub(action, matches),
@@ -397,7 +405,12 @@ impl AppConfig {
                 }
                 Ok(())
             }
-            Commands::Info
+            Commands::Info(_)
+            | Commands::Config { .. }
+            | Commands::Doctor(_)
+            | Commands::Ps(_)
+            | Commands::Bench(_)
+            | Commands::Model { .. }
             | Commands::Tokenizer { .. }
             | Commands::Blossom(_)
             | Commands::Eval(_)
@@ -553,7 +566,17 @@ impl AppConfig {
                 args.draft_model = Some(PathBuf::from(draft));
             }
         }
+        self.fill_default_model(&mut args.model, sub);
         Ok(())
+    }
+
+    fn fill_default_model(&self, model: &mut Option<PathBuf>, sub: &ArgMatches) {
+        if !is_explicit(sub, "model") && model.is_none() {
+            let default = self.model.default_model.trim();
+            if !default.is_empty() {
+                *model = Some(PathBuf::from(default));
+            }
+        }
     }
 
     fn apply_serve(&self, args: &mut ServeArgs, matches: &ArgMatches) -> Result<()> {
@@ -579,6 +602,7 @@ impl AppConfig {
                 args.draft_model = Some(PathBuf::from(draft));
             }
         }
+        self.fill_default_model(&mut args.model, sub);
         Ok(())
     }
 
@@ -594,11 +618,13 @@ impl AppConfig {
         kind_feedback: &mut Option<u16>,
         reconnect_initial_ms: &mut Option<u64>,
         reconnect_max_ms: &mut Option<u64>,
+        model: &mut Option<PathBuf>,
         matches: &ArgMatches,
     ) -> Result<()> {
         let nostr = subcommand(matches, "nostr")?;
         let dvm = subcommand(nostr, "dvm")?;
         self.fill_relays(relays, dvm);
+        self.fill_default_model(model, dvm);
         self.apply_nsec_env(nsec, dvm);
         if !is_explicit(dvm, "require_nip44") {
             *require_nip44 = self.network.nostr.require_nip44_encryption;
@@ -825,6 +851,7 @@ impl AppConfig {
         if !is_explicit(sub, "relays") && !self.network.nostr.relays.is_empty() {
             args.relays = Some(self.network.nostr.relays.join(","));
         }
+        self.fill_default_model(&mut args.model, sub);
         Ok(())
     }
 }
@@ -841,6 +868,22 @@ pub fn load(path: &Path) -> Result<AppConfig> {
     let text = std::fs::read_to_string(path)
         .with_context(|| format!("failed to read config file {}", path.display()))?;
     from_toml_str(&text).with_context(|| format!("invalid config file {}", path.display()))
+}
+
+/// Config file written by write-oriented commands (`model default`, `config init`):
+/// the `--config` path when it was supplied explicitly, otherwise
+/// `$BITOS_AI_HOME/config.toml`.
+#[must_use]
+pub fn effective_config_path(cli_config: &Path) -> PathBuf {
+    let default_cli = Path::new("configs/default.toml");
+    let store_cfg = bitos_ai_store::StorePaths::resolve().config_file();
+    if cli_config == store_cfg {
+        cli_config.to_path_buf()
+    } else if cli_config == default_cli {
+        store_cfg
+    } else {
+        cli_config.to_path_buf()
+    }
 }
 
 /// Load a configuration file if it exists.
@@ -904,6 +947,10 @@ impl ModelConfig {
             &self.preset,
             &["nano", "small", "base", "large"],
         )?;
+        if !self.default_model.is_empty() {
+            bitos_ai_store::validate_model_id(&self.default_model)
+                .map_err(|err| anyhow::anyhow!("config: [model].default_model: {err}"))?;
+        }
         ensure!(
             self.vocab_size > 0,
             "config: [model].vocab_size must be > 0"
