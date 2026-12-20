@@ -42,14 +42,17 @@
     timers.set(id, { dismiss, remove: null });
   }
 
-  function showToast(message, tone) {
+  function showToast(message, tone, key) {
     const normalizedTone = tone || "";
-    const existing = items.val.find((item) => item.message === message);
+    const dedupeKey = key || "";
+    const existing = items.val.find((item) =>
+      dedupeKey ? item.key === dedupeKey : !item.key && item.message === message
+    );
     if (existing) {
-      if (existing.leaving || existing.tone !== normalizedTone) {
+      if (existing.leaving || existing.message !== message || existing.tone !== normalizedTone) {
         items.val = items.val.map((item) =>
           item.id === existing.id
-            ? { ...item, tone: normalizedTone, leaving: false }
+            ? { ...item, message, tone: normalizedTone, leaving: false }
             : item
         );
       }
@@ -59,7 +62,7 @@
     const id = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
     items.val = [
       ...items.val,
-      { id, message, tone: normalizedTone, leaving: false }
+      { id, key: dedupeKey, message, tone: normalizedTone, leaving: false }
     ];
     scheduleDismiss(id);
   }

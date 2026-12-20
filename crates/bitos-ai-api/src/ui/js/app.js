@@ -22,8 +22,8 @@
   let readyTimer = null;
   let authPrompted = false;
 
-  function toast(message, tone) {
-    ui.showToast(message, tone);
+  function toast(message, tone, key) {
+    ui.showToast(message, tone, key);
   }
 
   function log(kind, label, detail) {
@@ -52,7 +52,7 @@
   function toggleTheme() {
     const next = alternateTheme(store.theme.val);
     store.setTheme(next);
-    toast(next === "dark" ? "Dark theme" : "Light theme");
+    toast(next === "dark" ? "Dark theme" : "Light theme", "", "theme");
   }
 
   function scheduleReadyRetry() {
@@ -130,7 +130,7 @@
   function selectModel(id) {
     store.selectModel(id);
     log("ok", "model", `Switched to ${id}`);
-    toast(`Model: ${id}`);
+    toast(`Model: ${id}`, "", "model");
   }
 
   function updateParams(patch) {
@@ -261,7 +261,7 @@
   function togglePin(id) {
     if (!store.findChat(id)) return;
     const pinned = store.togglePinned(id);
-    toast(pinned ? "Conversation pinned" : "Conversation unpinned");
+    toast(pinned ? "Conversation pinned" : "Conversation unpinned", "", `pin:${id}`);
   }
 
   const pendingDeletes = new Set();
@@ -367,7 +367,7 @@
     authPrompted = false;
     store.setApiKeyConfigured(api.hasApiKey());
     store.setComposerError("");
-    toast(api.hasApiKey() ? "API key saved for this session" : "API key cleared", "ok");
+    toast(api.hasApiKey() ? "API key saved for this session" : "API key cleared", "ok", "api-key");
     loadStatus();
   }
 
@@ -375,7 +375,7 @@
     api.clearApiKey();
     authPrompted = false;
     store.setApiKeyConfigured(false);
-    toast("API key cleared", "ok");
+    toast("API key cleared", "ok", "api-key");
     loadStatus();
   }
 
