@@ -214,6 +214,10 @@ pub enum ModelAction {
     Default(ModelDefaultArgs),
     /// Print the resolved weights path for a model id/hash or file path.
     Path(ModelPathArgs),
+    /// Download and verify a model from the Hub, a Blossom server, or an HTTP URL.
+    Pull(ModelPullArgs),
+    /// Report store disk usage and remove unreferenced files.
+    Gc(ModelGcArgs),
 }
 
 /// Sort order for `bitos-ai model list`.
@@ -337,6 +341,57 @@ pub struct ModelPathArgs {
     /// Registered model id / SHA-256 (prefix) or a model file path.
     pub model: String,
     /// Print the resolved paths as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai model pull` (resumable verified downloads).
+#[derive(Debug, Args)]
+pub struct ModelPullArgs {
+    /// Hub artifact id (`id`, `id@version`, or SHA-256), Blossom SHA-256, or `http(s)://` URL.
+    pub target: String,
+    /// Model identifier to register (defaults to the manifest id or URL file stem).
+    #[arg(long, value_name = "ID")]
+    pub id: Option<String>,
+    /// Expected 64-hex SHA-256 digest (required for direct URL and Blossom pulls).
+    #[arg(long, value_name = "SHA256")]
+    pub sha256: Option<String>,
+    /// Expected file size in bytes (optional; validated when set).
+    #[arg(long, value_name = "BYTES")]
+    pub size: Option<u64>,
+    /// Output file name inside the model directory (defaults to the manifest/URL name).
+    #[arg(long, value_name = "NAME")]
+    pub file: Option<String>,
+    /// Comma-separated Nostr relay URLs to query for Hub manifests.
+    #[arg(long, env = "BITOS_AI_NOSTR_RELAYS", default_value = "")]
+    pub relays: String,
+    /// Blossom HTTP blob server URL used to download artifact files.
+    #[arg(long, env = "BITOS_AI_BLOSSOM_SERVER", default_value = "")]
+    pub blossom: String,
+    /// Optional license recorded in the store (defaults to manifest license or `unspecified`).
+    #[arg(long)]
+    pub license: Option<String>,
+    /// Optional provenance recorded in the store.
+    #[arg(long)]
+    pub provenance: Option<String>,
+    /// Replace an existing model entry with the same id.
+    #[arg(long)]
+    pub force: bool,
+    /// Print the registered model entry as JSON.
+    #[arg(long)]
+    pub json: bool,
+}
+
+/// Arguments for `bitos-ai model gc`.
+#[derive(Debug, Args)]
+pub struct ModelGcArgs {
+    /// Report what would be removed without deleting files.
+    #[arg(long)]
+    pub dry_run: bool,
+    /// Also remove orphaned `.part`/`.tmp` download files without active locks.
+    #[arg(long)]
+    pub include_partials: bool,
+    /// Print the report as JSON.
     #[arg(long)]
     pub json: bool,
 }
@@ -784,6 +839,9 @@ pub struct ServeArgs {
     /// Seconds to drain in-flight requests on SIGINT/SIGTERM before exiting (0 = no drain wait).
     #[arg(long, env = "BITOS_AI_SHUTDOWN_GRACE_SECS", default_value_t = 30)]
     pub shutdown_grace_secs: u64,
+    /// Expose Prometheus metrics at `GET /metrics` (subject to auth when auth is enabled).
+    #[arg(long, env = "BITOS_AI_ENABLE_METRICS", default_value_t = false)]
+    pub enable_metrics: bool,
 }
 
 #[derive(Debug, Args)]
@@ -1042,7 +1100,10 @@ pub struct LoraPullArgs {
     pub id_or_hash: String,
     /// Output `.btla` adapter file path (parent directories are created).
     #[arg(long, value_name = "PATH")]
-    pub output: PathBuf,
+    pub output: Option<PathBuf>,
+    /// Install the adapter into the local store (`adapters/`) instead of writing `--output`.
+    #[arg(long)]
+    pub install: bool,
     /// Optional path to write the pulled Hub manifest JSON.
     #[arg(long, value_name = "PATH")]
     pub manifest: Option<PathBuf>,
@@ -1177,7 +1238,10 @@ pub struct HubPullArgs {
     pub id_or_hash: String,
     /// Output directory for downloaded artifact files.
     #[arg(long, value_name = "DIR")]
-    pub output: PathBuf,
+    pub output: Option<PathBuf>,
+    /// Install a pulled model artifact into the local store (`models/<id>/` or `adapters/`).
+    #[arg(long)]
+    pub install: bool,
     /// Optional path to write the pulled manifest JSON.
     #[arg(long, value_name = "PATH")]
     pub manifest: Option<PathBuf>,
@@ -1886,7 +1950,7 @@ mod tests {
             Commands::Hub {
                 action: HubAction::Pull(ref p)
             } if p.id_or_hash == "x@1"
-                && p.output.as_path() == std::path::Path::new("out")
+                && p.output.as_deref() == Some(std::path::Path::new("out"))
                 && p.manifest.as_deref() == Some(std::path::Path::new("m.json"))
         ));
 
@@ -2366,7 +2430,7 @@ mod tests {
             panic!("expected lora pull subcommand");
         };
         assert_eq!(args.id_or_hash, "team/adapter");
-        assert_eq!(args.output, PathBuf::from("out/adapter.btla"));
+        assert_eq!(args.output, Some(PathBuf::from("out/adapter.btla")));
         assert_eq!(args.manifest, Some(PathBuf::from("out/manifest.json")));
 
         let fetch = Cli::try_parse_from([

@@ -139,6 +139,44 @@
         S.path({ d: "M21 3v5h-5" }),
         S.path({ d: "M21 12a9 9 0 0 1-9 9 9.75 9.75 0 0 1-6.74-2.74L3 16" }),
         S.path({ d: "M8 16H3v5" })
+      ]),
+
+    attach: (size = 14, attrs) =>
+      base(size, attrs, [
+        S.path({
+          d:
+            "m21.44 11.05-9.19 9.19a6 6 0 0 1-8.49-8.49l8.57-8.57A4 4 0 1 1 18 8.84l-8.59 8.57a2 2 0 0 1-2.83-2.83l8.49-8.48"
+        })
+      ]),
+
+    template: (size = 14, attrs) =>
+      base(size, attrs, [
+        S.rect({ width: 18, height: 18, x: 3, y: 3, rx: 2 }),
+        S.path({ d: "M12 3v18M3 9h18M3 15h18" })
+      ]),
+
+    globe: (size = 14, attrs) =>
+      base(size, attrs, [
+        S.circle({ cx: 12, cy: 12, r: 10 }),
+        S.path({ d: "M12 2a14.5 14.5 0 0 0 0 20 14.5 14.5 0 0 0 0-20" }),
+        S.path({ d: "M2 12h20" })
+      ]),
+
+    mic: (size = 14, attrs) =>
+      base(size, attrs, [
+        S.path({ d: "M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z" }),
+        S.path({ d: "M19 10v2a7 7 0 0 1-14 0v-2" }),
+        S.line({ x1: 12, x2: 12, y1: 19, y2: 22 })
+      ]),
+
+    zap: (size = 12, attrs) =>
+      base(size, attrs, [
+        S.polygon({ points: "13 2 3 14 12 14 11 22 21 10 12 10 13 2" })
+      ]),
+
+    shield: (size = 12, attrs) =>
+      base(size, attrs, [
+        S.path({ d: "M20 13c0 5-3.5 7.5-7.7 8.9a1 1 0 0 1-.6 0C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.2-2.7a1 1 0 0 1 1.6 0C14.5 3.8 17 5 19 5a1 1 0 0 1 1 1z" })
       ])
   };
 

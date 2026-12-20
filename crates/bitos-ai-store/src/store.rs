@@ -236,6 +236,12 @@ impl Store {
                 .and_then(|ext| ext.to_str())
                 .map_or_else(|| "unknown".to_owned(), str::to_ascii_lowercase)
         });
+        let inferred_config = if format.eq_ignore_ascii_case("safetensors") {
+            bitos_ai_model::read_model_config(&dest_weights).ok()
+        } else {
+            None
+        };
+        let dims = inferred_config.as_ref();
         let now = unix_now();
         let entry = ModelManifestEntry {
             id: request.id.clone(),
@@ -249,13 +255,13 @@ impl Store {
             weights_path: relative_weights,
             format,
             quantization: request.quantization,
-            params: None,
-            d_model: None,
-            n_layers: None,
-            n_heads: None,
-            n_kv_heads: None,
-            max_seq_len: None,
-            vocab_size: None,
+            params: dims.and_then(|cfg| u64::try_from(cfg.estimated_param_count()).ok()),
+            d_model: dims.map(|cfg| cfg.d_model),
+            n_layers: dims.map(|cfg| cfg.n_layers),
+            n_heads: dims.map(|cfg| cfg.n_heads),
+            n_kv_heads: dims.map(|cfg| cfg.n_kv_heads),
+            max_seq_len: dims.map(|cfg| cfg.max_seq_len),
+            vocab_size: dims.map(|cfg| cfg.vocab_size),
             size_bytes,
             tokenizer_path,
             tokenizer_sha256,

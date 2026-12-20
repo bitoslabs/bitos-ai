@@ -18,6 +18,7 @@ mod cmd_quantize;
 mod cmd_train;
 mod cmd_worker;
 mod config;
+mod download;
 mod model_io;
 mod pem_io;
 #[cfg(feature = "http")]
@@ -33,17 +34,105 @@ use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
 
 use crate::cli::{Cli, Commands, DataAction, HubAction, NostrAction, TokenizerAction};
 
+/// Environment variable selecting log format (`text` default or `json`).
+const LOG_FORMAT_ENV: &str = "BITOS_AI_LOG_FORMAT";
+/// Optional file path to append logs to (defaults to stderr).
+const LOG_FILE_ENV: &str = "BITOS_AI_LOG_FILE";
+
+#[derive(Clone)]
+enum LogDestination {
+    Stderr,
+    File(std::sync::Arc<std::sync::Mutex<std::fs::File>>),
+}
+
+enum LogWriter<'a> {
+    Stderr(std::io::StderrLock<'a>),
+    File(std::sync::MutexGuard<'a, std::fs::File>),
+}
+
+impl std::io::Write for LogWriter<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            Self::Stderr(writer) => writer.write(buf),
+            Self::File(writer) => writer.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            Self::Stderr(writer) => writer.flush(),
+            Self::File(writer) => writer.flush(),
+        }
+    }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogDestination {
+    type Writer = LogWriter<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        match self {
+            Self::Stderr => LogWriter::Stderr(std::io::stderr().lock()),
+            Self::File(file) => LogWriter::File(
+                file.lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner),
+            ),
+        }
+    }
+}
+
+fn log_destination() -> LogDestination {
+    let Ok(path) = std::env::var(LOG_FILE_ENV) else {
+        return LogDestination::Stderr;
+    };
+    let path = path.trim();
+    if path.is_empty() {
+        return LogDestination::Stderr;
+    }
+    match std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+    {
+        Ok(file) => LogDestination::File(std::sync::Arc::new(std::sync::Mutex::new(file))),
+        Err(err) => {
+            eprintln!("warning: failed to open {LOG_FILE_ENV}={path}: {err}; logging to stderr");
+            LogDestination::Stderr
+        }
+    }
+}
+
+fn log_format_is_json() -> bool {
+    std::env::var(LOG_FORMAT_ENV).is_ok_and(|format| {
+        matches!(
+            format.trim().to_ascii_lowercase().as_str(),
+            "json" | "ndjson"
+        )
+    })
+}
+
 fn init_tracing() {
     use tracing_subscriber::EnvFilter;
 
     let filter = EnvFilter::try_from_env("BITOS_AI_LOG")
         .or_else(|_| EnvFilter::try_from_default_env())
         .unwrap_or_else(|_| EnvFilter::new("warn"));
+    let destination = log_destination();
 
-    let _ = tracing_subscriber::fmt()
-        .with_env_filter(filter)
-        .with_target(false)
-        .try_init();
+    if log_format_is_json() {
+        let _ = tracing_subscriber::fmt()
+            .json()
+            .with_env_filter(filter)
+            .with_target(true)
+            .with_ansi(false)
+            .with_writer(destination)
+            .try_init();
+    } else {
+        let _ = tracing_subscriber::fmt()
+            .with_env_filter(filter)
+            .with_target(false)
+            .with_writer(destination)
+            .try_init();
+    }
 }
 
 fn enabled_features() -> Vec<&'static str> {
@@ -181,6 +270,7 @@ fn format_bytes(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_info(
     config_path: &std::path::Path,
     loaded_config: Option<&config::AppConfig>,
@@ -556,10 +646,12 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
         args.shutdown_grace_secs
     );
     let mut state = AppState::new(svc)
+        .with_store(bitos_ai_store::Store::resolve())
         .with_ws_enabled(args.enable_ws)
         .with_readiness(bitos_ai_api::Readiness::Loading)
         .with_max_body_bytes(args.max_body_bytes)
-        .with_shutdown_grace_secs(args.shutdown_grace_secs);
+        .with_shutdown_grace_secs(args.shutdown_grace_secs)
+        .with_metrics_enabled(args.enable_metrics);
     if let Some(limit) = args.max_concurrent_requests {
         state = state.with_max_concurrent_requests(limit);
     }
@@ -575,6 +667,13 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     println!(
         "Starting BitOS Intelligence OpenAI API server on {scheme}://{}",
         args.bind
+    );
+    tracing::info!(
+        bind = %args.bind,
+        scheme,
+        model = %info.target_model_name,
+        metrics = args.enable_metrics,
+        "starting OpenAI-compatible API server"
     );
     let runtime_paths = bitos_ai_store::StorePaths::resolve();
     let port = args
@@ -1023,6 +1122,7 @@ mod serve_security_tests {
             draft_k: 4,
             max_body_bytes: 1_048_576,
             shutdown_grace_secs: 30,
+            enable_metrics: false,
         }
     }
 

@@ -151,6 +151,26 @@
             ),
             t.button(
               {
+                class: "act is-soon",
+                type: "button",
+                disabled: true,
+                title: "Lightning zaps are coming soon"
+              },
+              icons.zap(12),
+              "Zap +21"
+            ),
+            t.button(
+              {
+                class: "act is-soon is-mono",
+                type: "button",
+                disabled: true,
+                title: "Signed Nostr event verification is coming soon"
+              },
+              icons.shield(12),
+              "kind:6050"
+            ),
+            t.button(
+              {
                 class: "act",
                 type: "button",
                 "data-act": "del",

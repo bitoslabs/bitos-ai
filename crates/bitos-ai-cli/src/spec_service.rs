@@ -233,6 +233,10 @@ impl InferenceService for SpeculativeInferenceService {
         &self.model_id
     }
 
+    fn context_length(&self) -> Option<usize> {
+        Some(self.max_seq_len())
+    }
+
     fn complete(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<GenerationOutput> {
         validate_sampling(config)?;
         let encoded = self

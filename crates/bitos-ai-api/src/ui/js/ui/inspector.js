@@ -8,9 +8,13 @@
     const activeTab = van.state("status");
 
     function switchTab(name) {
-      if (name === "status" || name === "params" || name === "log") {
+      if (["status", "params", "log", "nostr", "dvm"].includes(name)) {
         activeTab.val = name;
       }
+    }
+
+    function previewNote(text) {
+      return t.p({ class: "preview-note" }, text);
     }
 
     function openTab(name) {
@@ -233,10 +237,256 @@
       )
     );
 
+    const nostrPanel = t.div(
+      {
+        id: "panel-nostr",
+        class: () => "tab-panel" + (activeTab.val === "nostr" ? " active" : ""),
+        role: "tabpanel",
+        "aria-labelledby": "tab-nostr"
+      },
+      t.div(
+        { class: "card" },
+        t.div(
+          { class: "card-title" },
+          "Nostr identity (NIP-01) ",
+          t.button(
+            {
+              class: "mini-btn",
+              type: "button",
+              disabled: true,
+              title: "Key generation is coming soon"
+            },
+            "Regenerate"
+          )
+        ),
+        t.div(
+          { class: "field" },
+          t.div(
+            { class: "field-head" },
+            t.label({ for: "inspectorNpub" }, "Public key (npub)"),
+            t.span({ class: "val muted" }, "preview")
+          ),
+          t.div(
+            { class: "input-row" },
+            t.input({
+              id: "inspectorNpub",
+              class: "mono-input",
+              type: "text",
+              disabled: true,
+              placeholder: "Not connected — coming soon",
+              "aria-label": "Nostr public key (preview)"
+            }),
+            t.button(
+              {
+                class: "btn-mini",
+                type: "button",
+                disabled: true,
+                title: "Copy npub is coming soon"
+              },
+              "Copy"
+            )
+          )
+        ),
+        t.div(
+          { class: "field" },
+          t.div(
+            { class: "field-head" },
+            t.label({ for: "inspectorNsec" }, "Private key (nsec)"),
+            t.span({ class: "val muted" }, "hidden")
+          ),
+          t.div(
+            { class: "input-row" },
+            t.input({
+              id: "inspectorNsec",
+              class: "mono-input",
+              type: "password",
+              disabled: true,
+              placeholder: "Not configured — preview only",
+              "aria-label": "Nostr private key (preview)"
+            }),
+            t.button(
+              {
+                class: "btn-mini",
+                type: "button",
+                disabled: true,
+                title: "Key visibility is coming soon"
+              },
+              "Show"
+            )
+          )
+        ),
+        previewNote(
+          "Nostr identity is not configured in this build. Local key generation/import will be enabled when the Nostr transport lands."
+        )
+      ),
+      t.div(
+        { class: "card" },
+        t.div(
+          { class: "card-title" },
+          "Active relays ",
+          t.button(
+            {
+              class: "mini-btn",
+              type: "button",
+              disabled: true,
+              title: "Relay ping is coming soon"
+            },
+            "Ping All"
+          )
+        ),
+        t.div(
+          { class: "preview-list" },
+          ...["wss://relay.damus.io", "wss://relay.primal.net"].map((url) =>
+            t.div(
+              { class: "relay-row is-preview" },
+              t.span({ class: "dot" }),
+              t.code({ class: "relay-url" }, url),
+              t.span({ class: "preview-meta" }, "preview"),
+              t.button(
+                {
+                  class: "mini-btn",
+                  type: "button",
+                  disabled: true,
+                  title: "Relay toggling is coming soon",
+                  "aria-label": "Toggle relay (coming soon)"
+                },
+                "⇄"
+              )
+            )
+          )
+        ),
+        previewNote(
+          "Relay mesh is preview-only; no Nostr WebSocket connections are made by this page."
+        )
+      ),
+      t.div(
+        { class: "card" },
+        t.div(
+          { class: "card-title" },
+          "Signed event feed ",
+          t.button(
+            {
+              class: "mini-btn",
+              type: "button",
+              disabled: true,
+              title: "Event log is coming soon"
+            },
+            "Clear"
+          )
+        ),
+        t.div(
+          { class: "list-empty" },
+          "Signed Nostr events will appear here once relay integration is enabled."
+        ),
+        t.div(
+          { class: "preview-chips" },
+          t.span({ class: "preview-chip" }, "kind:5050 job request"),
+          t.span({ class: "preview-chip" }, "kind:6050 AI result"),
+          t.span({ class: "preview-chip" }, "kind:9735 zap receipt")
+        )
+      )
+    );
+
+    const dvmPanel = t.div(
+      {
+        id: "panel-dvm",
+        class: () => "tab-panel" + (activeTab.val === "dvm" ? " active" : ""),
+        role: "tabpanel",
+        "aria-labelledby": "tab-dvm"
+      },
+      t.div(
+        { class: "card" },
+        t.div(
+          { class: "card-title" },
+          "NIP-90 routing ",
+          t.span({ class: "soon-pill" }, "preview")
+        ),
+        t.div(
+          { class: "preview-list" },
+          ...[
+            ["Llama-3.3-70B (DVM)", "2 sats"],
+            ["DeepSeek-R1 (Decentralized)", "5 sats"],
+            ["Mistral-Large (Local/Edge)", "3 sats"]
+          ].map(([name, cost]) =>
+            t.button(
+              {
+                class: "preview-row",
+                type: "button",
+                disabled: true,
+                title: "NIP-90 DVM routing is coming soon"
+              },
+              t.span({ class: "preview-row-main" }, "🤖 ", name),
+              t.span({ class: "preview-row-meta" }, `⚡ ${cost}`)
+            )
+          )
+        ),
+        previewNote(
+          "Preview only — chat currently routes to the local models returned by /v1/models."
+        )
+      ),
+      t.div(
+        { class: "card" },
+        t.div(
+          { class: "card-title" },
+          "⚡ Lightning DVM budget ",
+          t.span({ class: "soon-pill" }, "preview")
+        ),
+        t.div(
+          { class: "kv" },
+          t.span({}, "Balance"),
+          t.b({}, "— sats")
+        ),
+        t.div(
+          { class: "field" },
+          t.div(
+            { class: "field-head" },
+            t.label({ for: "zapBudgetSlider" }, "Max auto-zap per query"),
+            t.span({ class: "val muted" }, "21 sats · preview")
+          ),
+          t.input({
+            id: "zapBudgetSlider",
+            type: "range",
+            min: "1",
+            max: "100",
+            step: "1",
+            value: "21",
+            disabled: true,
+            "aria-label": "Lightning budget per query (preview)"
+          })
+        ),
+        t.button(
+          {
+            class: "btn-ghost is-soon",
+            id: "satsFaucetBtn",
+            type: "button",
+            disabled: true,
+            title: "Lightning wallet faucet is coming soon"
+          },
+          "+ Faucet (coming soon)"
+        ),
+        previewNote("Lightning wallets and zaps are not connected in this build.")
+      ),
+      t.div(
+        { class: "card" },
+        t.div({ class: "card-title" }, "Sampling defaults"),
+        previewNote("DVM sampling will share the local parameters while the chat runs locally."),
+        t.button(
+          {
+            class: "btn-ghost",
+            type: "button",
+            onclick: () => switchTab("params")
+          },
+          "Open Parameters"
+        )
+      )
+    );
+
     const tabDefs = [
       { name: "status", label: "Status" },
       { name: "params", label: "Parameters" },
-      { name: "log", label: "Activity" }
+      { name: "log", label: "Activity" },
+      { name: "nostr", label: "Nostr" },
+      { name: "dvm", label: "DVM" }
     ];
 
     const tabs = t.div(
@@ -288,7 +538,14 @@
         )
       ),
       tabs,
-      t.div({ class: "tab-panels" }, statusPanel, paramsPanel, logPanel)
+      t.div(
+        { class: "tab-panels" },
+        statusPanel,
+        paramsPanel,
+        logPanel,
+        nostrPanel,
+        dvmPanel
+      )
     );
 
     return { el: inspectorEl, switchTab, openTab };

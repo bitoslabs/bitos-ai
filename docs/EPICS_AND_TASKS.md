@@ -269,11 +269,11 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-12`)
   - *DoD:* `doctor` checks config, backend/features, store permissions, disk space, model integrity, port availability, TLS keys, stale locks; `ps` lists running servers with pid/port/model and omits stale entries.
 - [x] **T-12.5 [P0]** Server probes, graceful shutdown & hardening: `/health/live`, `/health/ready` (503 until ready), SIGTERM/SIGINT drain with `--shutdown-grace-secs`, `--max-body-bytes`, request IDs, access logs, safe-default loopback bind + non-loopback no-auth warning.
   - *DoD:* Ready returns 503 while loading and 200 after; shutdown drains in-flight requests; oversized body returns 413; no secrets in logs.
-- [ ] **T-12.6 [P1]** Store-backed model catalog in API: `/v1/models` from store (fallback single loaded), `/v1/models/{id}`, per-request model validation (`404 model_not_found`), model metadata fields.
+- [x] **T-12.6 [P1]** Store-backed model catalog in API: `/v1/models` from store (fallback single loaded), `/v1/models/{id}`, per-request model validation (`404 model_not_found`), model metadata fields.
   - *DoD:* Catalog matches `bitos-ai model list`; unknown model id returns OpenAI-shaped 404; single-model clients remain compatible.
-- [ ] **T-12.7 [P1]** Prometheus `/metrics` (requests, latency, tokens, active requests, loaded models, queue depth) and structured JSON logging (`BITOS_AI_LOG_FORMAT=json`, optional log file).
+- [x] **T-12.7 [P1]** Prometheus `/metrics` (requests, latency, tokens, active requests, loaded models, queue depth) and structured JSON logging (`BITOS_AI_LOG_FORMAT=json`, optional log file).
   - *DoD:* `/metrics` is valid Prometheus text and gated by flag/auth; JSON logs carry request IDs and redact secrets.
-- [ ] **T-12.8 [P1]** Resumable verified downloads for `model pull` (Hub/Blossom/HTTP, `.part` + `.lock` + resume + SHA-256 verify), `model verify --all`, disk-usage/GC command; wire `hub pull` and `lora pull` into the store.
+- [x] **T-12.8 [P1]** Resumable verified downloads for `model pull` (Hub/Blossom/HTTP, `.part` + `.lock` + resume + SHA-256 verify), `model verify --all`, disk-usage/GC command; wire `hub pull` and `lora pull` into the store.
   - *DoD:* Interrupted pull resumes without re-downloading verified ranges; corrupted blob fails closed; GC reports and removes only unreferenced files.
 - [ ] **T-12.9 [P1]** HTTP hardening & auth: CORS allowlist, bounded queue (`--max-queue`, `--queue-timeout-secs` → 503 + `Retry-After`), named/scoped API keys + admin key, constant-time compare, secret-redaction test.
   - *DoD:* Queue overflow returns 503 with `Retry-After`; admin routes are inaccessible without admin key; rate/concurrency behavior documented.

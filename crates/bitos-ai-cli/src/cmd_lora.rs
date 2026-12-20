@@ -706,13 +706,38 @@ fn pull_lora_adapter(args: &LoraPullArgs) -> Result<(LoraAdapter, Option<HubArti
 
 /// Pull one LoRA adapter from the Swarm and write it as an F32 `.btla` file.
 pub fn run_lora_pull(args: &LoraPullArgs) -> Result<()> {
+    let store = bitos_ai_store::Store::resolve();
+    run_lora_pull_with_store(args, &store)
+}
+
+fn run_lora_pull_with_store(args: &LoraPullArgs, store: &bitos_ai_store::Store) -> Result<()> {
+    if args.install && args.output.is_some() {
+        bail!("pass either --output or --install, not both");
+    }
+    if !args.install && args.output.is_none() {
+        bail!("--output <PATH> or --install is required");
+    }
     let (adapter, manifest) = pull_lora_adapter(args)?;
     let bytes = adapter
         .encode(ActivationCodec::F32)
         .context("failed to encode pulled LoRA adapter")?;
-    ensure_parent_dir(&args.output)?;
-    fs::write(&args.output, &bytes)
-        .with_context(|| format!("failed to write LoRA adapter {}", args.output.display()))?;
+    let output = if args.install {
+        store
+            .paths()
+            .ensure_layout()
+            .context("failed to initialize local store")?;
+        store
+            .paths()
+            .adapters_dir()
+            .join(safe_lora_filename(&adapter.id)?)
+    } else {
+        args.output
+            .clone()
+            .ok_or_else(|| anyhow!("missing --output"))?
+    };
+    ensure_parent_dir(&output)?;
+    fs::write(&output, &bytes)
+        .with_context(|| format!("failed to write LoRA adapter {}", output.display()))?;
     if let Some(path) = &args.manifest {
         let manifest = manifest
             .as_ref()
@@ -724,7 +749,10 @@ pub fn run_lora_pull(args: &LoraPullArgs) -> Result<()> {
     println!("  alpha: {}", adapter.alpha);
     println!("  modules: {}", adapter.modules().len());
     println!("  bytes: {}", bytes.len());
-    println!("  output: {}", args.output.display());
+    println!("  output: {}", output.display());
+    if args.install {
+        println!("  installed: {}", output.display());
+    }
     if let Some(path) = &args.manifest {
         println!("  manifest: {}", path.display());
     }
@@ -1846,7 +1874,8 @@ mod tests {
             relays: relay_url.clone(),
             blossom: blossom_url.clone(),
             id_or_hash: "team/adapter".to_owned(),
-            output: pulled_path.clone(),
+            output: Some(pulled_path.clone()),
+            install: false,
             manifest: Some(pull_manifest_path.clone()),
         })
         .unwrap();
@@ -1871,7 +1900,8 @@ mod tests {
             relays: relay_url.clone(),
             blossom: blossom_url.clone(),
             id_or_hash: "team/adapter@1.0.0".to_owned(),
-            output: pulled_at.clone(),
+            output: Some(pulled_at.clone()),
+            install: false,
             manifest: None,
         })
         .unwrap();
@@ -1882,11 +1912,31 @@ mod tests {
             relays: relay_url.clone(),
             blossom: blossom_url.clone(),
             id_or_hash: listed_first.files[0].sha256.clone(),
-            output: pulled_hash.clone(),
+            output: Some(pulled_hash.clone()),
+            install: false,
             manifest: None,
         })
         .unwrap();
         assert_eq!(fs::read(&pulled_hash).unwrap(), pulled_bytes);
+
+        let lora_home = dir.join("lora-install-home");
+        let lora_store = bitos_ai_store::Store::from_home(&lora_home);
+        run_lora_pull_with_store(
+            &LoraPullArgs {
+                relays: relay_url.clone(),
+                blossom: blossom_url.clone(),
+                id_or_hash: "team/adapter".to_owned(),
+                output: None,
+                install: true,
+                manifest: None,
+            },
+            &lora_store,
+        )
+        .unwrap();
+        let installed = lora_store.paths().adapters_dir().join("team_adapter.btla");
+        assert!(installed.is_file());
+        let installed_adapter = LoraAdapter::decode(&fs::read(&installed).unwrap()).unwrap();
+        assert_eq!(installed_adapter.id, "team/adapter");
 
         let fetch_dir = dir.join("fetched/swarm");
         let fetch_summary = fetch_lora_adapters(&LoraFetchArgs {
@@ -1952,7 +2002,8 @@ mod tests {
             relays: relay_url,
             blossom: blossom_url,
             id_or_hash: "team/adapter".to_owned(),
-            output: dir.join("pulled/bad_manifest.btla"),
+            output: Some(dir.join("pulled/bad_manifest.btla")),
+            install: false,
             manifest: Some(dir.join("pulled")),
         })
         .unwrap_err();
@@ -2066,7 +2117,8 @@ mod tests {
                 relays: dummy_relays.clone(),
                 blossom: dummy_blossom.clone(),
                 id_or_hash: "   ".to_owned(),
-                output: dir.join("never.btla"),
+                output: Some(dir.join("never.btla")),
+                install: false,
                 manifest: None,
             }),
             "--id-or-hash must not be empty",
@@ -2175,7 +2227,8 @@ mod tests {
                 relays: relay_url.clone(),
                 blossom: blossom_url.clone(),
                 id_or_hash: "missing/adapter".to_owned(),
-                output: dir.join("missing.btla"),
+                output: Some(dir.join("missing.btla")),
+                install: false,
                 manifest: None,
             }),
             "not found",
@@ -2185,7 +2238,8 @@ mod tests {
                 relays: relay_url.clone(),
                 blossom: blossom_url.clone(),
                 id_or_hash: String::new(),
-                output: dir.join("empty_target.btla"),
+                output: Some(dir.join("empty_target.btla")),
+                install: false,
                 manifest: None,
             }),
             "--id-or-hash must not be empty",
@@ -2243,7 +2297,8 @@ mod tests {
                 relays: "  ".to_owned(),
                 blossom: "http://127.0.0.1:1".to_owned(),
                 id_or_hash: "team/adapter".to_owned(),
-                output: out.clone(),
+                output: Some(out.clone()),
+                install: false,
                 manifest: None,
             }),
             "at least one Nostr relay URL",
@@ -2253,7 +2308,8 @@ mod tests {
                 relays: "ws://127.0.0.1:1".to_owned(),
                 blossom: "   ".to_owned(),
                 id_or_hash: "team/adapter".to_owned(),
-                output: out.clone(),
+                output: Some(out.clone()),
+                install: false,
                 manifest: None,
             }),
             "a Blossom server URL is required",

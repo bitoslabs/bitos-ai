@@ -1,19 +1,39 @@
 //! `bitos-ai model ...` local store commands (EPIC-12 / T-12.2).
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use anyhow::{Context, Result, bail};
 use bitos_ai_model::{ModelManifestEntry, compute_file_sha256};
-use bitos_ai_store::{ImportRequest, Store};
+use bitos_ai_net::nostr::HubArtifactKind;
+use bitos_ai_store::{ImportRequest, Store, StoreError};
 use serde_json::json;
 
 use crate::cli::{
-    ModelAction, ModelDefaultArgs, ModelImportArgs, ModelListArgs, ModelPathArgs, ModelRemoveArgs,
-    ModelShowArgs, ModelSortArg, ModelVerifyArgs,
+    ModelAction, ModelDefaultArgs, ModelGcArgs, ModelImportArgs, ModelListArgs, ModelPathArgs,
+    ModelPullArgs, ModelRemoveArgs, ModelShowArgs, ModelSortArg, ModelVerifyArgs,
 };
 
 const ALLOWED_QUANTIZATION: &[&str] = &["none", "q8_0", "q4_0", "q4_k"];
+
+struct PullFile {
+    name: String,
+    url: String,
+    sha256: String,
+    size: Option<u64>,
+}
+
+struct PullPlan {
+    id: String,
+    files: Vec<PullFile>,
+    tokenizer: Option<PullFile>,
+    weights_name: String,
+    version: String,
+    license: String,
+    provenance: String,
+    tags: Vec<String>,
+    source: String,
+}
 
 /// Dispatch a `bitos-ai model` subcommand.
 pub fn run_model_action(action: &ModelAction, cli_config: &Path) -> Result<()> {
@@ -25,6 +45,8 @@ pub fn run_model_action(action: &ModelAction, cli_config: &Path) -> Result<()> {
         ModelAction::Verify(args) => run_verify(args),
         ModelAction::Default(args) => run_default(args, cli_config),
         ModelAction::Path(args) => run_path(args),
+        ModelAction::Pull(args) => run_pull(args),
+        ModelAction::Gc(args) => run_gc(args),
     }
 }
 
@@ -506,6 +528,386 @@ fn run_path(args: &ModelPathArgs) -> Result<()> {
         println!("{}", serde_json::to_string_pretty(&value)?);
     } else {
         println!("{}", resolved.weights_path.display());
+    }
+    Ok(())
+}
+
+fn validate_sha256_arg(value: &str) -> Result<()> {
+    let trimmed = value.trim();
+    if trimmed.len() != 64 || !trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        bail!("--sha256 must be a 64-character hex SHA-256 digest");
+    }
+    Ok(())
+}
+
+fn url_file_name(url: &str) -> Option<String> {
+    let without_fragment = url.split('#').next().unwrap_or(url);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let segment = without_query.rsplit('/').next().unwrap_or("");
+    if segment.is_empty() {
+        None
+    } else {
+        Some(segment.to_owned())
+    }
+}
+
+fn plan_url_pull(args: &ModelPullArgs, target: &str) -> Result<PullPlan> {
+    let sha256 = args
+        .sha256
+        .as_deref()
+        .ok_or_else(|| anyhow::anyhow!("model pull from a URL requires --sha256 <64-hex>"))?;
+    validate_sha256_arg(sha256)?;
+    let name = args
+        .file
+        .clone()
+        .or_else(|| url_file_name(target))
+        .unwrap_or_else(|| format!("{}.bin", &sha256[..12]));
+    crate::download::validate_safe_file_name(&name)?;
+    let fallback_stem = Path::new(&name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("model");
+    let id = args
+        .id
+        .clone()
+        .unwrap_or_else(|| crate::download::sanitize_model_id(fallback_stem));
+    bitos_ai_store::validate_model_id(&id)?;
+    Ok(PullPlan {
+        id,
+        files: vec![PullFile {
+            name: name.clone(),
+            url: target.to_owned(),
+            sha256: sha256.to_owned(),
+            size: args.size,
+        }],
+        tokenizer: None,
+        weights_name: name,
+        version: "0.1.0".to_owned(),
+        license: args
+            .license
+            .clone()
+            .unwrap_or_else(|| "unspecified".to_owned()),
+        provenance: args.provenance.clone().unwrap_or_else(|| target.to_owned()),
+        tags: Vec::new(),
+        source: "url".to_owned(),
+    })
+}
+
+fn plan_blossom_pull(args: &ModelPullArgs, target: &str) -> Result<PullPlan> {
+    validate_sha256_arg(target)?;
+    if let Some(expected) = args.sha256.as_deref()
+        && !expected.eq_ignore_ascii_case(target)
+    {
+        bail!("--sha256 does not match the Blossom target hash `{target}`");
+    }
+    let blossom = args.blossom.trim().trim_end_matches('/');
+    if blossom.is_empty() {
+        bail!("a Blossom server URL is required");
+    }
+    let url = format!("{blossom}/{target}");
+    let name = args
+        .file
+        .clone()
+        .unwrap_or_else(|| format!("{}.bin", &target[..12]));
+    crate::download::validate_safe_file_name(&name)?;
+    let fallback_stem = Path::new(&name)
+        .file_stem()
+        .and_then(|stem| stem.to_str())
+        .unwrap_or("model");
+    let id = args
+        .id
+        .clone()
+        .unwrap_or_else(|| crate::download::sanitize_model_id(fallback_stem));
+    bitos_ai_store::validate_model_id(&id)?;
+    Ok(PullPlan {
+        id,
+        files: vec![PullFile {
+            name: name.clone(),
+            url: url.clone(),
+            sha256: target.to_owned(),
+            size: args.size,
+        }],
+        tokenizer: None,
+        weights_name: name,
+        version: "0.1.0".to_owned(),
+        license: args
+            .license
+            .clone()
+            .unwrap_or_else(|| "unspecified".to_owned()),
+        provenance: args.provenance.clone().unwrap_or(url),
+        tags: Vec::new(),
+        source: "blossom".to_owned(),
+    })
+}
+
+fn plan_hub_pull(args: &ModelPullArgs, target: &str) -> Result<PullPlan> {
+    let client = crate::cmd_hub::connect_hub(&args.relays, &args.blossom)?;
+    let manifest = crate::cmd_hub::find_hub_manifest(&client, target)?;
+    if manifest.kind != HubArtifactKind::Model {
+        bail!(
+            "Hub artifact `{}` is a {}; use `hub pull` or `lora pull`",
+            manifest.id,
+            manifest.kind.as_str()
+        );
+    }
+    let weights = crate::download::primary_weights_file(&manifest)
+        .ok_or_else(|| anyhow::anyhow!("Hub manifest `{}` has no files", manifest.id))?;
+    if let Some(expected) = args.sha256.as_deref()
+        && !expected.eq_ignore_ascii_case(&weights.sha256)
+    {
+        bail!(
+            "--sha256 does not match Hub weights file `{}` ({})",
+            weights.filename,
+            weights.sha256
+        );
+    }
+    let id = args
+        .id
+        .clone()
+        .unwrap_or_else(|| crate::download::sanitize_model_id(&manifest.id));
+    bitos_ai_store::validate_model_id(&id)?;
+    let weights_name = args
+        .file
+        .clone()
+        .unwrap_or_else(|| weights.filename.clone());
+    crate::download::validate_safe_file_name(&weights_name)?;
+    let tokenizer =
+        crate::download::tokenizer_file(&manifest).filter(|file| file.filename != weights.filename);
+
+    let mut seen = std::collections::HashSet::new();
+    let mut files = Vec::new();
+    for file in &manifest.files {
+        if tokenizer.is_some_and(|tok| tok.filename == file.filename) {
+            continue;
+        }
+        let name = if file.filename == weights.filename {
+            weights_name.clone()
+        } else {
+            file.filename.clone()
+        };
+        crate::download::validate_safe_file_name(&name)?;
+        if !seen.insert(name.clone()) {
+            bail!("duplicate destination file name `{name}` after applying --file");
+        }
+        files.push(PullFile {
+            name,
+            url: crate::download::artifact_file_url(file, &args.blossom)?,
+            sha256: file.sha256.clone(),
+            size: Some(file.size_bytes),
+        });
+    }
+    let tokenizer_plan = tokenizer
+        .map(|file| -> Result<PullFile> {
+            let ext = Path::new(&file.filename)
+                .extension()
+                .and_then(|ext| ext.to_str())
+                .map_or_else(|| "json".to_owned(), str::to_ascii_lowercase);
+            Ok(PullFile {
+                name: ext,
+                url: crate::download::artifact_file_url(file, &args.blossom)?,
+                sha256: file.sha256.clone(),
+                size: Some(file.size_bytes),
+            })
+        })
+        .transpose()?;
+    Ok(PullPlan {
+        id,
+        files,
+        tokenizer: tokenizer_plan,
+        weights_name,
+        version: manifest.version.clone(),
+        license: args
+            .license
+            .clone()
+            .unwrap_or_else(|| manifest.license.clone()),
+        provenance: args
+            .provenance
+            .clone()
+            .unwrap_or_else(|| manifest.provenance.clone()),
+        tags: manifest.tags.clone(),
+        source: "hub".to_owned(),
+    })
+}
+
+fn is_integrity_failure(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<StoreError>().is_some_and(|store_err| {
+        matches!(
+            store_err,
+            StoreError::ChecksumMismatch { .. } | StoreError::SizeMismatch { .. }
+        )
+    })
+}
+
+fn download_pull_files(store: &Store, plan: &PullPlan) -> Result<(PathBuf, Option<PathBuf>, u64)> {
+    let model_dir = store.paths().models_dir().join(&plan.id);
+    let model_dir_existed = model_dir.exists();
+    let mut resumed_bytes = 0u64;
+    for file in &plan.files {
+        let dest = model_dir.join(&file.name);
+        match crate::download::download_resumable(&dest, &file.url, &file.sha256, file.size) {
+            Ok(outcome) => {
+                if outcome.resumed_from > 0
+                    && file.size.is_none_or(|size| outcome.resumed_from < size)
+                {
+                    resumed_bytes = resumed_bytes.saturating_add(outcome.resumed_from);
+                }
+            }
+            Err(err) => {
+                if !model_dir_existed && is_integrity_failure(&err) {
+                    let _ = fs::remove_dir_all(&model_dir);
+                }
+                return Err(err);
+            }
+        }
+    }
+
+    let tokenizer_path = if let Some(tokenizer) = &plan.tokenizer {
+        let dest = store
+            .paths()
+            .tokenizers_dir()
+            .join(format!("{}.{}", plan.id, tokenizer.name));
+        match crate::download::download_resumable(
+            &dest,
+            &tokenizer.url,
+            &tokenizer.sha256,
+            tokenizer.size,
+        ) {
+            Ok(_) => Some(dest),
+            Err(err) => {
+                if !model_dir_existed && is_integrity_failure(&err) {
+                    let _ = fs::remove_dir_all(&model_dir);
+                }
+                return Err(err);
+            }
+        }
+    } else {
+        None
+    };
+    Ok((model_dir, tokenizer_path, resumed_bytes))
+}
+
+fn run_pull(args: &ModelPullArgs) -> Result<()> {
+    let target = args.target.trim();
+    if target.is_empty() {
+        bail!("pull target must not be empty");
+    }
+    let store = Store::resolve();
+    store.paths().ensure_layout()?;
+
+    let plan = if target.starts_with("http://") || target.starts_with("https://") {
+        plan_url_pull(args, target)?
+    } else if !args.relays.trim().is_empty() {
+        plan_hub_pull(args, target)?
+    } else if !args.blossom.trim().is_empty() {
+        plan_blossom_pull(args, target)?
+    } else {
+        bail!(
+            "model pull requires --relays <relays> (Hub), --blossom <url> with --sha256 (Blossom), or an http(s) URL"
+        );
+    };
+
+    if store.get_model(&plan.id)?.is_some() && !args.force {
+        bail!(
+            "model `{}` already exists (pass --force to overwrite)",
+            plan.id
+        );
+    }
+    let (model_dir, tokenizer_path, resumed_bytes) = download_pull_files(&store, &plan)?;
+
+    let weights_path = model_dir.join(&plan.weights_name);
+    let entry = store
+        .import_file(
+            &weights_path,
+            ImportRequest {
+                id: plan.id.clone(),
+                version: Some(plan.version.clone()),
+                architecture: None,
+                license: Some(plan.license.clone()),
+                provenance: Some(plan.provenance.clone()),
+                tokenizer_path,
+                quantization: None,
+                format: None,
+                source: Some(plan.source.clone()),
+                tags: plan.tags.clone(),
+                overwrite: args.force,
+            },
+        )
+        .context("failed to register pulled model in local store")?;
+
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&entry)?);
+    } else {
+        println!(
+            "Pulled model `{}` ({}) into {}",
+            entry.id,
+            format_size(entry.size_bytes),
+            model_dir.display()
+        );
+        println!("  sha256: {}", entry.sha256);
+        println!("  source: {}", entry.source);
+        if resumed_bytes > 0 {
+            println!("  resumed: {resumed_bytes} bytes reused from .part files");
+        }
+    }
+    Ok(())
+}
+
+fn run_gc(args: &ModelGcArgs) -> Result<()> {
+    let store = Store::resolve();
+    let report = store
+        .gc(args.dry_run, args.include_partials)
+        .context("failed to run store garbage collection")?;
+    if args.json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+    println!("Store disk usage:");
+    println!(
+        "  models:     {}",
+        format_size(Some(report.usage.models_bytes))
+    );
+    println!(
+        "  tokenizers: {}",
+        format_size(Some(report.usage.tokenizers_bytes))
+    );
+    println!(
+        "  adapters:   {}",
+        format_size(Some(report.usage.adapters_bytes))
+    );
+    println!(
+        "  cache:      {}",
+        format_size(Some(report.usage.cache_bytes))
+    );
+    println!(
+        "  logs:       {}",
+        format_size(Some(report.usage.logs_bytes))
+    );
+    println!(
+        "  total:      {}",
+        format_size(Some(report.usage.total_bytes))
+    );
+    if report.unreferenced.is_empty() {
+        println!("Unreferenced files: none");
+    } else if report.dry_run {
+        println!(
+            "Unreferenced files (dry run, {}):",
+            report.unreferenced.len()
+        );
+        for path in &report.unreferenced {
+            println!("  {}", path.display());
+        }
+    } else {
+        println!(
+            "Removed {} unreferenced file(s), reclaimed {}:",
+            report.removed.len(),
+            format_size(Some(report.reclaimed_bytes))
+        );
+        for path in &report.removed {
+            println!("  {}", path.display());
+        }
     }
     Ok(())
 }

@@ -14,10 +14,14 @@ use bitos_ai_net::nostr::{
     BlossomClient, HttpBlossomTransport, HubArtifactKind, HubArtifactManifest, HubClient, HubQuery,
     NostrKeypair, PulledArtifact, RelayPool, WebSocketRelayTransport,
 };
+use bitos_ai_store::{ImportRequest, Store};
 
 use crate::cli::{HubKindArg, HubPublishArgs, HubPullArgs, HubSearchArgs, HubVerifyArgs};
+use crate::download::{
+    artifact_file_url, download_resumable, primary_weights_file, sanitize_model_id, tokenizer_file,
+};
 
-type LiveHubClient = HubClient<WebSocketRelayTransport, HttpBlossomTransport>;
+pub(crate) type LiveHubClient = HubClient<WebSocketRelayTransport, HttpBlossomTransport>;
 
 /// Relay-only operations (search) never touch Blossom; an inert placeholder endpoint
 /// satisfies the generic [`HubClient`] type without opening any network connection.
@@ -145,7 +149,7 @@ fn prepare_publish_files(paths: &[PathBuf]) -> Result<Vec<PreparedFile>> {
     Ok(prepared)
 }
 
-fn connect_hub(relays: &str, blossom: &str) -> Result<LiveHubClient> {
+pub(crate) fn connect_hub(relays: &str, blossom: &str) -> Result<LiveHubClient> {
     let relay_urls = parse_relays(relays)?;
     let blossom_url = parse_blossom(blossom)?;
     let transport = WebSocketRelayTransport::new(relay_urls.clone())
@@ -353,34 +357,173 @@ fn pull_verified_artifact(relays: &str, blossom: &str, id_or_hash: &str) -> Resu
     Ok(pulled)
 }
 
-/// Pull and SHA-256-verify all artifact files, writing them into `--output`.
-pub fn run_hub_pull(args: &HubPullArgs) -> Result<()> {
-    let pulled = pull_verified_artifact(&args.relays, &args.blossom, &args.id_or_hash)?;
-    fs::create_dir_all(&args.output).with_context(|| {
-        format!(
-            "failed to create output directory {}",
-            args.output.display()
-        )
-    })?;
-    for (name, bytes) in &pulled.files {
-        let path = args.output.join(name);
-        fs::write(&path, bytes)
-            .with_context(|| format!("failed to write artifact file {}", path.display()))?;
+/// Locate a Hub manifest by id, `id@version`, or any file SHA-256.
+pub(crate) fn find_hub_manifest(
+    client: &LiveHubClient,
+    target: &str,
+) -> Result<HubArtifactManifest> {
+    let manifests = client
+        .search(&HubQuery::default())
+        .context("failed to query Hub manifests from relays")?;
+    manifests
+        .into_iter()
+        .find(|manifest| {
+            manifest.id == target
+                || format!("{}@{}", manifest.id, manifest.version) == target
+                || manifest.files.iter().any(|file| file.sha256 == target)
+        })
+        .ok_or_else(|| anyhow::anyhow!("Hub artifact `{target}` not found on relays"))
+}
+
+fn validate_manifest_files(manifest: &HubArtifactManifest) -> Result<()> {
+    let mut seen = HashSet::new();
+    for file in &manifest.files {
+        validate_safe_file_name(&file.filename)?;
+        if !seen.insert(file.filename.as_str()) {
+            bail!("duplicate filename in Hub manifest: refusing to write artifact files");
+        }
     }
+    Ok(())
+}
+
+/// Pull and SHA-256-verify all artifact files, writing them into `--output` or `--install`.
+pub fn run_hub_pull(args: &HubPullArgs) -> Result<()> {
+    let store = Store::resolve();
+    run_hub_pull_with_store(args, &store)
+}
+
+fn is_integrity_failure(err: &anyhow::Error) -> bool {
+    err.downcast_ref::<bitos_ai_store::StoreError>()
+        .is_some_and(|store_err| {
+            matches!(
+                store_err,
+                bitos_ai_store::StoreError::ChecksumMismatch { .. }
+                    | bitos_ai_store::StoreError::SizeMismatch { .. }
+            )
+        })
+}
+
+fn resolve_pull_destination(
+    args: &HubPullArgs,
+    store: &Store,
+    manifest: &HubArtifactManifest,
+) -> Result<(PathBuf, Option<String>)> {
+    if args.install {
+        store
+            .paths()
+            .ensure_layout()
+            .context("failed to initialize local store")?;
+        let id = sanitize_model_id(&manifest.id);
+        match manifest.kind {
+            HubArtifactKind::Model => Ok((store.paths().models_dir().join(&id), Some(id))),
+            HubArtifactKind::LoraAdapter => Ok((store.paths().adapters_dir().join(&id), None)),
+            other => bail!(
+                "--install supports model and lora_adapter artifacts, got `{}`",
+                other.as_str()
+            ),
+        }
+    } else {
+        Ok((
+            args.output
+                .clone()
+                .ok_or_else(|| anyhow::anyhow!("missing --output"))?,
+            None,
+        ))
+    }
+}
+
+fn download_manifest_files(
+    manifest: &HubArtifactManifest,
+    blossom: &str,
+    dest_dir: &Path,
+    dest_existed: bool,
+) -> Result<u64> {
+    let mut resumed_bytes = 0u64;
+    for file in &manifest.files {
+        let url = artifact_file_url(file, blossom)?;
+        let dest = dest_dir.join(&file.filename);
+        let outcome = match download_resumable(&dest, &url, &file.sha256, Some(file.size_bytes)) {
+            Ok(outcome) => outcome,
+            Err(err) => {
+                if !dest_existed && is_integrity_failure(&err) {
+                    let _ = fs::remove_dir_all(dest_dir);
+                }
+                return Err(err);
+            }
+        };
+        if outcome.resumed_from > 0 && outcome.resumed_from < file.size_bytes {
+            resumed_bytes = resumed_bytes.saturating_add(outcome.resumed_from);
+        }
+    }
+    Ok(resumed_bytes)
+}
+
+fn run_hub_pull_with_store(args: &HubPullArgs, store: &Store) -> Result<()> {
+    let target = args.id_or_hash.trim();
+    if target.is_empty() {
+        bail!("--id-or-hash must not be empty");
+    }
+    if args.install && args.output.is_some() {
+        bail!("pass either --output or --install, not both");
+    }
+    if !args.install && args.output.is_none() {
+        bail!("--output <DIR> or --install is required");
+    }
+
+    let client = connect_hub(&args.relays, &args.blossom)?;
+    let manifest = find_hub_manifest(&client, target)?;
+    validate_manifest_files(&manifest)?;
+    let (dest_dir, install_id) = resolve_pull_destination(args, store, &manifest)?;
+    let resumed_bytes =
+        download_manifest_files(&manifest, &args.blossom, &dest_dir, dest_dir.exists())?;
+
+    let mut installed = None;
+    if let Some(id) = install_id
+        && let Some(weights) = primary_weights_file(&manifest)
+    {
+        let weights_path = dest_dir.join(&weights.filename);
+        let tokenizer_path = tokenizer_file(&manifest).map(|file| dest_dir.join(&file.filename));
+        let entry = store
+            .import_file(
+                &weights_path,
+                ImportRequest {
+                    id,
+                    version: Some(manifest.version.clone()),
+                    architecture: None,
+                    license: Some(manifest.license.clone()),
+                    provenance: Some(manifest.provenance.clone()),
+                    tokenizer_path,
+                    quantization: None,
+                    format: None,
+                    source: Some("hub".to_owned()),
+                    tags: manifest.tags.clone(),
+                    overwrite: true,
+                },
+            )
+            .context("failed to register pulled model in local store")?;
+        installed = Some(entry);
+    }
+
     if let Some(path) = &args.manifest {
-        write_json_pretty(path, &pulled.manifest)?;
+        write_json_pretty(path, &manifest)?;
     }
     println!(
         "Pulled Hub artifact: {}@{} [{}]",
-        pulled.manifest.id,
-        pulled.manifest.version,
-        pulled.manifest.kind.as_str()
+        manifest.id,
+        manifest.version,
+        manifest.kind.as_str()
     );
-    println!("  publisher: {}", pulled.manifest.publisher_pubkey);
-    println!("  license: {}", pulled.manifest.license);
-    println!("  files: {}", pulled.files.len());
-    print_manifest_files(&pulled.manifest);
-    println!("  output: {}", args.output.display());
+    println!("  publisher: {}", manifest.publisher_pubkey);
+    println!("  license: {}", manifest.license);
+    println!("  files: {}", manifest.files.len());
+    print_manifest_files(&manifest);
+    println!("  output: {}", dest_dir.display());
+    if resumed_bytes > 0 {
+        println!("  resumed: {resumed_bytes} bytes reused from .part files");
+    }
+    if let Some(entry) = &installed {
+        println!("  installed: {} -> {}", entry.id, entry.sha256);
+    }
     if let Some(path) = &args.manifest {
         println!("  manifest: {}", path.display());
     }
@@ -874,7 +1017,8 @@ mod tests {
             relays: relay_url.to_owned(),
             blossom: blossom.url(),
             id_or_hash: "bitos/nano-e2e@1.0.0".to_owned(),
-            output: pull_dir.clone(),
+            output: Some(pull_dir.clone()),
+            install: false,
             manifest: Some(pulled_manifest_path.clone()),
         })
         .unwrap();
@@ -896,7 +1040,8 @@ mod tests {
             relays: relay_url.to_owned(),
             blossom: blossom.url(),
             id_or_hash: "bitos/nano-e2e".to_owned(),
-            output: pull_by_id_dir.clone(),
+            output: Some(pull_by_id_dir.clone()),
+            install: false,
             manifest: None,
         })
         .unwrap();
@@ -929,7 +1074,8 @@ mod tests {
             relays: relay_url.to_owned(),
             blossom: blossom.url(),
             id_or_hash: "bitos/nano-e2e".to_owned(),
-            output: tampered_dir.clone(),
+            output: Some(tampered_dir.clone()),
+            install: false,
             manifest: None,
         })
         .unwrap_err();
@@ -1041,10 +1187,48 @@ mod tests {
             &model_bytes,
             &config_bytes,
         );
+
+        let home = dir.join("install-home");
+        assert_hub_install(&home, &relay_url, &blossom, model_entry);
+
         blossom.corrupt_blob(&config_entry.sha256);
         assert_integrity_rejection(&dir, &relay_url, &blossom, &config_entry.sha256);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    fn assert_hub_install(
+        home: &Path,
+        relay_url: &str,
+        blossom: &MockBlossomServer,
+        model_entry: &ArtifactFile,
+    ) {
+        let store = Store::from_home(home);
+        run_hub_pull_with_store(
+            &HubPullArgs {
+                relays: relay_url.to_owned(),
+                blossom: blossom.url(),
+                id_or_hash: "bitos/nano-e2e".to_owned(),
+                output: None,
+                install: true,
+                manifest: None,
+            },
+            &store,
+        )
+        .unwrap();
+        let installed = store
+            .get_model("bitos_nano-e2e")
+            .unwrap()
+            .expect("installed model");
+        assert_eq!(installed.sha256, model_entry.sha256);
+        assert_eq!(installed.source, "hub");
+        assert_eq!(installed.license, "Apache-2.0");
+        assert_eq!(installed.version, "1.0.0");
+        assert_eq!(installed.tags, vec!["q4_0", "edge"]);
+        assert!(store.verify_model("bitos_nano-e2e").unwrap().ok);
+        let model_dir = store.paths().models_dir().join("bitos_nano-e2e");
+        assert!(model_dir.join("config.json").is_file());
+        assert_eq!(store.gc(false, false).unwrap().unreferenced.len(), 0);
     }
 
     #[test]
@@ -1102,7 +1286,8 @@ mod tests {
             relays: relay.url(),
             blossom: blossom.url(),
             id_or_hash: "evil/escape".to_owned(),
-            output: output_dir.clone(),
+            output: Some(output_dir.clone()),
+            install: false,
             manifest: None,
         })
         .unwrap_err();
@@ -1151,7 +1336,8 @@ mod tests {
             relays: dup_relay.url(),
             blossom: blossom.url(),
             id_or_hash: "evil/dup".to_owned(),
-            output: dup_output.clone(),
+            output: Some(dup_output.clone()),
+            install: false,
             manifest: None,
         })
         .unwrap_err();
@@ -1196,7 +1382,8 @@ mod tests {
             relays: relay.url(),
             blossom: blossom.url(),
             id_or_hash: "missing/artifact".to_owned(),
-            output: dir.join("unknown-out"),
+            output: Some(dir.join("unknown-out")),
+            install: false,
             manifest: None,
         })
         .unwrap_err();
@@ -1294,7 +1481,8 @@ mod tests {
             relays: "   ".to_owned(),
             blossom: "http://127.0.0.1:1".to_owned(),
             id_or_hash: "bitos/test".to_owned(),
-            output: pull_out.clone(),
+            output: Some(pull_out.clone()),
+            install: false,
             manifest: None,
         })
         .unwrap_err();
@@ -1321,7 +1509,8 @@ mod tests {
             relays: "ws://127.0.0.1:1".to_owned(),
             blossom: "  ".to_owned(),
             id_or_hash: "bitos/test".to_owned(),
-            output: blossom_out.clone(),
+            output: Some(blossom_out.clone()),
+            install: false,
             manifest: None,
         })
         .unwrap_err();

@@ -129,7 +129,18 @@
       t.div({ class: "logo", "aria-hidden": "true" }, icons.logo(18)),
       t.div(
         { class: "brand-text" },
-        t.div({ class: "name" }, "BitOS AI ", t.span({ class: "tag" }, "LOCAL")),
+        t.div(
+          { class: "name" },
+          "BitOS AI ",
+          t.span({ class: "tag" }, "LOCAL"),
+          t.span(
+            {
+              class: "tag soon",
+              title: "Nostr / NIP-90 preview features are not connected yet"
+            },
+            "NIP-90"
+          )
+        ),
         t.div({ class: "sub" }, "OpenAI-compatible chat")
       )
     );
@@ -150,6 +161,23 @@
             "dot" + (store.connection.val.kind ? ` ${store.connection.val.kind}` : "")
         }),
         t.span({ id: "statusText", class: "status-text" }, () => store.connection.val.text)
+      ),
+      icons.chevronRight(13)
+    );
+
+    const relayPill = t.button(
+      {
+        id: "relayPill",
+        class: "status-pill status-pill--preview",
+        type: "button",
+        title: "Preview — Nostr relay mesh is not connected yet",
+        onclick: () => actions.openInspectorTab("nostr")
+      },
+      t.span(
+        { class: "status-left" },
+        t.span({ id: "relayDot", class: "dot" }),
+        t.span({ id: "relaySummary", class: "status-text" }, "Relays · not connected"),
+        t.span({ class: "soon-pill" }, "soon")
       ),
       icons.chevronRight(13)
     );
@@ -176,6 +204,51 @@
       { class: "sidebar-actions" },
       newChatBtn,
       search
+    );
+
+    const nostrCard = t.div(
+      { class: "nostr-card" },
+      t.div(
+        { class: "identity-row" },
+        t.div({ class: "identity-avatar", "aria-hidden": "true" }, "N"),
+        t.div(
+          { class: "identity-text" },
+          t.div(
+            { class: "identity-name" },
+            "Sovereign Node ",
+            t.span({ class: "soon-pill" }, "soon")
+          ),
+          t.div(
+            { class: "identity-npub", title: "Nostr identity is not configured in this build" },
+            "Not connected"
+          )
+        ),
+        t.button(
+          {
+            class: "mini-btn",
+            type: "button",
+            disabled: true,
+            title: "Copy npub — coming soon",
+            "aria-label": "Copy npub (coming soon)"
+          },
+          icons.copy(12)
+        ),
+        t.button(
+          {
+            class: "mini-btn",
+            type: "button",
+            title: "Open Nostr settings",
+            "aria-label": "Open Nostr settings",
+            onclick: () => actions.openInspectorTab("nostr")
+          },
+          icons.sliders(12)
+        )
+      ),
+      t.div(
+        { class: "identity-balance" },
+        t.span({}, "Lightning balance"),
+        t.b({}, "⚡ — sats")
+      )
     );
 
     const serverCard = t.div(
@@ -205,9 +278,10 @@
       },
       brand,
       statusPill,
+      relayPill,
       sidebarActions,
       listEl,
-      t.div({ class: "sidebar-footer" }, serverCard)
+      t.div({ class: "sidebar-footer" }, nostrCard, serverCard)
     );
 
     return { el: sidebarEl };

@@ -61,6 +61,27 @@
       }
     );
 
+    function dvmPreviewItems() {
+      return [
+        t.div({ class: "menu-sep" }),
+        t.div(
+          { class: "menu-title" },
+          "Decentralized compute ",
+          t.span({ class: "soon-pill" }, "preview")
+        ),
+        t.button(
+          {
+            class: "menu-item is-soon",
+            type: "button",
+            disabled: true,
+            title: "NIP-90 DVM routing is not connected yet"
+          },
+          t.span({ class: "mi-main" }, "⚡ Nostr DVM nodes"),
+          t.span({ class: "mi-sub" }, "coming soon")
+        )
+      ];
+    }
+
     function buildModelMenu() {
       const items = [];
       if (!store.models.val.length) {
@@ -73,6 +94,7 @@
             t.span({ class: "mi-main" }, "↻ Refresh")
           )
         );
+        items.push(...dvmPreviewItems());
         return items;
       }
 
@@ -94,6 +116,7 @@
           t.span({ class: "mi-main" }, "↻ Refresh models")
         )
       );
+      items.push(...dvmPreviewItems());
       return items;
     }
 
@@ -150,6 +173,17 @@
           }
         },
         "JSON (.json)"
+      ),
+      t.button(
+        {
+          class: "menu-item is-soon",
+          type: "button",
+          id: "exportNostrJson",
+          disabled: true,
+          title: "Signed Nostr event export is not available yet"
+        },
+        t.span({}, "Nostr JSON (.json)"),
+        t.span({ class: "mi-sub" }, "soon")
       )
     );
 

@@ -36,7 +36,7 @@ pub use registry::{ModelManifestEntry, ModelRegistry, compute_file_sha256};
 pub use rope::{RopeScaling, RotaryEmbedding};
 pub use safetensors::{
     MODEL_CONFIG_METADATA_KEY, MmapSafetensors, SafetensorInfo, infer_model_config,
-    load_safetensors_auto, save_safetensors,
+    load_safetensors_auto, read_model_config, save_safetensors,
 };
 pub use transformer::TransformerLM;
 

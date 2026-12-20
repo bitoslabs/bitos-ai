@@ -35,6 +35,35 @@
         desc: "Find the root cause and the smallest fix.",
         prompt: "Help me debug this error. Explain the likely root cause first, then give the smallest fix:\n\n"
       }
+    ]),
+    TEMPLATES: Object.freeze([
+      {
+        icon: "🛡",
+        title: "Security Audit",
+        desc: "Deep vulnerability & edge-case scan",
+        prompt:
+          "Review this code for security vulnerabilities, edge cases, and gas/performance optimizations:"
+      },
+      {
+        icon: "⚡",
+        title: "NIP-90 DVM Spec",
+        desc: "Generate kind:5050 / 6050 schemas",
+        prompt:
+          "Design a decentralized Nostr NIP-90 Data Vending Machine workflow with JSON event schemas for:"
+      },
+      {
+        icon: "📐",
+        title: "System Architecture",
+        desc: "Compare distributed design patterns",
+        prompt: "Summarize the trade-offs, scalability limits, and best-fit architecture for:"
+      },
+      {
+        icon: "🧠",
+        title: "First-Principles Guide",
+        desc: "Structured breakdown + snippet",
+        prompt:
+          "Explain the following concept clearly with concise bullet points and a runnable code example:"
+      }
     ])
   };
 })(globalThis.BitosUI = globalThis.BitosUI || {});

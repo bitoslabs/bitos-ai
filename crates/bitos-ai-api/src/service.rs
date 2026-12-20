@@ -24,6 +24,11 @@ pub trait InferenceService: Send + Sync {
     /// Identifier of the served model (returned by `GET /v1/models`).
     fn model_id(&self) -> &str;
 
+    /// Maximum context length in tokens, when known (exposed as model metadata).
+    fn context_length(&self) -> Option<usize> {
+        None
+    }
+
     /// Execute a raw prompt completion.
     fn complete(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<GenerationOutput>;
 
@@ -95,6 +100,10 @@ where
 {
     fn model_id(&self) -> &str {
         &self.model_id
+    }
+
+    fn context_length(&self) -> Option<usize> {
+        Some(self.model.config().max_seq_len)
     }
 
     fn complete(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<GenerationOutput> {

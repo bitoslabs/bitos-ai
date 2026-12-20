@@ -662,6 +662,239 @@ impl HttpBlossomTransport {
         }
         Ok(body)
     }
+
+    /// GET a blob starting at `offset` using an HTTP `Range` request, with retries.
+    ///
+    /// Used by resumable verified downloads (EPIC-12 / T-12.8).
+    pub fn get_blob_range(&self, sha256: &str, offset: u64) -> NetResult<HttpRangeChunk> {
+        self.get_path_range(&format!("/{sha256}"), offset)
+    }
+
+    /// GET an origin-relative path starting at `offset` using an HTTP `Range` request.
+    pub fn get_path_range(&self, path: &str, offset: u64) -> NetResult<HttpRangeChunk> {
+        self.run_with_retry(|| self.get_path_range_once(path, offset))
+    }
+
+    fn get_path_range_once(
+        &self,
+        path: &str,
+        offset: u64,
+    ) -> Result<HttpRangeChunk, BlossomAttemptError> {
+        let stream = self.open_stream()?;
+        let path = if path.starts_with('/') {
+            path.to_owned()
+        } else {
+            format!("/{path}")
+        };
+        let range_header = if offset > 0 {
+            format!("Range: bytes={offset}-\r\n")
+        } else {
+            String::new()
+        };
+        let request = format!(
+            "GET {path} HTTP/1.1\r\nHost: {}\r\nAccept-Encoding: identity\r\n{range_header}Connection: close\r\n\r\n",
+            self.host_header
+        );
+        let (mut reader, status) = self.exchange(stream, &request, &[], "GET range")?;
+        let code = Self::status_code(&status).ok_or_else(|| {
+            BlossomAttemptError::retryable(NetError::Nostr(format!(
+                "Blossom GET range returned invalid status: {}",
+                status.trim()
+            )))
+        })?;
+        if (500..=599).contains(&code) || code == 429 {
+            return Err(BlossomAttemptError::retryable(NetError::Nostr(format!(
+                "Blossom GET range returned status: {}",
+                status.trim()
+            ))));
+        }
+        if code == 416 {
+            return Ok(HttpRangeChunk {
+                start: offset,
+                data: Vec::new(),
+                total: None,
+                complete: true,
+            });
+        }
+        if code != 200 && code != 206 {
+            return Err(BlossomAttemptError::permanent(NetError::Nostr(format!(
+                "Blossom GET range returned status: {}",
+                status.trim()
+            ))));
+        }
+
+        let (content_length, content_range, chunked) =
+            read_range_headers(&mut reader).map_err(|err| {
+                BlossomAttemptError::retryable(self.io_error("GET range header read", &err))
+            })?;
+
+        let data = if chunked {
+            read_chunked_body(&mut reader).map_err(|err| {
+                BlossomAttemptError::retryable(self.io_error("GET range chunked body read", &err))
+            })?
+        } else {
+            read_tolerant_body(&mut reader, content_length).map_err(|err| {
+                BlossomAttemptError::retryable(self.io_error("GET range body read", &err))
+            })?
+        };
+
+        let (range_start, total) = content_range
+            .as_deref()
+            .map_or((None, None), parse_content_range);
+        let start = if code == 206 {
+            range_start.unwrap_or(offset)
+        } else {
+            0
+        };
+        let total = if code == 200 {
+            content_length.or(Some(data.len() as u64))
+        } else {
+            total
+        };
+        let complete = if code == 200 {
+            content_length.is_none_or(|len| data.len() as u64 >= len)
+        } else if data.is_empty() {
+            true
+        } else {
+            total.is_some_and(|total| start.saturating_add(data.len() as u64) >= total)
+        };
+        Ok(HttpRangeChunk {
+            start,
+            data,
+            total,
+            complete,
+        })
+    }
+}
+
+/// Parse `Content-Length`, `Content-Range`, and chunked transfer encoding headers.
+fn read_range_headers<R: BufRead>(
+    reader: &mut R,
+) -> io::Result<(Option<u64>, Option<String>, bool)> {
+    let mut content_length = None;
+    let mut content_range = None;
+    let mut chunked = false;
+    loop {
+        let mut line = String::new();
+        let n = reader.read_line(&mut line)?;
+        if n == 0 || line == "\r\n" || line == "\n" {
+            break;
+        }
+        if let Some((name, value)) = line.split_once(':') {
+            let value = value.trim();
+            match name.trim().to_ascii_lowercase().as_str() {
+                "content-length" => content_length = value.parse::<u64>().ok(),
+                "content-range" => content_range = Some(value.to_owned()),
+                "transfer-encoding" if value.to_ascii_lowercase().contains("chunked") => {
+                    chunked = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok((content_length, content_range, chunked))
+}
+
+/// Result of an HTTP range GET used by resumable downloads (EPIC-12 / T-12.8).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HttpRangeChunk {
+    /// Offset of the first byte in `data`.
+    pub start: u64,
+    /// Raw body bytes.
+    pub data: Vec<u8>,
+    /// Full object size when advertised by the server.
+    pub total: Option<u64>,
+    /// `true` when the server reports the object is complete at this chunk.
+    pub complete: bool,
+}
+
+/// Fetch a byte range from an absolute `http://` or `https://` URL.
+pub fn fetch_http_range(url: &str, offset: u64) -> NetResult<HttpRangeChunk> {
+    let trimmed = url.trim();
+    let (scheme, rest) = if let Some(rest) = trimmed.strip_prefix("http://") {
+        ("http://", rest)
+    } else if let Some(rest) = trimmed.strip_prefix("https://") {
+        ("https://", rest)
+    } else {
+        return Err(NetError::Nostr(format!(
+            "unsupported download URL `{url}`: expected `http://` or `https://`"
+        )));
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, "/"),
+    };
+    if authority.is_empty() {
+        return Err(NetError::Nostr(format!(
+            "invalid download URL `{url}`: missing host"
+        )));
+    }
+    let transport = HttpBlossomTransport::new(format!("{scheme}{authority}"))?;
+    transport.get_path_range(path, offset)
+}
+
+fn parse_content_range(value: &str) -> (Option<u64>, Option<u64>) {
+    let trimmed = value.trim();
+    let value = trimmed.strip_prefix("bytes ").unwrap_or(trimmed);
+    let (range, total_part) = value.split_once('/').unwrap_or((value, "*"));
+    let total = total_part.trim().parse::<u64>().ok();
+    let start = range
+        .split_once('-')
+        .and_then(|(start, _end)| start.trim().parse::<u64>().ok());
+    (start, total)
+}
+
+fn read_tolerant_body<R: Read>(reader: &mut R, limit: Option<u64>) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    let mut remaining = limit;
+    let mut buffer = [0u8; 8192];
+    loop {
+        let max_read = remaining.map_or(buffer.len(), |rem| {
+            usize::try_from(rem.min(buffer.len() as u64)).unwrap_or(buffer.len())
+        });
+        if max_read == 0 {
+            break;
+        }
+        match reader.read(&mut buffer[..max_read]) {
+            Ok(0) => break,
+            Ok(n) => {
+                data.extend_from_slice(&buffer[..n]);
+                if let Some(rem) = remaining.as_mut() {
+                    *rem = rem.saturating_sub(n as u64);
+                }
+            }
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err),
+        }
+    }
+    Ok(data)
+}
+
+fn read_chunked_body<R: BufRead>(reader: &mut R) -> io::Result<Vec<u8>> {
+    let mut data = Vec::new();
+    loop {
+        let mut size_line = String::new();
+        let n = reader.read_line(&mut size_line)?;
+        if n == 0 {
+            break;
+        }
+        let size_str = size_line.trim().split(';').next().unwrap_or("").trim();
+        let Ok(size) = usize::from_str_radix(size_str, 16) else {
+            break;
+        };
+        if size == 0 {
+            break;
+        }
+        let mut chunk = vec![0u8; size];
+        match reader.read_exact(&mut chunk) {
+            Ok(()) => data.extend_from_slice(&chunk),
+            Err(err) if err.kind() == io::ErrorKind::UnexpectedEof => break,
+            Err(err) => return Err(err),
+        }
+        let mut crlf = String::new();
+        let _ = reader.read_line(&mut crlf);
+    }
+    Ok(data)
 }
 
 impl BlossomTransport for HttpBlossomTransport {

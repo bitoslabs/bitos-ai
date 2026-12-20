@@ -10,18 +10,21 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Path, State};
 use axum::http::StatusCode;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
 use bitos_ai_infer::{StreamChunk, TokenStream};
+use bitos_ai_model::ModelManifestEntry;
 use bitos_ai_net::marketplace::MarketplaceCoordinator;
+use bitos_ai_store::Store;
 use futures_util::StreamExt;
 use futures_util::stream;
 
-use crate::http_middleware::{RequestContext, request_context_middleware};
+use crate::http_middleware::{RequestContext, request_context_middleware, with_response_model};
+use crate::metrics::Metrics;
 use crate::readiness::{Readiness, ReadinessHandle};
 
 use crate::dto::{
@@ -54,6 +57,10 @@ pub struct AppState {
     pub(crate) readiness: ReadinessHandle,
     pub(crate) max_body_bytes: usize,
     pub(crate) shutdown_grace_secs: u64,
+    /// Optional local model store exposing its registry as the `/v1/models` catalog.
+    pub(crate) store: Option<Store>,
+    pub(crate) metrics: Metrics,
+    pub(crate) metrics_enabled: bool,
 }
 
 impl AppState {
@@ -68,7 +75,33 @@ impl AppState {
             readiness: ReadinessHandle::new(Readiness::Ready),
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             shutdown_grace_secs: DEFAULT_SHUTDOWN_GRACE_SECS,
+            store: None,
+            metrics: Metrics::new(),
+            metrics_enabled: false,
         }
+    }
+
+    /// Expose Prometheus metrics at `GET /metrics` (disabled by default).
+    #[must_use]
+    pub fn with_metrics_enabled(mut self, enabled: bool) -> Self {
+        self.metrics_enabled = enabled;
+        self
+    }
+
+    /// Cloneable metrics registry handle for recording custom counters/gauges.
+    #[must_use]
+    pub fn metrics(&self) -> Metrics {
+        self.metrics.clone()
+    }
+
+    /// Attach the local model store whose registry backs the `/v1/models` catalog.
+    ///
+    /// When no store is attached (or its registry has no entries), the server
+    /// falls back to advertising only the currently loaded model.
+    #[must_use]
+    pub fn with_store(mut self, store: Store) -> Self {
+        self.store = Some(store);
+        self
     }
 
     /// Set the initial readiness state (defaults to [`Readiness::Ready`]).
@@ -168,19 +201,39 @@ impl From<ApiError> for HttpApiError {
 
 impl IntoResponse for HttpApiError {
     fn into_response(self) -> Response {
-        let (status, error_type) = match &self.0 {
-            ApiError::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
-            ApiError::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "authentication_error"),
-            ApiError::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
-            ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found_error"),
-            ApiError::Server(_) | ApiError::Infer(_) | ApiError::Net(_) => {
-                (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+        let (status, error_type, param, code) = match &self.0 {
+            ApiError::BadRequest(_) => {
+                (StatusCode::BAD_REQUEST, "invalid_request_error", None, None)
             }
+            ApiError::Unauthorized(_) => {
+                (StatusCode::UNAUTHORIZED, "authentication_error", None, None)
+            }
+            ApiError::RateLimited { .. } => (
+                StatusCode::TOO_MANY_REQUESTS,
+                "rate_limit_error",
+                None,
+                None,
+            ),
+            ApiError::NotFound(_) => (StatusCode::NOT_FOUND, "not_found_error", None, None),
+            ApiError::ModelNotFound(_) => (
+                StatusCode::NOT_FOUND,
+                "invalid_request_error",
+                Some("model"),
+                Some("model_not_found"),
+            ),
+            ApiError::Server(_) | ApiError::Infer(_) | ApiError::Net(_) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "server_error",
+                None,
+                None,
+            ),
         };
         let body = ErrorResponse {
             error: ErrorDetail {
                 message: self.0.to_string(),
                 error_type: error_type.to_owned(),
+                param: param.map(str::to_owned),
+                code: code.map(str::to_owned),
             },
         };
         (status, Json(body)).into_response()
@@ -196,12 +249,15 @@ pub fn build_router(state: AppState) -> Router {
 pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> Router {
     let sec_state = SecurityState::new(security);
     let max_body_bytes = state.max_body_bytes;
+    let metrics = state.metrics.clone();
+    let metrics_enabled = state.metrics_enabled;
     let router = Router::new()
         .route("/", get(crate::ui::chat_ui_handler))
         .route("/health", get(health_handler))
         .route("/health/live", get(health_live_handler))
         .route("/health/ready", get(health_ready_handler))
         .route("/v1/models", get(models_handler))
+        .route("/v1/models/{id}", get(model_handler))
         .route("/v1/completions", post(completions_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route(
@@ -240,6 +296,11 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
     } else {
         router
     };
+    let router = if metrics_enabled {
+        router.route("/metrics", get(metrics_handler))
+    } else {
+        router
+    };
 
     // Layer order (inner → outer): body limit → concurrency limiter → security
     // → request-context (request id, access log, 413 normalization).
@@ -259,7 +320,10 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
             security_middleware,
         ))
         .layer(axum::middleware::from_fn_with_state(
-            RequestContext { max_body_bytes },
+            RequestContext {
+                max_body_bytes,
+                metrics,
+            },
             request_context_middleware,
         ))
         .with_state(state)
@@ -412,16 +476,114 @@ async fn health_ready_handler(State(state): State<AppState>) -> (StatusCode, Jso
     (code, Json(probe_payload(readiness.label())))
 }
 
-async fn models_handler(State(state): State<AppState>) -> Json<ModelsListResponse> {
-    Json(ModelsListResponse {
+/// Prometheus metrics scrape endpoint (`GET /metrics`, enabled with `--enable-metrics`).
+async fn metrics_handler(State(state): State<AppState>) -> Response {
+    let loaded_models = u64::from(state.readiness.get() == Readiness::Ready);
+    let body = state.metrics.render(loaded_models);
+    (
+        StatusCode::OK,
+        [(
+            axum::http::header::CONTENT_TYPE,
+            "text/plain; version=0.0.4; charset=utf-8",
+        )],
+        body,
+    )
+        .into_response()
+}
+
+fn loaded_model_object(state: &AppState) -> ModelObject {
+    ModelObject {
+        id: state.inference.model_id().to_owned(),
+        object: "model".to_owned(),
+        created: unix_timestamp(),
+        owned_by: "bitos-ai".to_owned(),
+        context_length: state.inference.context_length(),
+        quantization: None,
+        size_bytes: None,
+    }
+}
+
+fn model_object_from_entry(entry: &ModelManifestEntry, state: &AppState) -> ModelObject {
+    let context_length = entry.max_seq_len.or_else(|| {
+        (entry.id == state.inference.model_id())
+            .then(|| state.inference.context_length())
+            .flatten()
+    });
+    ModelObject {
+        id: entry.id.clone(),
+        object: "model".to_owned(),
+        created: entry.created_at.unwrap_or(0),
+        owned_by: "bitos-ai".to_owned(),
+        context_length,
+        quantization: entry.quantization.clone(),
+        size_bytes: entry.size_bytes,
+    }
+}
+
+fn list_store_models(state: &AppState) -> ApiResult<Vec<ModelManifestEntry>> {
+    let Some(store) = &state.store else {
+        return Ok(Vec::new());
+    };
+    store
+        .list_models()
+        .map_err(|err| ApiError::Server(format!("failed to read model store registry: {err}")))
+}
+
+/// Validate a request's optional `model` field against the store catalog or the
+/// currently loaded model, returning the canonical model identifier.
+fn resolve_request_model(state: &AppState, requested: Option<&str>) -> ApiResult<String> {
+    let loaded = state.inference.model_id();
+    let Some(requested) = requested else {
+        return Ok(loaded.to_owned());
+    };
+    if requested == loaded {
+        return Ok(loaded.to_owned());
+    }
+    if let Some(store) = &state.store {
+        let entry = store.get_model(requested).map_err(|err| {
+            ApiError::Server(format!("failed to read model store registry: {err}"))
+        })?;
+        if let Some(entry) = entry {
+            return Ok(entry.id);
+        }
+    }
+    Err(ApiError::ModelNotFound(requested.to_owned()))
+}
+
+async fn models_handler(
+    State(state): State<AppState>,
+) -> Result<Json<ModelsListResponse>, HttpApiError> {
+    let entries = list_store_models(&state)?;
+    let data = if entries.is_empty() {
+        vec![loaded_model_object(&state)]
+    } else {
+        entries
+            .iter()
+            .map(|entry| model_object_from_entry(entry, &state))
+            .collect()
+    };
+    Ok(Json(ModelsListResponse {
         object: "list".to_owned(),
-        data: vec![ModelObject {
-            id: state.inference.model_id().to_owned(),
-            object: "model".to_owned(),
-            created: unix_timestamp(),
-            owned_by: "bitos-ai".to_owned(),
-        }],
-    })
+        data,
+    }))
+}
+
+async fn model_handler(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<ModelObject>, HttpApiError> {
+    if let Some(store) = &state.store {
+        let entry = store.get_model(&id).map_err(|err| {
+            ApiError::Server(format!("failed to read model store registry: {err}"))
+        })?;
+        if let Some(entry) = entry {
+            return Ok(Json(model_object_from_entry(&entry, &state)));
+        }
+    }
+    if id == state.inference.model_id() {
+        return Ok(Json(loaded_model_object(&state)));
+    }
+    Err(ApiError::ModelNotFound(id).into())
 }
 
 /// Validate optional sampling overrides that are not already checked by the
@@ -448,6 +610,8 @@ fn error_sse_event(message: String) -> Event {
         error: ErrorDetail {
             message,
             error_type: "server_error".to_owned(),
+            param: None,
+            code: None,
         },
     };
     let data = serde_json::to_string(&payload).unwrap_or_else(|_| {
@@ -471,10 +635,17 @@ struct CompletionSseState {
     pending: VecDeque<Result<Event, Infallible>>,
     finished: bool,
     done_sent: bool,
+    metrics: Metrics,
 }
 
 impl CompletionSseState {
-    fn new(stream: TokenStream, req_id: String, created: u64, model_name: String) -> Self {
+    fn new(
+        stream: TokenStream,
+        req_id: String,
+        created: u64,
+        model_name: String,
+        metrics: Metrics,
+    ) -> Self {
         Self {
             stream,
             req_id,
@@ -483,6 +654,7 @@ impl CompletionSseState {
             pending: VecDeque::new(),
             finished: false,
             done_sent: false,
+            metrics,
         }
     }
 
@@ -516,10 +688,13 @@ impl CompletionSseState {
             match self.stream.next().await {
                 Some(Ok(chunk)) => {
                     let StreamChunk {
+                        token_id,
                         text_delta,
                         stop_reason,
-                        ..
                     } = chunk;
+                    if token_id.is_some() || !text_delta.is_empty() {
+                        self.metrics.add_tokens(&self.model_name, "completion", 1);
+                    }
                     if !text_delta.is_empty() {
                         self.push_chunk(text_delta, None);
                     }
@@ -546,16 +721,20 @@ fn build_completion_sse_response(
     created: u64,
     model_name: String,
     token_stream: TokenStream,
+    metrics: Metrics,
 ) -> Response {
-    let state = CompletionSseState::new(token_stream, req_id, created, model_name);
+    let state = CompletionSseState::new(token_stream, req_id, created, model_name.clone(), metrics);
     let event_stream = stream::unfold(Some(state), |maybe_state| async move {
         let mut state = maybe_state?;
         let event = state.next_event().await?;
         Some((event, Some(state)))
     });
-    Sse::new(event_stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    with_response_model(
+        Sse::new(event_stream)
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+        model_name,
+    )
 }
 
 struct ChatSseState {
@@ -566,10 +745,17 @@ struct ChatSseState {
     pending: VecDeque<Result<Event, Infallible>>,
     finished: bool,
     done_sent: bool,
+    metrics: Metrics,
 }
 
 impl ChatSseState {
-    fn new(token_stream: TokenStream, req_id: String, created: u64, model_name: String) -> Self {
+    fn new(
+        token_stream: TokenStream,
+        req_id: String,
+        created: u64,
+        model_name: String,
+        metrics: Metrics,
+    ) -> Self {
         let mut pending = VecDeque::new();
         let role_chunk = ChatCompletionChunk {
             id: req_id.clone(),
@@ -594,6 +780,7 @@ impl ChatSseState {
             pending,
             finished: false,
             done_sent: false,
+            metrics,
         }
     }
 
@@ -630,10 +817,13 @@ impl ChatSseState {
             match self.stream.next().await {
                 Some(Ok(chunk)) => {
                     let StreamChunk {
+                        token_id,
                         text_delta,
                         stop_reason,
-                        ..
                     } = chunk;
+                    if token_id.is_some() || !text_delta.is_empty() {
+                        self.metrics.add_tokens(&self.model_name, "completion", 1);
+                    }
                     if !text_delta.is_empty() {
                         self.push_chunk(Some(text_delta), None);
                     }
@@ -660,16 +850,20 @@ fn build_chat_sse_response(
     created: u64,
     model_name: String,
     token_stream: TokenStream,
+    metrics: Metrics,
 ) -> Response {
-    let state = ChatSseState::new(token_stream, req_id, created, model_name);
+    let state = ChatSseState::new(token_stream, req_id, created, model_name.clone(), metrics);
     let event_stream = stream::unfold(Some(state), |maybe_state| async move {
         let mut state = maybe_state?;
         let event = state.next_event().await?;
         Some((event, Some(state)))
     });
-    Sse::new(event_stream)
-        .keep_alive(KeepAlive::default())
-        .into_response()
+    with_response_model(
+        Sse::new(event_stream)
+            .keep_alive(KeepAlive::default())
+            .into_response(),
+        model_name,
+    )
 }
 
 async fn completions_handler(
@@ -681,10 +875,7 @@ async fn completions_handler(
     }
     validate_sampling_overrides(req.min_p, req.repetition_penalty)?;
 
-    let model_name = req
-        .model
-        .clone()
-        .unwrap_or_else(|| state.inference.model_id().to_owned());
+    let model_name = resolve_request_model(&state, req.model.as_deref())?;
     let stream_mode = req.stream.unwrap_or(false);
     let sampling = req.to_sampling_config();
     let req_id = next_completion_id("cmpl");
@@ -697,6 +888,7 @@ async fn completions_handler(
             created,
             model_name,
             token_stream,
+            state.metrics.clone(),
         ));
     }
 
@@ -708,11 +900,17 @@ async fn completions_handler(
         .await
         .map_err(|err| ApiError::Server(format!("inference worker panicked: {err}")))??;
 
-    Ok(Json(CompletionResponse {
+    state
+        .metrics
+        .add_tokens(&model_name, "prompt", output.prompt_tokens);
+    state
+        .metrics
+        .add_tokens(&model_name, "completion", output.generated_tokens);
+    let response = Json(CompletionResponse {
         id: req_id,
         object: "text_completion".to_owned(),
         created,
-        model: model_name,
+        model: model_name.clone(),
         choices: vec![CompletionChoice {
             text: output.text,
             index: 0,
@@ -724,7 +922,8 @@ async fn completions_handler(
             total_tokens: output.prompt_tokens + output.generated_tokens,
         },
     })
-    .into_response())
+    .into_response();
+    Ok(with_response_model(response, model_name))
 }
 
 async fn chat_completions_handler(
@@ -736,10 +935,7 @@ async fn chat_completions_handler(
     }
     validate_sampling_overrides(req.min_p, req.repetition_penalty)?;
 
-    let model_name = req
-        .model
-        .clone()
-        .unwrap_or_else(|| state.inference.model_id().to_owned());
+    let model_name = resolve_request_model(&state, req.model.as_deref())?;
     let stream_mode = req.stream.unwrap_or(false);
     let sampling = req.to_sampling_config();
     let messages: Vec<ServiceChatMessage> = req
@@ -758,6 +954,7 @@ async fn chat_completions_handler(
             unix_timestamp(),
             model_name,
             token_stream,
+            state.metrics.clone(),
         ));
     }
 
@@ -771,12 +968,18 @@ async fn chat_completions_handler(
     let req_id = next_completion_id("chatcmpl");
     let created = unix_timestamp();
     let finish_reason = finish_reason_str(&output.stop_reason).to_owned();
+    state
+        .metrics
+        .add_tokens(&model_name, "prompt", output.prompt_tokens);
+    state
+        .metrics
+        .add_tokens(&model_name, "completion", output.generated_tokens);
 
-    let response = ChatCompletionResponse {
+    let response = Json(ChatCompletionResponse {
         id: req_id,
         object: "chat.completion".to_owned(),
         created,
-        model: model_name,
+        model: model_name.clone(),
         choices: vec![ChatChoice {
             index: 0,
             message: OpenAiChatMessage {
@@ -790,8 +993,9 @@ async fn chat_completions_handler(
             completion_tokens: output.generated_tokens,
             total_tokens: output.prompt_tokens + output.generated_tokens,
         },
-    };
-    Ok(Json(response).into_response())
+    })
+    .into_response();
+    Ok(with_response_model(response, model_name))
 }
 
 #[cfg(test)]
@@ -897,6 +1101,7 @@ mod tests {
         assert_eq!(health.service, "bitos-ai");
 
         let models_res = app
+            .clone()
             .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
             .await
             .unwrap();
@@ -906,6 +1111,212 @@ mod tests {
         assert_eq!(models.object, "list");
         assert_eq!(models.data.len(), 1);
         assert_eq!(models.data[0].id, "bitos-nano-test");
+        assert_eq!(models.data[0].context_length, Some(64));
+
+        // Legacy single-model clients can still address the loaded model by id.
+        let one = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/models/bitos-nano-test")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(one.status(), StatusCode::OK);
+        let bytes = one.into_body().collect().await.unwrap().to_bytes();
+        let one: ModelObject = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(one.id, "bitos-nano-test");
+        assert_eq!(one.context_length, Some(64));
+
+        let unknown = app
+            .oneshot(
+                Request::get("/v1/models/not-a-model")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unknown.status(), StatusCode::NOT_FOUND);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn store_catalog_backs_models_endpoint_and_request_validation() {
+        use std::collections::BTreeMap;
+
+        use bitos_ai_store::{ImportRequest, Store};
+
+        let nanos = std::time::SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let root = std::env::temp_dir().join(format!(
+            "bitos-ai-api-catalog-{}-{nanos}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let cfg = ModelConfig {
+            vocab_size: 263,
+            d_model: 16,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 32,
+            max_seq_len: 128,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let weights = root.join("nano.safetensors");
+        let model = TransformerLM::new(cfg.clone(), 7).unwrap();
+        let mut metadata = BTreeMap::new();
+        cfg.insert_safetensors_metadata(&mut metadata).unwrap();
+        model.save_safetensors(&weights, &metadata).unwrap();
+
+        let store = Store::from_home(root.join("home"));
+        store
+            .import_file(
+                &weights,
+                ImportRequest {
+                    id: "alpha".to_owned(),
+                    quantization: Some("q8_0".to_owned()),
+                    ..ImportRequest::default()
+                },
+            )
+            .unwrap();
+        store
+            .import_file(
+                &weights,
+                ImportRequest {
+                    id: "beta".to_owned(),
+                    ..ImportRequest::default()
+                },
+            )
+            .unwrap();
+
+        let app = build_router(test_state().with_store(store.clone()));
+
+        let models_res = app
+            .clone()
+            .oneshot(Request::get("/v1/models").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(models_res.status(), StatusCode::OK);
+        let bytes = models_res.into_body().collect().await.unwrap().to_bytes();
+        let models: ModelsListResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(models.object, "list");
+        let catalog_ids: Vec<String> = store
+            .list_models()
+            .unwrap()
+            .into_iter()
+            .map(|entry| entry.id)
+            .collect();
+        assert_eq!(catalog_ids, vec!["alpha", "beta"]);
+        assert_eq!(
+            models
+                .data
+                .iter()
+                .map(|model| model.id.clone())
+                .collect::<Vec<_>>(),
+            catalog_ids
+        );
+        assert_eq!(models.data[0].context_length, Some(128));
+        assert_eq!(models.data[0].quantization.as_deref(), Some("q8_0"));
+        assert!(models.data[0].size_bytes.unwrap() > 0);
+        assert_eq!(models.data[1].context_length, Some(128));
+        assert!(models.data[1].quantization.is_none());
+
+        let single = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/models/alpha")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(single.status(), StatusCode::OK);
+        let bytes = single.into_body().collect().await.unwrap().to_bytes();
+        let single: ModelObject = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(single.id, "alpha");
+        assert_eq!(single.context_length, Some(128));
+        assert_eq!(single.quantization.as_deref(), Some("q8_0"));
+
+        // A catalog model id is accepted and echoed in the completion response.
+        let chat_request = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"alpha","messages":[{"role":"user","content":"Hi"}],"max_tokens":2,"temperature":0.0}"#,
+            ))
+            .unwrap();
+        let chat_reply = app.clone().oneshot(chat_request).await.unwrap();
+        assert_eq!(chat_reply.status(), StatusCode::OK);
+        let bytes = chat_reply.into_body().collect().await.unwrap().to_bytes();
+        let chat: ChatCompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(chat.model, "alpha");
+        assert!(chat.usage.completion_tokens <= 2);
+
+        // The loaded model id stays valid even when it is not in the store catalog.
+        let loaded_request = Request::post("/v1/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"model":"bitos-nano-test","prompt":"Hi","max_tokens":2,"temperature":0.0}"#,
+            ))
+            .unwrap();
+        let loaded_reply = app.clone().oneshot(loaded_request).await.unwrap();
+        assert_eq!(loaded_reply.status(), StatusCode::OK);
+        let bytes = loaded_reply.into_body().collect().await.unwrap().to_bytes();
+        let loaded: CompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(loaded.model, "bitos-nano-test");
+
+        // Unknown models return OpenAI-shaped 404 model_not_found everywhere.
+        let missing_res = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/models/missing")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+        let bytes = missing_res.into_body().collect().await.unwrap().to_bytes();
+        let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.error_type, "invalid_request_error");
+        assert_eq!(err.error.param.as_deref(), Some("model"));
+        assert_eq!(err.error.code.as_deref(), Some("model_not_found"));
+
+        for (path, payload) in [
+            (
+                "/v1/chat/completions",
+                r#"{"model":"missing","messages":[{"role":"user","content":"Hi"}],"max_tokens":2}"#,
+            ),
+            (
+                "/v1/completions",
+                r#"{"model":"missing","prompt":"Hi","max_tokens":2}"#,
+            ),
+        ] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::post(path)
+                        .header("content-type", "application/json")
+                        .body(Body::from(payload))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::NOT_FOUND, "{path}");
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.error_type, "invalid_request_error", "{path}");
+            assert_eq!(err.error.param.as_deref(), Some("model"), "{path}");
+            assert_eq!(err.error.code.as_deref(), Some("model_not_found"), "{path}");
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 
     #[tokio::test]
@@ -2090,6 +2501,139 @@ mod tests {
         let bytes = response.into_body().collect().await.unwrap().to_bytes();
         let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
         assert_eq!(err.error.error_type, "invalid_request_error");
+    }
+
+    fn assert_valid_prometheus_text(text: &str) {
+        for line in text.lines() {
+            if line.is_empty() || line.starts_with('#') {
+                continue;
+            }
+            let (metric_and_labels, value) = line
+                .rsplit_once(' ')
+                .unwrap_or_else(|| panic!("metric line missing value: {line}"));
+            assert!(
+                !metric_and_labels.is_empty()
+                    && metric_and_labels
+                        .chars()
+                        .next()
+                        .is_some_and(|ch| ch.is_ascii_alphabetic() || ch == '_'),
+                "invalid metric name: {line}"
+            );
+            assert!(
+                value.parse::<f64>().is_ok(),
+                "metric value is not a number: {line}"
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn metrics_endpoint_is_gated_auth_protected_and_prometheus_formatted() {
+        // Disabled by default: route is not mounted.
+        let disabled = build_router(test_state());
+        let res = disabled
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::NOT_FOUND);
+
+        let state = test_state().with_metrics_enabled(true);
+        let app = build_router(state);
+
+        let chat_request = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"messages":[{"role":"user","content":"Hi"}],"max_tokens":2,"temperature":0.0}"#,
+            ))
+            .unwrap();
+        let chat_response = app.clone().oneshot(chat_request).await.unwrap();
+        assert_eq!(chat_response.status(), StatusCode::OK);
+
+        let res = app
+            .clone()
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(res.status(), StatusCode::OK);
+        let content_type = res
+            .headers()
+            .get("content-type")
+            .and_then(|value| value.to_str().ok())
+            .unwrap_or_default();
+        assert!(
+            content_type.starts_with("text/plain; version=0.0.4"),
+            "{content_type}"
+        );
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert_valid_prometheus_text(&text);
+        assert!(
+            text.contains(
+                "bitos_requests_total{endpoint=\"/v1/chat/completions\",model=\"bitos-nano-test\",status=\"200\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "bitos_request_duration_seconds_count{endpoint=\"/v1/chat/completions\",model=\"bitos-nano-test\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "bitos_request_duration_seconds_bucket{endpoint=\"/v1/chat/completions\",model=\"bitos-nano-test\",le=\"+Inf\"} 1"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains("bitos_tokens_total{model=\"bitos-nano-test\",type=\"prompt\"}"),
+            "{text}"
+        );
+        assert!(
+            text.contains("bitos_tokens_total{model=\"bitos-nano-test\",type=\"completion\"}"),
+            "{text}"
+        );
+        assert!(text.contains("bitos_active_requests 0"), "{text}");
+        assert!(text.contains("bitos_loaded_models 1"), "{text}");
+        assert!(text.contains("bitos_queue_depth 0"), "{text}");
+
+        // With authentication enabled, /metrics requires credentials too.
+        let sec = SecurityConfig {
+            bearer_api_keys: vec!["metrics-secret".to_owned()],
+            enable_nip98_auth: false,
+            rate_limit_rpm: None,
+            request_timeout_secs: 30,
+        };
+        let secured = build_router_with_security(test_state().with_metrics_enabled(true), sec);
+        let unauth = secured
+            .clone()
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+        let auth = secured
+            .oneshot(
+                Request::get("/metrics")
+                    .header("authorization", "Bearer metrics-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(auth.status(), StatusCode::OK);
+
+        // Readiness Loading reports zero loaded models.
+        let loading = build_router(
+            test_state()
+                .with_readiness(Readiness::Loading)
+                .with_metrics_enabled(true),
+        );
+        let res = loading
+            .oneshot(Request::get("/metrics").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        let text = String::from_utf8(bytes.to_vec()).unwrap();
+        assert!(text.contains("bitos_loaded_models 0"), "{text}");
     }
 
     #[tokio::test]

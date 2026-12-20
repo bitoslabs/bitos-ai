@@ -388,6 +388,18 @@
         hint: "Inspector",
         run: () => openInspectorTab("status")
       },
+      {
+        icon: "🛰",
+        label: "Open Nostr identity & relays (preview)",
+        hint: "Inspector",
+        run: () => openInspectorTab("nostr")
+      },
+      {
+        icon: "⚡",
+        label: "Open DVM settings (preview)",
+        hint: "Inspector",
+        run: () => openInspectorTab("dvm")
+      },
       { icon: "⬇", label: "Export chat as Markdown", hint: "Export", run: () => exportChat("md") },
       { icon: "⬇", label: "Export chat as JSON", hint: "Export", run: () => exportChat("json") },
       {
@@ -503,6 +515,7 @@
           return;
         }
         if (ui.isConfirmOpen()) return;
+        if (composer && composer.closeTemplates) composer.closeTemplates();
         if (header) header.closeMenus();
         drawers.closeDrawers();
       }

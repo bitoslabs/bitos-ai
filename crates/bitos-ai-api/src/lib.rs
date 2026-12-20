@@ -12,6 +12,8 @@ pub(crate) mod http_middleware;
 #[cfg(feature = "http")]
 pub mod marketplace;
 #[cfg(feature = "http")]
+pub mod metrics;
+#[cfg(feature = "http")]
 pub mod readiness;
 #[cfg(feature = "http")]
 pub mod routes;
@@ -35,6 +37,8 @@ pub use marketplace::{
     CancelJobBody, CompleteJobBody, DepositBody, DepositResponse, FailJobBody, JobReceiptBody,
     JobsResponse, SubmitJobBody, TickBody, TickResponse, WorkersResponse,
 };
+#[cfg(feature = "http")]
+pub use metrics::{ActiveRequestGuard, Metrics};
 #[cfg(feature = "http")]
 pub use readiness::{Readiness, ReadinessHandle};
 #[cfg(feature = "http")]

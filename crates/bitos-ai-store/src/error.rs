@@ -46,4 +46,33 @@ pub enum StoreError {
     /// Invalid store operation argument.
     #[error("invalid store argument: {0}")]
     InvalidArgument(String),
+
+    /// A resumable download failed.
+    #[error("download failed: {0}")]
+    Download(String),
+
+    /// A downloaded file did not match its expected SHA-256 digest.
+    #[error(
+        "download integrity mismatch for {}: expected {expected}, got {actual}",
+        .path.display()
+    )]
+    ChecksumMismatch {
+        /// Destination file path.
+        path: PathBuf,
+        /// Expected lowercase hex SHA-256 digest.
+        expected: String,
+        /// Actual lowercase hex SHA-256 digest.
+        actual: String,
+    },
+
+    /// A downloaded file did not match its expected size.
+    #[error("download size mismatch for {}: expected {expected} bytes, got {actual}", .path.display())]
+    SizeMismatch {
+        /// Destination file path.
+        path: PathBuf,
+        /// Expected size in bytes.
+        expected: u64,
+        /// Actual size in bytes.
+        actual: u64,
+    },
 }

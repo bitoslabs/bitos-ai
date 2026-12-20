@@ -6,13 +6,17 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod download;
 pub mod error;
+pub mod gc;
 pub mod lock;
 pub mod paths;
 pub mod runtime;
 pub mod store;
 
+pub use download::{DownloadOutcome, DownloadSession, RangeChunk, download_verified};
 pub use error::{StoreError, StoreResult};
+pub use gc::{DiskUsage, GcReport, gc_store};
 pub use lock::{RegistryLock, clear_stale_lock, lock_is_stale};
 pub use paths::{
     HOME_ENV, StorePaths, default_home, restrict_dir_permissions, restrict_file_permissions,

@@ -33,7 +33,7 @@ pub use agent_tool::NostrTool;
 #[cfg(feature = "nostr")]
 pub use blossom::{
     BlobDescriptor, BlossomClient, BlossomRetryPolicy, BlossomTransport, HttpBlossomTransport,
-    InMemoryBlossomStore, KIND_BLOSSOM_BLOB_REF, sha256_hex,
+    HttpRangeChunk, InMemoryBlossomStore, KIND_BLOSSOM_BLOB_REF, fetch_http_range, sha256_hex,
 };
 #[cfg(feature = "nostr")]
 pub use discovery::{

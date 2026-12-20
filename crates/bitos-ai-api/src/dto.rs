@@ -12,12 +12,24 @@ pub struct HealthResponse {
 }
 
 /// Single model entry in `GET /v1/models`.
+///
+/// The three trailing metadata fields are non-standard extension fields populated
+/// from the local model store when known.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ModelObject {
     pub id: String,
     pub object: String,
     pub created: u64,
     pub owned_by: String,
+    /// Maximum context length in tokens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context_length: Option<usize>,
+    /// Quantization label (`none`, `q8_0`, `q4_0`, `q4_k`), when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quantization: Option<String>,
+    /// Weights file size in bytes, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size_bytes: Option<u64>,
 }
 
 /// Response for `GET /v1/models`.
@@ -259,6 +271,12 @@ pub struct ErrorDetail {
     pub message: String,
     #[serde(rename = "type")]
     pub error_type: String,
+    /// Parameter that caused the error, when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub param: Option<String>,
+    /// Machine-readable error code (e.g. `model_not_found`), when applicable.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub code: Option<String>,
 }
 
 /// Map internal [`StopReason`] to OpenAI `finish_reason` string.

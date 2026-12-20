@@ -242,6 +242,8 @@ fn json_error_response(status: StatusCode, error_type: &str, message: String) ->
         error: ErrorDetail {
             message,
             error_type: error_type.to_owned(),
+            param: None,
+            code: None,
         },
     };
     (status, Json(body)).into_response()

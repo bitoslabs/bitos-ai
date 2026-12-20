@@ -22,6 +22,7 @@ ws = ["http", "axum/ws"]
 bitos-ai-infer.workspace = true
 bitos-ai-model.workspace = true
 bitos-ai-net.workspace = true
+bitos-ai-store.workspace = true
 bitos-ai-tokenizer.workspace = true
 thiserror.workspace = true
 

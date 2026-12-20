@@ -538,17 +538,22 @@ pub fn infer_model_config(path: &Path) -> ModelResult<ModelConfig> {
     infer_config_from_store(&st)
 }
 
+/// Read a [`ModelConfig`] from a safetensors file without loading tensor data:
+/// prefers embedded [`crate::MODEL_CONFIG_METADATA_KEY`] metadata and falls
+/// back to inferring dimensions from tensor shapes.
+pub fn read_model_config(path: &Path) -> ModelResult<ModelConfig> {
+    let st = MmapSafetensors::open(path)?;
+    match ModelConfig::from_safetensors_metadata(st.metadata())? {
+        Some(cfg) => Ok(cfg),
+        None => infer_config_from_store(&st),
+    }
+}
+
 /// Load a [`TransformerLM`] from safetensors using embedded
 /// [`crate::MODEL_CONFIG_METADATA_KEY`] config when present, otherwise
 /// [`infer_model_config`]. Returns `(config, model)`.
 pub fn load_safetensors_auto(path: &Path) -> ModelResult<(ModelConfig, TransformerLM)> {
-    let config = {
-        let st = MmapSafetensors::open(path)?;
-        match ModelConfig::from_safetensors_metadata(st.metadata())? {
-            Some(cfg) => cfg,
-            None => infer_config_from_store(&st)?,
-        }
-    };
+    let config = read_model_config(path)?;
     let model = TransformerLM::load_safetensors(&config, path)?;
     Ok((config, model))
 }

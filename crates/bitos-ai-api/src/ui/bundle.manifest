@@ -10,6 +10,7 @@ css/conversation.css
 css/composer.css
 css/inspector.css
 css/overlays.css
+css/preview.css
 css/responsive.css
 
 # Scripts: dependency and boot order.

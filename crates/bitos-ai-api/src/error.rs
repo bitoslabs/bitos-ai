@@ -26,6 +26,10 @@ pub enum ApiError {
     #[error("not found: {0}")]
     NotFound(String),
 
+    /// Requested model id is not registered or loaded.
+    #[error("model `{0}` does not exist")]
+    ModelNotFound(String),
+
     /// Server bind or transport error.
     #[error("server transport error: {0}")]
     Server(String),
@@ -50,19 +54,39 @@ mod http_response {
 
     impl IntoResponse for ApiError {
         fn into_response(self) -> Response {
-            let (status, error_type) = match &self {
-                Self::BadRequest(_) => (StatusCode::BAD_REQUEST, "invalid_request_error"),
-                Self::Unauthorized(_) => (StatusCode::UNAUTHORIZED, "authentication_error"),
-                Self::RateLimited { .. } => (StatusCode::TOO_MANY_REQUESTS, "rate_limit_error"),
-                Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found_error"),
-                Self::Server(_) | Self::Infer(_) | Self::Net(_) => {
-                    (StatusCode::INTERNAL_SERVER_ERROR, "server_error")
+            let (status, error_type, param, code) = match &self {
+                Self::BadRequest(_) => {
+                    (StatusCode::BAD_REQUEST, "invalid_request_error", None, None)
                 }
+                Self::Unauthorized(_) => {
+                    (StatusCode::UNAUTHORIZED, "authentication_error", None, None)
+                }
+                Self::RateLimited { .. } => (
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "rate_limit_error",
+                    None,
+                    None,
+                ),
+                Self::NotFound(_) => (StatusCode::NOT_FOUND, "not_found_error", None, None),
+                Self::ModelNotFound(_) => (
+                    StatusCode::NOT_FOUND,
+                    "invalid_request_error",
+                    Some("model"),
+                    Some("model_not_found"),
+                ),
+                Self::Server(_) | Self::Infer(_) | Self::Net(_) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "server_error",
+                    None,
+                    None,
+                ),
             };
             let body = ErrorResponse {
                 error: ErrorDetail {
                     message: self.to_string(),
                     error_type: error_type.to_owned(),
+                    param: param.map(str::to_owned),
+                    code: code.map(str::to_owned),
                 },
             };
             (status, Json(body)).into_response()
