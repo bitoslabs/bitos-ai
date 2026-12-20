@@ -2,7 +2,7 @@
 //!
 //! Supports streaming responses across local `TransformerLM` inference, remote
 //! OpenAI-compatible HTTP/SSE endpoints, and Nostr NIP-90 DVM relays, plus
-//! interactive slash commands (`/clear`, `/model`, `/save`, `/help`, `/exit`).
+//! interactive slash commands (`/clear`, `/model`, `/models`, `/save`, `/help`, `/exit`).
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
@@ -950,7 +950,7 @@ impl<B: ChatBackend> ChatRepl<B> {
         )?;
         writeln!(
             writer,
-            "Commands: /clear | /model [name] | /save <path> | /help | /exit"
+            "Commands: /clear | /model [name] | /models | /save <path> | /help | /exit"
         )?;
 
         loop {
@@ -1036,6 +1036,9 @@ impl<B: ChatBackend> ChatRepl<B> {
                     writeln!(writer, "Switched model to: {}", self.backend.model_name())?;
                 }
             }
+            "/models" => {
+                self.list_models(writer)?;
+            }
             "/save" => {
                 if arg.is_empty() {
                     writeln!(writer, "Usage: /save <path.md|path.json>")?;
@@ -1047,7 +1050,7 @@ impl<B: ChatBackend> ChatRepl<B> {
             "/help" => {
                 writeln!(
                     writer,
-                    "Available commands:\n  /clear         Clear conversation history\n  /model [name]  Show or switch active model\n  /save <path>   Save transcript as Markdown (.md) or JSON (.json)\n  /exit          Exit chat"
+                    "Available commands:\n  /clear         Clear conversation history\n  /model [name]  Show or switch active model\n  /models        List installed local models\n  /save <path>   Save transcript as Markdown (.md) or JSON (.json)\n  /exit          Exit chat"
                 )?;
             }
             _ => {
@@ -1058,6 +1061,22 @@ impl<B: ChatBackend> ChatRepl<B> {
             }
         }
         Ok(false)
+    }
+
+    fn list_models<W: Write>(&self, writer: &mut W) -> Result<()> {
+        let store = bitos_ai_store::Store::resolve();
+        let models = store
+            .list_models()
+            .context("failed to list installed models")?;
+        write_model_list(
+            writer,
+            &models,
+            self.backend.model_name(),
+            self.backend.mode_name(),
+            &store.paths().models_dir(),
+        )
+        .context("failed to write model list")?;
+        Ok(())
     }
 
     fn save_transcript(&self, path: &Path) -> Result<()> {
@@ -1098,6 +1117,52 @@ impl<B: ChatBackend> ChatRepl<B> {
         std::fs::write(path, content)
             .with_context(|| format!("failed to write transcript to {}", path.display()))
     }
+}
+
+fn write_model_list<W: Write>(
+    writer: &mut W,
+    models: &[bitos_ai_model::ModelManifestEntry],
+    active: &str,
+    mode: &str,
+    models_dir: &Path,
+) -> io::Result<()> {
+    writeln!(writer, "Active model: {active} (mode: {mode})")?;
+    if models.is_empty() {
+        writeln!(writer, "No models installed in {}", models_dir.display())?;
+        writeln!(
+            writer,
+            "Import one with: bitos-ai model import <path> --id <id>"
+        )?;
+        return Ok(());
+    }
+    writeln!(writer, "Installed models in {}:", models_dir.display())?;
+    writeln!(
+        writer,
+        "  {:<24} {:<10} {:<12} {:<12} {:<12} SOURCE",
+        "ID", "VERSION", "FORMAT", "SIZE", "SHA256"
+    )?;
+    for entry in models {
+        let marker = if entry.id == active { '*' } else { ' ' };
+        writeln!(
+            writer,
+            "{marker} {:<24} {:<10} {:<12} {:<12} {:<12} {}",
+            entry.id,
+            entry.version,
+            if entry.format.is_empty() {
+                "-"
+            } else {
+                &entry.format
+            },
+            crate::cmd_model::format_size(entry.size_bytes),
+            entry.short_sha256(),
+            if entry.source.is_empty() {
+                "-"
+            } else {
+                &entry.source
+            }
+        )?;
+    }
+    Ok(())
 }
 
 const fn role_label(role: ChatRole) -> &'static str {
@@ -1502,6 +1567,59 @@ mod tests {
         }
         body.push_str("data: [DONE]\n\n");
         body
+    }
+
+    #[test]
+    fn models_listing_marks_active_model() {
+        let entry: bitos_ai_model::ModelManifestEntry = serde_json::from_value(serde_json::json!({
+            "id": "seed",
+            "version": "0.1.0",
+            "architecture": "transformer",
+            "license": "apache-2.0",
+            "provenance": "local",
+            "sha256": "258613377b92deadbeef",
+            "weights_path": "models/seed.safetensors",
+            "format": "safetensors",
+            "size_bytes": 1_048_576_u64,
+            "source": "import",
+        }))
+        .unwrap();
+        let mut out = Vec::new();
+        write_model_list(
+            &mut out,
+            &[entry],
+            "seed",
+            "local",
+            Path::new("/tmp/models"),
+        )
+        .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Active model: seed (mode: local)"));
+        assert!(rendered.contains("Installed models in /tmp/models:"));
+        assert!(rendered.contains("* seed"));
+        assert!(rendered.contains("safetensors"));
+        assert!(rendered.contains("1.0 MiB"));
+    }
+
+    #[test]
+    fn models_listing_reports_empty_store() {
+        let mut out = Vec::new();
+        write_model_list(&mut out, &[], "demo", "local", Path::new("/tmp/models")).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("No models installed in /tmp/models"));
+    }
+
+    #[test]
+    fn repl_recognizes_models_command() {
+        let backend = LocalChatBackend::from_args(&local_args(None, None, 0, 4)).unwrap();
+        let mut repl = ChatRepl::new(backend);
+        let mut out = Vec::new();
+        repl.handle_command("/models", &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Active model: bitos-nano-local"));
+        assert!(
+            rendered.contains("Installed models in") || rendered.contains("No models installed")
+        );
     }
 
     #[test]

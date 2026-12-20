@@ -50,7 +50,7 @@ pub fn run_model_action(action: &ModelAction, cli_config: &Path) -> Result<()> {
     }
 }
 
-fn format_size(bytes: Option<u64>) -> String {
+pub(crate) fn format_size(bytes: Option<u64>) -> String {
     let Some(bytes) = bytes else {
         return "-".to_owned();
     };
