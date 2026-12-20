@@ -4,17 +4,33 @@
   const t = van.tags;
   const items = van.state([]);
   const timers = new Map();
+  const nodes = new Map();
   const host = t.div({ class: "toasts", id: "toasts", "aria-live": "polite" });
 
+  function toastClass(item) {
+    return "toast" + (item.tone ? ` ${item.tone}` : "") + (item.leaving ? " leaving" : "");
+  }
+
   van.derive(() => {
-    host.replaceChildren(
-      ...items.val.map((item) =>
-        t.div(
-          { class: "toast" + (item.tone ? ` ${item.tone}` : "") + (item.leaving ? " leaving" : "") },
-          item.message
-        )
-      )
-    );
+    const activeIds = new Set(items.val.map((item) => item.id));
+    for (const [id, el] of nodes.entries()) {
+      if (!activeIds.has(id)) {
+        el.remove();
+        nodes.delete(id);
+      }
+    }
+    for (const item of items.val) {
+      let el = nodes.get(item.id);
+      const cls = toastClass(item);
+      if (!el) {
+        el = t.div({ class: cls }, item.message);
+        nodes.set(item.id, el);
+        host.appendChild(el);
+      } else {
+        if (el.className !== cls) el.className = cls;
+        if (el.textContent !== item.message) el.textContent = item.message;
+      }
+    }
   });
 
   van.add(document.body, host);
