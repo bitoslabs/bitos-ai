@@ -145,43 +145,6 @@
       )
     );
 
-    const statusPill = t.button(
-      {
-        id: "statusPill",
-        class: "status-pill",
-        type: "button",
-        title: "Open connection status",
-        onclick: () => actions.openInspectorTab("status")
-      },
-      t.span(
-        { class: "status-left" },
-        t.span({
-          id: "statusDot",
-          class: () =>
-            "dot" + (store.connection.val.kind ? ` ${store.connection.val.kind}` : "")
-        }),
-        t.span({ id: "statusText", class: "status-text" }, () => store.connection.val.text)
-      ),
-      icons.chevronRight(13)
-    );
-
-    const relayPill = t.button(
-      {
-        id: "relayPill",
-        class: "status-pill status-pill--preview",
-        type: "button",
-        title: "Preview — Nostr relay mesh is not connected yet",
-        onclick: () => actions.openInspectorTab("nostr")
-      },
-      t.span(
-        { class: "status-left" },
-        t.span({ id: "relayDot", class: "dot" }),
-        t.span({ id: "relaySummary", class: "status-text" }, "Relays · not connected"),
-        t.span({ class: "soon-pill" }, "soon")
-      ),
-      icons.chevronRight(13)
-    );
-
     const newChatBtn = t.button(
       {
         id: "newChatBtn",
@@ -277,8 +240,6 @@
         "aria-label": "Conversations"
       },
       brand,
-      statusPill,
-      relayPill,
       sidebarActions,
       listEl,
       t.div({ class: "sidebar-footer" }, nostrCard, serverCard)
