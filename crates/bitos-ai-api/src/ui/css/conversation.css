@@ -47,6 +47,9 @@
 }
 .msg-actions { display: flex; align-items: center; gap: 2px; margin-top: 5px; opacity: 0; transition: opacity 0.12s ease; }
 .msg:hover .msg-actions, .msg-actions:focus-within { opacity: 1; }
+@media (hover: none), (pointer: coarse) {
+  .msg-actions { opacity: 1; }
+}
 .act {
   display: inline-flex; align-items: center; gap: 5px; padding: 4px 7px; border-radius: 7px;
   font-size: 11px; color: var(--muted); transition: background 0.12s ease, color 0.12s ease;

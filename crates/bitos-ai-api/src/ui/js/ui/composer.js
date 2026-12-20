@@ -7,6 +7,7 @@
 
   function createComposer({ store, actions }) {
     const templatesOpen = van.state(false);
+    const hasText = van.state(false);
 
     const prompt = t.textarea({
       id: "prompt",
@@ -24,8 +25,13 @@
       return prompt.value;
     }
 
+    function syncText() {
+      hasText.val = prompt.value.trim().length > 0;
+    }
+
     function clear() {
       prompt.value = "";
+      hasText.val = false;
       resize();
     }
 
@@ -35,6 +41,7 @@
 
     function applyTemplate(template) {
       prompt.value = `${template.prompt} `;
+      syncText();
       resize();
       templatesOpen.val = false;
       focus();
@@ -156,6 +163,7 @@
         class: () => "send-btn" + (store.busy.val ? " stop" : ""),
         id: "sendBtn",
         type: "submit",
+        disabled: () => !store.busy.val && !hasText.val,
         title: () => (store.busy.val ? "Stop generating" : "Send message"),
         "aria-label": () => (store.busy.val ? "Stop generating" : "Send message")
       },
@@ -215,7 +223,10 @@
       )
     );
 
-    prompt.addEventListener("input", resize);
+    prompt.addEventListener("input", () => {
+      syncText();
+      resize();
+    });
     prompt.addEventListener("keydown", (event) => {
       if (event.key === "Enter" && !event.shiftKey && !event.isComposing) {
         event.preventDefault();
@@ -240,11 +251,7 @@
         { class: "composer-wrap" },
         templatesPopover,
         errorBar,
-        form,
-        t.p(
-          { class: "disclaimer" },
-          "Local inference · API key stays in this browser session · Nothing is logged"
-        )
+        form
       )
     );
 

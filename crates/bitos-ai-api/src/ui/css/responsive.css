@@ -19,7 +19,7 @@
   #sidebarToggle { display: none; }
 }
 @media (min-width: 1280px) {
-  #inspectorToggle { display: none; }
+  #inspectorToggle, #inspectorClose { display: none; }
 }
 @media (max-width: 640px) {
   .chat-inner { padding: 18px 12px 6px; gap: 18px; }

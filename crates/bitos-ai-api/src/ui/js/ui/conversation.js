@@ -37,7 +37,7 @@
         t.h1({}, "What would you like to explore?"),
         t.p(
           {},
-          "Private, local-first inference from your BitOS server. Ask anything, or start with a template below."
+          "Private, local-first inference from your BitOS server. Ask anything, or pick a starter below."
         ),
         t.div(
           { class: "starters" },

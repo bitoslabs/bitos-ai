@@ -13,6 +13,14 @@
     return new Date(ts).toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
   }
 
+  function modKey() {
+    const platform =
+      typeof navigator === "undefined"
+        ? ""
+        : `${navigator.platform || ""} ${navigator.userAgent || ""}`;
+    return /mac|iphone|ipad|ipod/i.test(platform) ? "⌘" : "Ctrl+";
+  }
+
   function formatClock() {
     return new Date().toLocaleTimeString([], {
       hour: "2-digit",
@@ -44,5 +52,5 @@
     return Promise.resolve();
   }
 
-  App.utils = { $, uid, formatTime, formatClock, copyText };
+  App.utils = { $, uid, formatTime, formatClock, copyText, modKey };
 })(globalThis.BitosUI = globalThis.BitosUI || {});

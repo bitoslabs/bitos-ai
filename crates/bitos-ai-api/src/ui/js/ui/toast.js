@@ -3,6 +3,7 @@
 
   const t = van.tags;
   const items = van.state([]);
+  const timers = new Map();
   const host = t.div({ class: "toasts", id: "toasts", "aria-live": "polite" });
 
   van.derive(() => {
@@ -18,17 +19,44 @@
 
   van.add(document.body, host);
 
-  function showToast(message, tone) {
-    const id = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
-    items.val = [...items.val, { id, message, tone: tone || "", leaving: false }];
-    setTimeout(() => {
+  function clearTimers(id) {
+    const entry = timers.get(id);
+    if (!entry) return;
+    clearTimeout(entry.dismiss);
+    clearTimeout(entry.remove);
+    timers.delete(id);
+  }
+
+  function scheduleDismiss(id) {
+    clearTimers(id);
+    const dismiss = setTimeout(() => {
       items.val = items.val.map((item) =>
         item.id === id ? { ...item, leaving: true } : item
       );
-      setTimeout(() => {
+      const remove = setTimeout(() => {
         items.val = items.val.filter((item) => item.id !== id);
+        timers.delete(id);
       }, 240);
+      timers.set(id, { dismiss: null, remove });
     }, 2400);
+    timers.set(id, { dismiss, remove: null });
+  }
+
+  function showToast(message, tone) {
+    const normalizedTone = tone || "";
+    const existing = items.val.find(
+      (item) => !item.leaving && item.message === message && item.tone === normalizedTone
+    );
+    if (existing) {
+      scheduleDismiss(existing.id);
+      return;
+    }
+    const id = `${Date.now()}_${Math.random().toString(36).slice(2)}`;
+    items.val = [
+      ...items.val,
+      { id, message, tone: normalizedTone, leaving: false }
+    ];
+    scheduleDismiss(id);
   }
 
   App.ui = App.ui || {};

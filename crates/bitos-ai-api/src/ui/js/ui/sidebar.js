@@ -4,6 +4,7 @@
   const t = van.tags;
   const { icons } = App;
   const { chatTitle, searchChats } = App.store;
+  const { modKey } = App.utils;
 
   function createSidebar({ store, actions, drawers }) {
     const searchEl = t.input({
@@ -153,7 +154,7 @@
         onclick: () => actions.startNewChat()
       },
       t.span({ class: "btn-new-label" }, icons.plus(15), "New chat"),
-      t.span({ class: "kbd" }, "⌘N")
+      t.span({ class: "kbd" }, `${modKey()}N`)
     );
 
     const search = t.div(

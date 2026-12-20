@@ -86,6 +86,17 @@
         })
       ]),
 
+    moon: (size = 16, attrs) =>
+      base(size, attrs, [
+        S.path({ d: "M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" })
+      ]),
+
+    panelRight: (size = 17, attrs) =>
+      base(size, attrs, [
+        S.rect({ width: 18, height: 18, x: 3, y: 3, rx: 2 }),
+        S.path({ d: "M15 3v18" })
+      ]),
+
     sliders: (size = 14, attrs) =>
       base(size, attrs, [
         S.path({

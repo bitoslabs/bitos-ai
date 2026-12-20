@@ -3,6 +3,7 @@
 
   const t = van.tags;
   const { icons } = App;
+  const { modKey } = App.utils;
 
   function createHeader({ store, actions, drawers }) {
     const modelOpen = van.state(false);
@@ -35,7 +36,11 @@
       }),
       t.span({ id: "modelLabel", class: "model-name" }, () =>
         store.model.val ||
-        (store.connection.val.kind === "ok" ? "Select model" : "Loading models…")
+        (store.connection.val.kind === "ok"
+          ? "Select model"
+          : store.connection.val.kind === "err"
+            ? "Server unavailable"
+            : "Loading models…")
       ),
       icons.chevronDown(14, { class: "chev" })
     );
@@ -222,7 +227,7 @@
           },
           icons.search(13),
           t.span({}, "Commands"),
-          t.span({ class: "kbd" }, "⌘K")
+          t.span({ class: "kbd" }, `${modKey()}K`)
         ),
         t.button(
           {
@@ -236,6 +241,19 @@
           icons.key(16)
         ),
         t.div({ class: "menu-anchor" }, exportBtn, exportMenu),
+        t.button(
+          {
+            class: "icon-btn",
+            id: "themeBtn",
+            type: "button",
+            title: () =>
+              store.theme.val === "dark" ? "Switch to light theme" : "Switch to dark theme",
+            "aria-label": () =>
+              store.theme.val === "dark" ? "Switch to light theme" : "Switch to dark theme",
+            onclick: () => actions.toggleTheme()
+          },
+          () => (store.theme.val === "light" ? icons.moon(16) : icons.sun(16))
+        ),
         t.button(
           {
             class: "icon-btn danger",
@@ -256,7 +274,7 @@
             "aria-label": "Toggle inspector",
             onclick: () => drawers.toggleDrawer("inspector")
           },
-          icons.sun(16)
+          icons.panelRight(17)
         )
       )
     );

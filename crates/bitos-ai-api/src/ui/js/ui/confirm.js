@@ -8,12 +8,19 @@
   const messageState = van.state("");
   let pending = null;
   let modalEl = null;
+  let cancelBtn = null;
+  let lastFocus = null;
 
   function finish(value) {
     if (!pending) return;
     const resolve = pending;
     pending = null;
     openState.val = false;
+    const restore = lastFocus;
+    lastFocus = null;
+    if (restore && document.contains(restore) && typeof restore.focus === "function") {
+      setTimeout(() => restore.focus(), 0);
+    }
     resolve(value);
   }
 
@@ -26,6 +33,15 @@
 
   function ensureModal() {
     if (modalEl) return;
+    cancelBtn = t.button(
+      {
+        class: "btn-secondary",
+        id: "confirmCancel",
+        type: "button",
+        onclick: () => finish(false)
+      },
+      "Cancel"
+    );
     modalEl = t.div(
       {
         id: "confirmModal",
@@ -48,15 +64,7 @@
         ),
         t.div(
           { class: "modal-foot modal-foot--pad" },
-          t.button(
-            {
-              class: "btn-secondary",
-              id: "confirmCancel",
-              type: "button",
-              onclick: () => finish(false)
-            },
-            "Cancel"
-          ),
+          cancelBtn,
           t.button(
             {
               class: "btn-primary btn-danger",
@@ -85,7 +93,11 @@
     }
     titleState.val = title;
     messageState.val = message;
+    lastFocus = document.activeElement;
     openState.val = true;
+    setTimeout(() => {
+      if (cancelBtn && openState.val) cancelBtn.focus();
+    }, 20);
     return new Promise((resolve) => {
       pending = resolve;
     });
