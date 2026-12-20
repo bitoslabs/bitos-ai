@@ -29,7 +29,7 @@ use crate::cli::{ChatArgs, RuntimeModeArg};
 use crate::model_io::{LoadedLocalModel, LoadedTokenizer, load_local_model};
 
 pub(crate) const DEFAULT_SYSTEM_PROMPT: &str =
-    "You are BitOS Intelligence, a helpful local-first AI assistant.";
+    "You are BitOS Seed, a helpful local-first AI assistant from BitOS Intelligence.";
 const DRAFT_K_MIN: usize = 1;
 const DRAFT_K_MAX: usize = 16;
 const DEFAULT_TOP_P: f32 = 0.9;

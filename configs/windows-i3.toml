@@ -1,0 +1,31 @@
+# Windows 11 i3-4130 (2 cores / 4 threads, 16 GB) local test preset.
+#
+# CPU-only: the GTX 670 (Kepler) is unsupported by this repo's compute path
+# (CUDA backend is a host-memory fallback; training tensor core runs on CPU).
+#
+# Usage (PowerShell, from the repo root):
+#   .\target\release\bitos-ai.exe --config configs\windows-i3.toml train `
+#     --stage pretrain --preset nano `
+#     --data data\shards\lao_train.bin `
+#     --tokenizer data\tokenizer_lao.json `
+#     --max-steps 100 --eval-every-steps 0 `
+#     --output data\nano-win.safetensors
+
+[device]
+backend = "cpu"
+threads = 4                 # explicit: i3-4130 has 4 logical processors
+dtype = "f32"
+
+[training]
+stage = "pretrain"
+batch_size = 4              # smaller micro-batch for the 2-core CPU
+grad_accum_steps = 1        # keep 1 for throughput; use 2 to match an effective batch of 8
+learning_rate = 1e-4        # lower LR for short SFT/continued-pretrain runs; 3e-4 for scratch pretrain
+min_lr = 1e-5
+weight_decay = 0.01
+grad_clip = 1.0
+warmup_steps = 20           # short runs: keep warmup <= 10-20% of max_steps
+max_steps = 100
+save_every_steps = 50
+eval_every_steps = 0        # 0 avoids full-corpus validation at the final step
+checkpoint_dir = "data/checkpoints"

@@ -61,9 +61,9 @@ For quick runs and to keep large build/output data on the external drive, use
 ```bash
 ./scripts/run.sh build            # release build into /Volumes/MTS-HHD/bitos-ai/target
 ./scripts/run.sh info --json      # info includes external_storage paths/mount/space
-./scripts/run.sh hello            # one-shot "Hello" chat smoke (lao-nano-1)
+./scripts/run.sh hello            # one-shot "Hello" chat smoke (seed)
 ./scripts/run.sh sabaidee         # one-shot Lao "ສະບາຍດີ" chat smoke
-./scripts/run.sh chat             # interactive chat with lao-nano-1
+./scripts/run.sh chat             # interactive chat with seed
 ./scripts/run.sh train --stage sft --resume data/model.safetensors \
   --data data/corpus/train.txt --tokenizer data/tokenizer_lao.json --max-steps 300
 ```
@@ -79,7 +79,7 @@ How it chooses storage:
   and the `target`/`data`/`checkpoints` paths (JSON field `external_storage`).
 - `make external-info` prints the paths and `df -h`; `make build-ext` builds into
   `$(EXTERNAL_ROOT)/target`; `make hello` / `make hello-lao` run quick smoke
-  checks against `HELLO_MODEL` (`data/lao-nano-1.safetensors` by default).
+  checks against `HELLO_MODEL` (`data/seed.safetensors` by default).
 
 ---
 
@@ -153,7 +153,7 @@ CORPUS       = data/corpus/train.txt
 TOKENIZER    = data/tokenizer.json
 SHARDS       = data/shards
 SHARD        = data/shards/train.bin
-MODEL        = data/nano-lao.safetensors
+MODEL        = data/seed.safetensors
 QUANTIZED    = data/nano-q4.btq
 ADAPTER      = data/adapter.btla
 PRESET       = nano
@@ -319,7 +319,7 @@ Pretraining (from `.bin` shard, directory, `.txt`/`.jsonl`, or `.parquet`):
   --tokenizer data/tokenizer.json \
   --max-steps 10 \
   --batch-size 1 \
-  --output data/nano-lao.safetensors
+  --output data/seed.safetensors
 ```
 
 Or: `make train` (runs `tokenizer` + `data` first and passes `--tokenizer`)
@@ -360,7 +360,7 @@ text to match the model vocabulary), `--resume <ckpt>`, `--lr`, `--grad-accum-st
 
 ```bash
 ./target/debug/bitos-ai eval \
-  --model data/nano.safetensors \
+  --model data/seed.safetensors \
   --tokenizer data/tokenizer.json \
   --suite ppl
 ```
@@ -376,7 +376,7 @@ for sidecar files next to the model: `tokenizer.json` or
 
 ```bash
 ./target/debug/bitos-ai quantize \
-  --input data/nano.safetensors \
+  --input data/seed.safetensors \
   --output data/nano-q4.btq \
   --method q4_0
 ```
@@ -433,7 +433,7 @@ Terminal 1:
 ```bash
 ./target/debug/bitos-ai serve \
   --bind 127.0.0.1:8080 \
-  --model data/nano.safetensors \
+  --model data/seed.safetensors \
   --tokenizer data/tokenizer.json
 ```
 
@@ -627,6 +627,6 @@ Or manually:
 ./target/debug/bitos-ai info
 ./target/debug/bitos-ai tokenizer train --input data/corpus/train.txt --vocab-size 32000 --output data/tokenizer.json
 ./target/debug/bitos-ai data prepare --input data/corpus/train.txt --output data/shards --tokenizer data/tokenizer.json --lang en,th,lo --dedup minhash
-./target/debug/bitos-ai train --stage pretrain --preset nano --data data/shards/train.bin --max-steps 2 --output data/nano-lao.safetensors
+./target/debug/bitos-ai train --stage pretrain --preset nano --data data/shards/train.bin --max-steps 2 --output data/seed.safetensors
 printf '/help\n/model\n/exit\n' | ./target/debug/bitos-ai chat --mode local
 ```

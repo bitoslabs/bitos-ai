@@ -12,7 +12,7 @@
 #   ./scripts/run.sh info [--json]    # show info (includes external storage paths)
 #   ./scripts/run.sh hello            # one-shot "Hello" chat smoke
 #   ./scripts/run.sh sabaidee         # one-shot Lao greeting chat smoke
-#   ./scripts/run.sh chat [args...]   # interactive local chat with lao-nano-1
+#   ./scripts/run.sh chat [args...]   # interactive local chat with seed
 #   ./scripts/run.sh doctor [args...] # run doctor checks
 #   ./scripts/run.sh train [args...]  # train, output defaults to external data dir
 #   ./scripts/run.sh paths            # print resolved external/local paths
@@ -22,7 +22,7 @@ set -euo pipefail
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CONFIG="${BITOS_AI_CONFIG:-$ROOT_DIR/configs/mac-m1.toml}"
 TOKENIZER="${BITOS_AI_TOKENIZER:-$ROOT_DIR/data/tokenizer_lao.json}"
-MODEL="${BITOS_AI_MODEL:-$ROOT_DIR/data/lao-nano-1.safetensors}"
+MODEL="${BITOS_AI_MODEL:-$ROOT_DIR/data/seed.safetensors}"
 EXTERNAL_ROOT="${BITOS_AI_EXTERNAL_ROOT:-/Volumes/MTS-HHD/bitos-ai}"
 USE_EXTERNAL="${BITOS_AI_USE_EXTERNAL:-auto}"
 HELLO_MAX_TOKENS="${HELLO_MAX_TOKENS:-60}"
@@ -131,7 +131,7 @@ case "$cmd" in
   train)
     ensure_release_bin
     exec "$BIN" --config "$CONFIG" train \
-      --output "$DATA_OUT/lao-nano-1.safetensors" \
+      --output "$DATA_OUT/seed.safetensors" \
       --checkpoint-dir "$CKPT_OUT" "$@"
     ;;
   tokenizer|data|eval|quantize|serve|model|config|bench|ps|agent|worker|hub|lora|nostr|blossom|marketplace|p2p)

@@ -38,7 +38,7 @@ use crate::model_io::LoadedTokenizer;
 const DEFAULT_SEQ_LEN_CAP: usize = 32;
 const SYNTHETIC_TOKEN_MIN_LEN: usize = 128;
 const SYNTHETIC_DOC: &str = "BitOS Intelligence local-first Rust AI.";
-const SFT_SYSTEM_PROMPT: &str = "You are BitOS Intelligence.";
+const SFT_SYSTEM_PROMPT: &str = "You are BitOS Seed.";
 const SFT_USER_PROMPT: &str = "Continue the following text.";
 const DPO_PROMPT: &str = "Question: What is BitOS? Answer:";
 const DILOCO_WORKER_ID: &str = "cli-local-worker";
