@@ -379,6 +379,7 @@ pub fn load_local_model(
     let model_name = resolved
         .model_name
         .unwrap_or_else(|| model_path.display().to_string());
+    let _spinner = crate::tty::Spinner::start(format!("Loading model {model_name}"));
 
     let (config, model) = if has_btq_extension(model_path) {
         load_btq_model(model_path)?

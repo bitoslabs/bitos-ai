@@ -421,6 +421,12 @@ move the cursor by Unicode scalar, `Home`/`End` (`Ctrl-A`/`Ctrl-E`) jump to
 line boundaries, `Backspace`/`Delete` remove characters, `Ctrl-W` deletes the
 previous word, `Ctrl-K` kills to end of line, and `Ctrl-U` clears the line.
 
+When running in an interactive terminal (stdout/stderr are TTYs), long waits
+show an animated elapsed-time indicator on stderr: `Loading model …` while
+loading weights, `Thinking …` while waiting for the first token, and
+`Downloading <file> …` during model pulls. Fast operations stay silent (<120 ms)
+and indicators are disabled automatically for piped output, tests, and logs.
+
 ### 5.3 Sampling flags
 
 ```bash

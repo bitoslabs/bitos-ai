@@ -32,7 +32,12 @@ pub(crate) fn download_resumable(
     expected_sha256: &str,
     expected_size: Option<u64>,
 ) -> Result<DownloadOutcome> {
-    let outcome = download_verified(dest, expected_sha256, expected_size, |offset| {
+    let label = dest
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file");
+    let mut spinner = crate::tty::Spinner::start(format!("Downloading {label}"));
+    let result = download_verified(dest, expected_sha256, expected_size, |offset| {
         let chunk = fetch_http_range(url, offset)
             .map_err(|err| bitos_ai_store::StoreError::Download(err.to_string()))?;
         if chunk.complete && chunk.data.is_empty() {
@@ -48,8 +53,9 @@ pub(crate) fn download_resumable(
             data: chunk.data,
             total,
         })
-    })?;
-    Ok(outcome)
+    });
+    spinner.stop();
+    Ok(result?)
 }
 
 /// Resolve the download URL for a Hub artifact file (first HTTP mirror or Blossom CAS path).

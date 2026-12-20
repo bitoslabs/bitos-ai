@@ -10,6 +10,7 @@
 
 - [BitOS Seed Model Family Naming & Roadmap Plan](docs/MODEL_FAMILY_PLAN.md)
 - [BitOS Seed Model Family & Dataset Card](docs/BITOS_SEED.md)
+- [BitOS Local Model Card](docs/BITOS_LOCAL.md)
 - [Master Plan & Roadmap (`M0`–`M7`)](docs/PLAN.md)
 - [Full System Epics & Developer Task Backlog (`EPIC-01`..`EPIC-12`)](docs/EPICS_AND_TASKS.md)
 - [Architecture Decision Records (`ADR-001`..`ADR-008`)](docs/adr/ADR.md)

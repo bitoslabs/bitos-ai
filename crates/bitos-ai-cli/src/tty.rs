@@ -8,6 +8,10 @@
 
 use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 #[cfg(unix)]
 use anyhow::Context;
@@ -195,6 +199,91 @@ impl fmt::Display for LineBuffer {
             write!(f, "{ch}")?;
         }
         Ok(())
+    }
+}
+
+/// Animated terminal progress indicator written to stderr.
+///
+/// Disabled automatically when stdout/stderr is not an interactive terminal
+/// (piped output, tests, JSON logs), so machine-readable output stays clean.
+pub struct Spinner {
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Spinner {
+    const SHOW_DELAY: Duration = Duration::from_millis(120);
+    const FRAME_INTERVAL: Duration = Duration::from_millis(90);
+    const FRAMES: [char; 10] = ['⠋', '⠙', '⠹', '⠸', '⠼', '⠴', '⠦', '⠧', '⠇', '⠏'];
+
+    /// Start a spinner with `label`, waiting briefly before the first frame so
+    /// fast operations do not flicker.
+    #[must_use]
+    pub fn start(label: impl Into<String>) -> Self {
+        if cfg!(test) || !(io::stdout().is_terminal() && io::stderr().is_terminal()) {
+            return Self::disabled();
+        }
+        let label = label.into();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = Arc::clone(&stop);
+        let handle = thread::spawn(move || {
+            let mut stderr = io::stderr().lock();
+            let start = Instant::now();
+            // Delay the first frame so sub-120ms operations stay silent.
+            let mut delay_left = Self::SHOW_DELAY;
+            while !delay_left.is_zero() {
+                if stop_thread.load(Ordering::Relaxed) {
+                    return;
+                }
+                let pause = delay_left.min(Duration::from_millis(10));
+                thread::sleep(pause);
+                delay_left = delay_left.saturating_sub(pause);
+            }
+            let mut frame = 0_usize;
+            loop {
+                if stop_thread.load(Ordering::Relaxed) {
+                    break;
+                }
+                let elapsed = start.elapsed().as_secs_f32();
+                let glyph = Self::FRAMES[frame % Self::FRAMES.len()];
+                let _ = write!(stderr, "\r\x1b[2K{label} {glyph} {elapsed:.1}s");
+                let _ = stderr.flush();
+                frame = frame.wrapping_add(1);
+                let mut wait_left = Self::FRAME_INTERVAL;
+                while !wait_left.is_zero() && !stop_thread.load(Ordering::Relaxed) {
+                    let pause = wait_left.min(Duration::from_millis(10));
+                    thread::sleep(pause);
+                    wait_left = wait_left.saturating_sub(pause);
+                }
+            }
+            let _ = write!(stderr, "\r\x1b[2K");
+            let _ = stderr.flush();
+        });
+        Self {
+            stop,
+            handle: Some(handle),
+        }
+    }
+
+    fn disabled() -> Self {
+        Self {
+            stop: Arc::new(AtomicBool::new(false)),
+            handle: None,
+        }
+    }
+
+    /// Stop the animation and clear the spinner line.
+    pub fn stop(&mut self) {
+        if let Some(handle) = self.handle.take() {
+            self.stop.store(true, Ordering::Relaxed);
+            let _ = handle.join();
+        }
+    }
+}
+
+impl Drop for Spinner {
+    fn drop(&mut self) {
+        self.stop();
     }
 }
 

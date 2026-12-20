@@ -1053,12 +1053,18 @@ impl<B: ChatBackend> ChatRepl<B> {
     }
 
     fn generate_reply<W: Write>(&mut self, writer: &mut W) -> Result<String> {
-        let mut on_chunk = |delta: &str| -> Result<()> {
-            write!(writer, "{delta}")?;
-            writer.flush()?;
-            Ok(())
+        let mut spinner = crate::tty::Spinner::start("Thinking");
+        let reply = {
+            let mut on_chunk = |delta: &str| -> Result<()> {
+                spinner.stop();
+                write!(writer, "{delta}")?;
+                writer.flush()?;
+                Ok(())
+            };
+            self.backend.stream_reply(&self.messages, &mut on_chunk)
         };
-        let reply = self.backend.stream_reply(&self.messages, &mut on_chunk)?;
+        spinner.stop();
+        let reply = reply?;
         writeln!(writer)?;
         Ok(reply)
     }

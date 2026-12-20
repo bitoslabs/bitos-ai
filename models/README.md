@@ -21,8 +21,14 @@ Model card/dataset card: [`docs/BITOS_SEED.md`](../docs/BITOS_SEED.md).
 - Global Hub/repo IDs use the owner namespace: `bitoslabs/bitos-seed-nano`
   (`@0.1.0` for version); local CLI/store IDs drop the namespace:
   `bitos-seed-nano`. The short local alias `seed` is compatibility-only.
-- **Current working model:** BitOS Seed Nano (`bitos-seed-nano` tier, global
-  `bitoslabs/bitos-seed-nano` v0.1.0), registered under the short local ID
-  **`seed`** v0.1.0 — 12.9M-parameter Nano Transformer, local weights at
-  `data/seed.safetensors`, SHA-256 `25861337…`, base archived at
+- **BitOS Seed Nano** (`seed`, v0.1.0) — 12.9M-parameter Nano Transformer,
+  local weights at `data/seed.safetensors`, SHA-256 `25861337…`, base archived at
   `data/archive/seed-nano-base.safetensors` (identity SFT pass applied).
+  Model/dataset card: [`docs/BITOS_SEED.md`](../docs/BITOS_SEED.md).
+
+## BitOS Local
+
+- **BitOS Local** (`local`, v0.1.0) — 12.9M-parameter local identity/facts model
+  trained from `seed` on the `base_train` + `owner` corpus; weights at
+  `data/local.safetensors`, SHA-256 `f5310d13…`. Model card:
+  [`docs/BITOS_LOCAL.md`](../docs/BITOS_LOCAL.md).
