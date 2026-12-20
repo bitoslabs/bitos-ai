@@ -1,7 +1,7 @@
 /* App shell */
 .app { position: relative; z-index: 1; display: flex; height: 100dvh; width: 100%; overflow: hidden; }
 .scrim {
-  position: fixed; inset: 0; z-index: 30; background: rgba(0, 0, 0, 0.55);
+  position: fixed; inset: 0; z-index: 30; background: var(--scrim-soft);
   backdrop-filter: blur(3px); display: none;
 }
 .scrim.show { display: block; }
@@ -18,7 +18,7 @@
   color: var(--muted); transition: background 0.12s ease, color 0.12s ease; flex-shrink: 0;
 }
 .icon-btn:hover { background: var(--surface-hover); color: var(--text); }
-.icon-btn.danger:hover { background: rgba(248, 113, 113, 0.15); color: var(--err); }
+.icon-btn.danger:hover { background: var(--err-soft-hover); color: var(--err); }
 .icon-btn.on { background: var(--accent-soft); color: var(--accent); border: 1px solid var(--accent-border); }
 
 .model-btn {

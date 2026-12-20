@@ -5,8 +5,8 @@
 .hero { display: flex; flex-direction: column; align-items: center; text-align: center; padding: 28px 4px 8px; animation: rise 0.3s ease; }
 .hero-logo {
   width: 56px; height: 56px; border-radius: 17px; display: grid; place-items: center; margin-bottom: 16px;
-  background: linear-gradient(135deg, rgba(6,182,212,0.20), rgba(168,85,247,0.26));
-  border: 1px solid var(--border-strong); box-shadow: 0 0 42px rgba(6, 182, 212, 0.18); color: var(--accent);
+  background: var(--brand-gradient);
+  border: 1px solid var(--border-strong); box-shadow: 0 0 42px var(--accent-glow-soft); color: var(--accent);
 }
 .hero h1 { font-size: 25px; line-height: 1.2; margin: 0; font-weight: 650; letter-spacing: -0.02em; }
 .hero p { margin: 8px 0 0; max-width: 440px; font-size: 13px; line-height: 1.55; color: var(--muted); }
@@ -26,7 +26,7 @@
 .msg.user { justify-content: flex-end; }
 .msg .avatar {
   width: 30px; height: 30px; border-radius: 9px; flex-shrink: 0; margin-top: 2px; display: grid; place-items: center;
-  background: linear-gradient(135deg, rgba(168,85,247,0.22), rgba(6,182,212,0.18));
+  background: var(--avatar-gradient);
   border: 1px solid var(--border); color: var(--accent);
 }
 .msg .col { min-width: 0; flex: 1; }
@@ -80,7 +80,7 @@
 .code-block { margin: 0.75em 0; border-radius: 11px; overflow: hidden; border: 1px solid var(--code-border); background: var(--code-bg); }
 .code-head {
   display: flex; align-items: center; justify-content: space-between; padding: 6px 11px;
-  background: rgba(127, 127, 127, 0.09); border-bottom: 1px solid var(--code-border);
+  background: var(--code-head-bg); border-bottom: 1px solid var(--code-border);
   font-family: var(--mono); font-size: 10.5px; color: var(--muted);
 }
 .code-head button { color: var(--accent); font-family: var(--mono); font-size: 10.5px; padding: 2px 5px; border-radius: 5px; }

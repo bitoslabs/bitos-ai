@@ -44,10 +44,15 @@
 
   function showToast(message, tone) {
     const normalizedTone = tone || "";
-    const existing = items.val.find(
-      (item) => !item.leaving && item.message === message && item.tone === normalizedTone
-    );
+    const existing = items.val.find((item) => item.message === message);
     if (existing) {
+      if (existing.leaving || existing.tone !== normalizedTone) {
+        items.val = items.val.map((item) =>
+          item.id === existing.id
+            ? { ...item, tone: normalizedTone, leaving: false }
+            : item
+        );
+      }
       scheduleDismiss(existing.id);
       return;
     }

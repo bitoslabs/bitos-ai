@@ -6,7 +6,7 @@
 .brand { height: 54px; flex-shrink: 0; display: flex; align-items: center; gap: 10px; padding: 0 14px; border-bottom: 1px solid var(--border); }
 .logo {
   width: 34px; height: 34px; border-radius: 11px; display: grid; place-items: center;
-  background: linear-gradient(135deg, rgba(6,182,212,0.22), rgba(168,85,247,0.28));
+  background: var(--brand-gradient);
   border: 1px solid var(--border-strong); color: var(--accent); flex-shrink: 0;
 }
 .brand-text { min-width: 0; }
@@ -17,15 +17,15 @@
 }
 .brand-text .sub { font-size: 11px; color: var(--muted); margin-top: 1px; }
 .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--muted-2); flex-shrink: 0; }
-.dot.ok { background: var(--ok); box-shadow: 0 0 0 3px rgba(52, 211, 153, 0.16); }
-.dot.busy { background: var(--warn); box-shadow: 0 0 0 3px rgba(251, 191, 36, 0.16); }
-.dot.err { background: var(--err); box-shadow: 0 0 0 3px rgba(248, 113, 113, 0.16); }
+.dot.ok { background: var(--ok); box-shadow: 0 0 0 3px var(--ok-ring); }
+.dot.busy { background: var(--warn); box-shadow: 0 0 0 3px var(--warn-ring); }
+.dot.err { background: var(--err); box-shadow: 0 0 0 3px var(--err-ring); }
 
 .sidebar-actions { padding: 10px 12px 8px; display: flex; flex-direction: column; gap: 8px; }
 .btn-new {
   display: flex; align-items: center; justify-content: space-between; width: 100%;
   padding: 9px 12px; border-radius: 11px; font-size: 13px; font-weight: 600;
-  color: var(--text); background: linear-gradient(90deg, var(--accent-soft), rgba(168,85,247,0.12));
+  color: var(--text); background: var(--new-chat-gradient);
   border: 1px solid var(--accent-border); transition: filter 0.15s ease, transform 0.1s ease;
 }
 .btn-new:hover { filter: brightness(1.15); }
@@ -62,7 +62,7 @@
 .chat-item:hover .row-actions, .chat-item:focus-within .row-actions, .chat-item.active .row-actions { display: flex; }
 .mini-btn { padding: 3px; border-radius: 5px; color: var(--muted); display: grid; place-items: center; }
 .mini-btn:hover { background: var(--surface-hover); color: var(--text); }
-.mini-btn.danger:hover { background: rgba(248, 113, 113, 0.16); color: var(--err); }
+.mini-btn.danger:hover { background: var(--err-soft-hover); color: var(--err); }
 .list-empty { padding: 22px 10px; text-align: center; font-size: 11.5px; color: var(--muted-2); }
 
 .sidebar-footer { padding: 10px 12px; border-top: 1px solid var(--border); }

@@ -26,7 +26,7 @@
 input[type="range"] { -webkit-appearance: none; appearance: none; width: 100%; height: 4px; border-radius: 999px; background: var(--border-strong); outline: none; }
 input[type="range"]::-webkit-slider-thumb {
   -webkit-appearance: none; appearance: none; width: 13px; height: 13px; border-radius: 50%;
-  background: var(--accent); cursor: pointer; box-shadow: 0 0 8px rgba(6, 182, 212, 0.5);
+  background: var(--accent); cursor: pointer; box-shadow: 0 0 8px var(--accent-glow);
 }
 input[type="range"]::-moz-range-thumb { width: 13px; height: 13px; border: 0; border-radius: 50%; background: var(--accent); cursor: pointer; }
 .field textarea, .field input[type="number"], .field input[type="text"], .field input[type="password"] {
@@ -40,8 +40,8 @@ input[type="range"]::-moz-range-thumb { width: 13px; height: 13px; border: 0; bo
 .log-list { display: flex; flex-direction: column; gap: 7px; }
 .log-item { border-radius: 9px; border: 1px solid var(--border); background: var(--bg); padding: 8px 9px; font-family: var(--mono); font-size: 10px; }
 .log-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; margin-bottom: 4px; }
-.log-kind { padding: 1px 6px; border-radius: 5px; background: rgba(168, 85, 247, 0.14); color: var(--accent-2); border: 1px solid rgba(168, 85, 247, 0.28); }
-.log-kind.ok { background: rgba(52, 211, 153, 0.12); color: var(--ok); border-color: rgba(52, 211, 153, 0.28); }
-.log-kind.err { background: rgba(248, 113, 113, 0.12); color: var(--err); border-color: rgba(248, 113, 113, 0.28); }
+.log-kind { padding: 1px 6px; border-radius: 5px; background: var(--accent-2-soft); color: var(--accent-2); border: 1px solid var(--accent-2-border); }
+.log-kind.ok { background: var(--ok-soft); color: var(--ok); border-color: var(--ok-border); }
+.log-kind.err { background: var(--err-soft); color: var(--err); border-color: var(--err-border); }
 .log-time { color: var(--muted-2); }
 .log-body { color: var(--muted); line-height: 1.5; word-break: break-word; }

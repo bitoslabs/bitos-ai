@@ -264,17 +264,25 @@
     toast(pinned ? "Conversation pinned" : "Conversation unpinned");
   }
 
+  const pendingDeletes = new Set();
+
   async function deleteChat(id) {
+    if (pendingDeletes.has(id)) return;
     const chat = store.findChat(id);
     if (!chat) return;
-    const ok = await ui.confirmAction(
-      "Delete conversation?",
-      `“${App.store.chatTitle(chat)}” will be removed from this browser. This cannot be undone.`
-    );
-    if (!ok) return;
-    if (store.activeId.val === id && controller) controller.abort();
-    store.deleteChat(id);
-    toast("Conversation deleted", "ok");
+    pendingDeletes.add(id);
+    try {
+      const ok = await ui.confirmAction(
+        "Delete conversation?",
+        `“${App.store.chatTitle(chat)}” will be removed from this browser. This cannot be undone.`
+      );
+      if (!ok) return;
+      if (store.activeId.val === id && controller) controller.abort();
+      store.deleteChat(id);
+      toast("Conversation deleted", "ok");
+    } finally {
+      pendingDeletes.delete(id);
+    }
   }
 
   async function clearConversation() {
