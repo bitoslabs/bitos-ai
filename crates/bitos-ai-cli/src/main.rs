@@ -20,6 +20,7 @@ mod cmd_worker;
 mod config;
 mod download;
 mod model_io;
+#[cfg(any(feature = "http", feature = "p2p-quic", test))]
 mod pem_io;
 #[cfg(feature = "http")]
 mod spec_service;

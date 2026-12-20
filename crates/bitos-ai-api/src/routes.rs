@@ -366,15 +366,34 @@ where
     L::Addr: std::fmt::Debug,
     F: Future<Output = ()> + Send + 'static,
 {
+    let (shutdown_started_tx, shutdown_started_rx) = tokio::sync::oneshot::channel::<()>();
+    let shutdown_trigger = async move {
+        shutdown.await;
+        let _ = shutdown_started_tx.send(());
+    };
     let server = axum::serve(listener, router)
-        .with_graceful_shutdown(shutdown)
+        .with_graceful_shutdown(shutdown_trigger)
         .into_future();
+    tokio::pin!(server);
+    tokio::select! {
+        biased;
+        result = server.as_mut() => {
+            return result
+                .map_err(|err| ApiError::Server(format!("HTTP server exited with error: {err}")));
+        }
+        _ = shutdown_started_rx => {}
+    }
+    // Start the drain timeout only after shutdown has been requested; wrapping the
+    // entire serve future in `timeout` would terminate a healthy server after
+    // `grace_secs` of normal uptime.
     if grace_secs == 0 {
         return server
+            .as_mut()
             .await
             .map_err(|err| ApiError::Server(format!("HTTP server exited with error: {err}")));
     }
-    if let Ok(result) = tokio::time::timeout(Duration::from_secs(grace_secs), server).await {
+    if let Ok(result) = tokio::time::timeout(Duration::from_secs(grace_secs), server.as_mut()).await
+    {
         result.map_err(|err| ApiError::Server(format!("HTTP server exited with error: {err}")))
     } else {
         tracing::warn!(
@@ -2702,5 +2721,47 @@ mod tests {
             .unwrap();
         assert!(result.is_ok(), "server exited with error: {result:?}");
         assert_eq!(readiness.get(), Readiness::Ready);
+    }
+
+    #[tokio::test]
+    async fn server_stays_alive_past_shutdown_grace_until_signal() {
+        let svc: Arc<dyn InferenceService> = Arc::new(BlockingService::new(Gate::new()));
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let (shutdown_tx, shutdown_rx) = tokio::sync::oneshot::channel::<()>();
+        let state = AppState::new(svc)
+            .with_readiness(Readiness::Loading)
+            .with_shutdown_grace_secs(1);
+        let readiness = state.readiness_handle();
+        let server = tokio::spawn(async move {
+            serve_listener_with_security_and_shutdown(
+                listener,
+                state,
+                SecurityConfig::default(),
+                async move {
+                    let _ = shutdown_rx.await;
+                },
+            )
+            .await
+        });
+
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while readiness.get() != Readiness::Ready {
+            assert!(std::time::Instant::now() < deadline);
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+
+        // Stay up longer than `shutdown_grace_secs` without a shutdown signal.
+        tokio::time::sleep(std::time::Duration::from_millis(1_200)).await;
+        assert!(
+            !server.is_finished(),
+            "server must not time out while still serving normally"
+        );
+
+        let _ = shutdown_tx.send(());
+        let result = tokio::time::timeout(std::time::Duration::from_secs(5), server)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(result.is_ok(), "server exited with error: {result:?}");
     }
 }

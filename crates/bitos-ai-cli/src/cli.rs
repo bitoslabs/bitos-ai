@@ -237,6 +237,12 @@ pub struct ModelListArgs {
     /// Sort order: name, size, or modified.
     #[arg(long, value_enum, default_value_t = ModelSortArg::Name)]
     pub sort: ModelSortArg,
+    /// List model files in a directory instead of the local store.
+    #[arg(long, conflicts_with = "service")]
+    pub dir: Option<PathBuf>,
+    /// List models from an OpenAI-compatible HTTP service (`GET /v1/models`).
+    #[arg(long, conflicts_with = "dir", env = "BITOS_AI_SERVICE")]
+    pub service: Option<String>,
 }
 
 /// Arguments for `bitos-ai model show`.

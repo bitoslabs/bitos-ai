@@ -5,6 +5,7 @@
 //! interactive slash commands (`/clear`, `/model`, `/models`, `/system`, `/retry`,
 //! `/status`, `/save`, `/help`, `/exit`).
 
+use std::ffi::OsStr;
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
@@ -38,6 +39,62 @@ const DEFAULT_TOP_K: usize = 40;
 const DEFAULT_MIN_P: f32 = 0.05;
 const DEFAULT_REPETITION_PENALTY: f32 = 1.1;
 
+/// Normalized model row shown by `/models` and `bitos-ai model list`.
+#[derive(Debug, Clone, serde::Serialize)]
+pub struct ModelRow {
+    pub id: String,
+    pub version: String,
+    pub format: String,
+    pub size_bytes: Option<u64>,
+    pub sha256: String,
+    pub source: String,
+}
+
+impl ModelRow {
+    pub(crate) fn from_file(path: &Path) -> Result<Self> {
+        let metadata = std::fs::metadata(path)
+            .with_context(|| format!("failed to read model file {}", path.display()))?;
+        let format = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .map_or_else(|| "-".to_owned(), str::to_ascii_lowercase);
+        Ok(Self {
+            id: path.display().to_string(),
+            version: "-".to_owned(),
+            format,
+            size_bytes: metadata.is_file().then_some(metadata.len()),
+            sha256: "-".to_owned(),
+            source: "file".to_owned(),
+        })
+    }
+
+    fn from_manifest(entry: &bitos_ai_model::ModelManifestEntry) -> Self {
+        Self {
+            id: entry.id.clone(),
+            version: entry.version.clone(),
+            format: if entry.format.is_empty() {
+                "-".to_owned()
+            } else {
+                entry.format.clone()
+            },
+            size_bytes: entry.size_bytes,
+            sha256: entry.short_sha256().to_owned(),
+            source: if entry.source.is_empty() {
+                "-".to_owned()
+            } else {
+                entry.source.clone()
+            },
+        }
+    }
+}
+
+/// Model list returned by a backend's configured service (for example a remote HTTP server).
+#[derive(Debug, Clone)]
+pub struct BackendModelList {
+    pub source: String,
+    pub models: Vec<ModelRow>,
+}
+
 /// Narrow port trait for interactive chat backends (ISP).
 pub trait ChatBackend {
     /// Human-readable mode label (`local`, `remote`, or `nostr`).
@@ -46,6 +103,10 @@ pub trait ChatBackend {
     fn model_name(&self) -> &str;
     /// Switch the active model identifier or load a different local model.
     fn set_model(&mut self, model: String) -> Result<()>;
+    /// List models exposed by this backend's configured service, when applicable.
+    fn list_backend_models(&self) -> Result<Option<BackendModelList>> {
+        Ok(None)
+    }
     /// Stream an assistant reply for `messages`, invoking `on_chunk` for each UTF-8 delta.
     fn stream_reply(
         &mut self,
@@ -453,6 +514,15 @@ struct ParsedEndpoint {
 }
 
 impl ParsedEndpoint {
+    /// `/v1/models` path derived from the configured chat completions endpoint.
+    fn models_path(&self) -> String {
+        let prefix = self
+            .base_path
+            .strip_suffix("/chat/completions")
+            .unwrap_or(&self.base_path);
+        format!("{prefix}/models")
+    }
+
     /// `host:port` authority used for the `Host` header and connect messages.
     fn authority(&self) -> String {
         if self.host.contains(':') {
@@ -556,59 +626,65 @@ impl RemoteChatBackend {
     }
 
     fn parse_endpoint(&self) -> Result<ParsedEndpoint> {
-        let trimmed = self.endpoint.trim();
-        if trimmed.is_empty() {
-            bail!("remote endpoint must not be empty");
-        }
-        if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
-            bail!("invalid remote endpoint: contains whitespace or control characters");
-        }
-
-        let lower = trimmed.to_ascii_lowercase();
-        let (scheme, rest) = if lower.starts_with("https://") {
-            (Scheme::Https, &trimmed["https://".len()..])
-        } else if lower.starts_with("http://") {
-            (Scheme::Http, &trimmed["http://".len()..])
-        } else if trimmed.contains("://") {
-            let scheme = trimmed.split("://").next().unwrap_or("");
-            bail!("unsupported remote endpoint scheme `{scheme}://`; expected http:// or https://");
-        } else {
-            // Preserve compatibility with hidebound `host[:port]` endpoints.
-            (Scheme::Http, trimmed)
-        };
-
-        let (authority, base_path) = match rest.find('/') {
-            Some(idx) => (&rest[..idx], &rest[idx..]),
-            None => (rest, ""),
-        };
-        if authority.is_empty() {
-            bail!("invalid remote endpoint `{}`: missing host", self.endpoint);
-        }
-        if authority.contains('@') {
-            bail!(
-                "invalid remote endpoint `{}`: userinfo is not supported",
-                self.endpoint
-            );
-        }
-
-        let (host, port) = parse_authority(authority, scheme)
-            .with_context(|| format!("invalid remote endpoint `{}`", self.endpoint))?;
-        if host.is_empty() {
-            bail!("invalid remote endpoint `{}`: missing host", self.endpoint);
-        }
-
-        let path = if base_path.ends_with("/v1/chat/completions") {
-            base_path.to_owned()
-        } else {
-            format!("{}/v1/chat/completions", base_path.trim_end_matches('/'))
-        };
-        Ok(ParsedEndpoint {
-            scheme,
-            host,
-            port,
-            base_path: path,
-        })
+        parse_endpoint_url(&self.endpoint)
     }
+}
+
+fn parse_endpoint_url(endpoint: &str) -> Result<ParsedEndpoint> {
+    let trimmed = endpoint.trim();
+    if trimmed.is_empty() {
+        bail!("remote endpoint must not be empty");
+    }
+    if trimmed.chars().any(|c| c.is_control() || c.is_whitespace()) {
+        bail!("invalid remote endpoint: contains whitespace or control characters");
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    let (scheme, rest) = if lower.starts_with("https://") {
+        (Scheme::Https, &trimmed["https://".len()..])
+    } else if lower.starts_with("http://") {
+        (Scheme::Http, &trimmed["http://".len()..])
+    } else if trimmed.contains("://") {
+        let scheme = trimmed.split("://").next().unwrap_or("");
+        bail!("unsupported remote endpoint scheme `{scheme}://`; expected http:// or https://");
+    } else {
+        // Preserve compatibility with hidebound `host[:port]` endpoints.
+        (Scheme::Http, trimmed)
+    };
+
+    let (authority, base_path) = match rest.find('/') {
+        Some(idx) => (&rest[..idx], &rest[idx..]),
+        None => (rest, ""),
+    };
+    if authority.is_empty() {
+        bail!("invalid remote endpoint `{endpoint}`: missing host");
+    }
+    if authority.contains('@') {
+        bail!("invalid remote endpoint `{endpoint}`: userinfo is not supported");
+    }
+
+    let (host, port) = parse_authority(authority, scheme)
+        .with_context(|| format!("invalid remote endpoint `{endpoint}`"))?;
+    if host.is_empty() {
+        bail!("invalid remote endpoint `{endpoint}`: missing host");
+    }
+
+    let base = base_path.trim_end_matches('/');
+    let path = if base.ends_with("/chat/completions") {
+        base.to_owned()
+    } else if base.ends_with("/models") {
+        format!("{}/chat/completions", base.trim_end_matches("/models"))
+    } else if base.ends_with("/v1") {
+        format!("{base}/chat/completions")
+    } else {
+        format!("{base}/v1/chat/completions")
+    };
+    Ok(ParsedEndpoint {
+        scheme,
+        host,
+        port,
+        base_path: path,
+    })
 }
 
 /// Split a URL authority into host and port, supporting bracketed IPv6 literals.
@@ -733,6 +809,97 @@ fn connect_tls(
     Ok(HttpStream::Tls(Box::new(StreamOwned::new(connection, tcp))))
 }
 
+pub(crate) fn fetch_remote_models(
+    endpoint_url: &str,
+    api_key: Option<&str>,
+    tls_roots: &[Vec<u8>],
+) -> Result<Vec<ModelRow>> {
+    let endpoint = parse_endpoint_url(endpoint_url)?;
+    let path = endpoint.models_path();
+    let host_port = endpoint.authority();
+    let mut stream = connect(&endpoint, tls_roots)?;
+
+    let mut request = format!(
+        "GET {path} HTTP/1.1\r\nHost: {host_port}\r\nAccept: application/json\r\nConnection: close\r\n"
+    );
+    if let Some(key) = api_key {
+        let _ = write!(request, "Authorization: Bearer {key}\r\n");
+    }
+    request.push_str("\r\n");
+    stream
+        .write_all(request.as_bytes())
+        .context("failed to send GET /v1/models request")?;
+    stream
+        .flush()
+        .context("failed to flush GET /v1/models request")?;
+
+    let mut reader = BufReader::new(stream);
+    let mut status_line = String::new();
+    reader
+        .read_line(&mut status_line)
+        .context("failed to read model list status line")?;
+    if !status_line.contains(" 200 ") && !status_line.contains(" 200\r") {
+        bail!(
+            "remote service returned error status: {}",
+            status_line.trim()
+        );
+    }
+    loop {
+        let mut header = String::new();
+        let n = reader
+            .read_line(&mut header)
+            .context("failed to read model list response header")?;
+        if n == 0 || header == "\r\n" || header == "\n" {
+            break;
+        }
+    }
+
+    let mut raw = String::new();
+    io::Read::read_to_string(&mut reader, &mut raw)
+        .context("failed to read model list response body")?;
+    let json: serde_json::Value = serde_json::from_str(raw.trim())
+        .context("remote service returned invalid JSON for /v1/models")?;
+    let data = json
+        .get("data")
+        .and_then(serde_json::Value::as_array)
+        .context("remote model list response is missing a `data` array")?;
+
+    let mut rows = Vec::with_capacity(data.len());
+    for item in data {
+        let Some(id) = item.get("id").and_then(serde_json::Value::as_str) else {
+            continue;
+        };
+        let version = item
+            .get("version")
+            .and_then(serde_json::Value::as_str)
+            .unwrap_or("-")
+            .to_owned();
+        let format = item
+            .get("quantization")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| item.get("format").and_then(serde_json::Value::as_str))
+            .unwrap_or("-")
+            .to_owned();
+        let sha256 = item
+            .get("sha256")
+            .and_then(serde_json::Value::as_str)
+            .map_or_else(
+                || "-".to_owned(),
+                |digest| digest.chars().take(12).collect::<String>(),
+            );
+        rows.push(ModelRow {
+            id: id.to_owned(),
+            version,
+            format,
+            size_bytes: item.get("size_bytes").and_then(serde_json::Value::as_u64),
+            sha256,
+            source: "remote".to_owned(),
+        });
+    }
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(rows)
+}
+
 impl ChatBackend for RemoteChatBackend {
     fn mode_name(&self) -> &'static str {
         "remote"
@@ -745,6 +912,14 @@ impl ChatBackend for RemoteChatBackend {
     fn set_model(&mut self, model: String) -> Result<()> {
         self.model_name = model;
         Ok(())
+    }
+
+    fn list_backend_models(&self) -> Result<Option<BackendModelList>> {
+        let models = fetch_remote_models(&self.endpoint, self.api_key.as_deref(), &self.tls_roots)?;
+        Ok(Some(BackendModelList {
+            source: self.endpoint.clone(),
+            models,
+        }))
     }
 
     fn stream_reply(
@@ -1110,7 +1285,9 @@ impl<B: ChatBackend> ChatRepl<B> {
                 }
             }
             "/models" => {
-                self.list_models(writer)?;
+                if let Err(err) = self.list_models(arg, writer) {
+                    writeln!(writer, "[error] {err:#}")?;
+                }
             }
             "/system" => {
                 if arg.is_empty() {
@@ -1160,7 +1337,7 @@ impl<B: ChatBackend> ChatRepl<B> {
             "/help" => {
                 writeln!(
                     writer,
-                    "Available commands:\n  /clear, /reset  Clear conversation history\n  /model [name]   Show or switch active model\n  /models         List installed local models\n  /system [text]  Show, set, or `reset` the system prompt\n  /retry          Regenerate the last assistant reply\n  /status         Show mode, model, and message counts\n  /save <path>    Save transcript as Markdown (.md) or JSON (.json)\n  /exit, /quit    Exit chat"
+                    "Available commands:\n  /clear, /reset  Clear conversation history\n  /model [name]   Show or switch active model\n  /models [src]   List models from local store, folder, or http(s) service\n  /system [text]  Show, set, or `reset` the system prompt\n  /retry          Regenerate the last assistant reply\n  /status         Show mode, model, and message counts\n  /save <path>    Save transcript as Markdown (.md) or JSON (.json)\n  /exit, /quit    Exit chat"
                 )?;
             }
             _ => {
@@ -1199,19 +1376,63 @@ impl<B: ChatBackend> ChatRepl<B> {
         Ok(())
     }
 
-    fn list_models<W: Write>(&self, writer: &mut W) -> Result<()> {
+    fn list_models<W: Write>(&self, arg: &str, writer: &mut W) -> Result<()> {
+        let active = self.backend.model_name();
+        let mode = self.backend.mode_name();
+        if !arg.is_empty() {
+            let path = Path::new(arg);
+            if path.is_dir() {
+                let mut spinner =
+                    crate::tty::Spinner::start(format!("Scanning models in {}", path.display()));
+                let rows = list_folder_models(path);
+                spinner.stop();
+                let rows = rows?;
+                write_model_list(writer, &rows, active, mode, &ModelListSource::Folder(path))?;
+                return Ok(());
+            }
+            if path.is_file() {
+                let row = ModelRow::from_file(path)?;
+                write_model_list(writer, &[row], active, mode, &ModelListSource::File(path))?;
+                return Ok(());
+            }
+            if arg.starts_with("http://") || arg.starts_with("https://") {
+                let api_key = std::env::var("BITOS_AI_API_KEY").ok();
+                let mut spinner = crate::tty::Spinner::start(format!("Fetching models from {arg}"));
+                let rows = fetch_remote_models(arg, api_key.as_deref(), &[]);
+                spinner.stop();
+                let rows = rows?;
+                write_model_list(writer, &rows, active, mode, &ModelListSource::Remote(arg))?;
+                return Ok(());
+            }
+            writeln!(
+                writer,
+                "[error] `{arg}` is not a directory, model file, or http(s) service URL"
+            )?;
+            return Ok(());
+        }
+        if let Some(listing) = self.backend.list_backend_models()? {
+            write_model_list(
+                writer,
+                &listing.models,
+                active,
+                mode,
+                &ModelListSource::Remote(&listing.source),
+            )?;
+            return Ok(());
+        }
         let store = bitos_ai_store::Store::resolve();
         let models = store
             .list_models()
             .context("failed to list installed models")?;
+        let rows: Vec<ModelRow> = models.iter().map(ModelRow::from_manifest).collect();
+        let models_dir = store.paths().models_dir();
         write_model_list(
             writer,
-            &models,
-            self.backend.model_name(),
-            self.backend.mode_name(),
-            &store.paths().models_dir(),
-        )
-        .context("failed to write model list")?;
+            &rows,
+            active,
+            mode,
+            &ModelListSource::Store(&models_dir),
+        )?;
         Ok(())
     }
 
@@ -1255,47 +1476,123 @@ impl<B: ChatBackend> ChatRepl<B> {
     }
 }
 
+pub(crate) fn list_folder_models(dir: &Path) -> Result<Vec<ModelRow>> {
+    let mut rows = Vec::new();
+    let entries = std::fs::read_dir(dir)
+        .with_context(|| format!("failed to read models directory {}", dir.display()))?;
+    for entry in entries {
+        let entry = entry.with_context(|| format!("failed to read entry in {}", dir.display()))?;
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        let Some(format) = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .map(str::to_ascii_lowercase)
+        else {
+            continue;
+        };
+        if !matches!(format.as_str(), "safetensors" | "btq") {
+            continue;
+        }
+        let size = entry.metadata().ok().map(|meta| meta.len());
+        rows.push(ModelRow {
+            id: path.display().to_string(),
+            version: "-".to_owned(),
+            format,
+            size_bytes: size,
+            sha256: "-".to_owned(),
+            source: "folder".to_owned(),
+        });
+    }
+    rows.sort_by(|a, b| a.id.cmp(&b.id));
+    Ok(rows)
+}
+
+enum ModelListSource<'a> {
+    Store(&'a Path),
+    Folder(&'a Path),
+    File(&'a Path),
+    Remote(&'a str),
+}
+
 fn write_model_list<W: Write>(
     writer: &mut W,
-    models: &[bitos_ai_model::ModelManifestEntry],
+    models: &[ModelRow],
     active: &str,
     mode: &str,
-    models_dir: &Path,
+    source: &ModelListSource<'_>,
 ) -> io::Result<()> {
     writeln!(writer, "Active model: {active} (mode: {mode})")?;
     if models.is_empty() {
-        writeln!(writer, "No models installed in {}", models_dir.display())?;
-        writeln!(
-            writer,
-            "Import one with: bitos-ai model import <path> --id <id>"
-        )?;
+        match source {
+            ModelListSource::Store(dir) => {
+                writeln!(writer, "No models installed in {}", dir.display())?;
+                writeln!(
+                    writer,
+                    "Import one with: bitos-ai model import <path> --id <id>"
+                )?;
+            }
+            ModelListSource::Folder(dir) => {
+                writeln!(
+                    writer,
+                    "No model files (.safetensors, .btq) found in {}",
+                    dir.display()
+                )?;
+            }
+            ModelListSource::File(path) => {
+                writeln!(writer, "No model found at {}", path.display())?;
+            }
+            ModelListSource::Remote(endpoint) => {
+                writeln!(writer, "Remote service {endpoint} returned no models")?;
+            }
+        }
         return Ok(());
     }
-    writeln!(writer, "Installed models in {}:", models_dir.display())?;
+    match source {
+        ModelListSource::Store(dir) => {
+            writeln!(writer, "Installed models in {}:", dir.display())?;
+        }
+        ModelListSource::Folder(dir) => {
+            writeln!(writer, "Models found in {}:", dir.display())?;
+        }
+        ModelListSource::File(path) => {
+            writeln!(writer, "Model file {}:", path.display())?;
+        }
+        ModelListSource::Remote(endpoint) => {
+            writeln!(writer, "Models from {endpoint}:")?;
+        }
+    }
+    write_model_table(writer, models, Some(active))
+}
+
+/// Write the aligned model table shared by `chat /models` and `model list`.
+pub(crate) fn write_model_table<W: Write>(
+    writer: &mut W,
+    models: &[ModelRow],
+    active: Option<&str>,
+) -> io::Result<()> {
     writeln!(
         writer,
         "  {:<24} {:<10} {:<12} {:<12} {:<12} SOURCE",
         "ID", "VERSION", "FORMAT", "SIZE", "SHA256"
     )?;
     for entry in models {
-        let marker = if entry.id == active { '*' } else { ' ' };
+        let marker = if active.is_some_and(|active| active == entry.id) {
+            '*'
+        } else {
+            ' '
+        };
         writeln!(
             writer,
             "{marker} {:<24} {:<10} {:<12} {:<12} {:<12} {}",
             entry.id,
             entry.version,
-            if entry.format.is_empty() {
-                "-"
-            } else {
-                &entry.format
-            },
+            entry.format,
             crate::cmd_model::format_size(entry.size_bytes),
-            entry.short_sha256(),
-            if entry.source.is_empty() {
-                "-"
-            } else {
-                &entry.source
-            }
+            entry.sha256,
+            entry.source
         )?;
     }
     Ok(())
@@ -1723,10 +2020,10 @@ mod tests {
         let mut out = Vec::new();
         write_model_list(
             &mut out,
-            &[entry],
+            &[ModelRow::from_manifest(&entry)],
             "seed",
             "local",
-            Path::new("/tmp/models"),
+            &ModelListSource::Store(Path::new("/tmp/models")),
         )
         .unwrap();
         let rendered = String::from_utf8(out).unwrap();
@@ -1740,9 +2037,84 @@ mod tests {
     #[test]
     fn models_listing_reports_empty_store() {
         let mut out = Vec::new();
-        write_model_list(&mut out, &[], "demo", "local", Path::new("/tmp/models")).unwrap();
+        write_model_list(
+            &mut out,
+            &[],
+            "demo",
+            "local",
+            &ModelListSource::Store(Path::new("/tmp/models")),
+        )
+        .unwrap();
         let rendered = String::from_utf8(out).unwrap();
         assert!(rendered.contains("No models installed in /tmp/models"));
+    }
+
+    #[test]
+    fn models_command_lists_models_from_folder_and_ignores_other_files() {
+        let dir = temp_test_dir("models-folder");
+        write_test_model(&dir.join("tiny.safetensors"), &test_model_config(64), 1).unwrap();
+        std::fs::write(dir.join("readme.txt"), b"not a model").unwrap();
+        let backend = LocalChatBackend::from_args(&local_args(None, None, 0, 4)).unwrap();
+        let mut repl = ChatRepl::new(backend);
+        let mut out = Vec::new();
+        repl.handle_command(&format!("/models {}", dir.display()), &mut out)
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("Models found in"));
+        assert!(rendered.contains("tiny.safetensors"));
+        assert!(rendered.contains("safetensors"));
+        assert!(!rendered.contains("readme.txt"));
+
+        let mut out = Vec::new();
+        repl.handle_command("/models /no/such/models/dir", &mut out)
+            .unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("is not a directory, model file, or http(s) service URL"));
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn remote_models_are_fetched_from_service_endpoint() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let captured = Arc::new(Mutex::new(String::new()));
+        let captured_server = Arc::clone(&captured);
+        let server = thread::spawn(move || {
+            let (mut sock, _) = listener.accept().unwrap();
+            let mut buf = [0_u8; 2048];
+            let n = io::Read::read(&mut sock, &mut buf).unwrap();
+            *captured_server.lock().unwrap() = String::from_utf8_lossy(&buf[..n]).into_owned();
+            let body = r#"{"object":"list","data":[{"id":"alpha","object":"model","created":1,"owned_by":"bitos-ai","quantization":"q4_0","size_bytes":1048576},{"id":"beta","object":"model","created":1,"owned_by":"other"}]}"#;
+            let response = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            sock.write_all(response.as_bytes()).unwrap();
+        });
+        let endpoint = format!("http://{addr}");
+        let backend = RemoteChatBackend::new(
+            endpoint.clone(),
+            "alpha".to_owned(),
+            0.7,
+            0.9,
+            40,
+            0.05,
+            1.1,
+            64,
+            None,
+        );
+        let mut repl = ChatRepl::new(backend);
+        let mut out = Vec::new();
+        repl.handle_command("/models", &mut out).unwrap();
+        server.join().unwrap();
+        let request = captured.lock().unwrap().clone();
+        assert!(request.starts_with("GET /v1/models HTTP/1.1\r\n"));
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains(&format!("Models from {endpoint}:")));
+        assert!(rendered.contains("* alpha"));
+        assert!(rendered.contains("q4_0"));
+        assert!(rendered.contains("1.0 MiB"));
+        assert!(rendered.contains("beta"));
     }
 
     #[test]

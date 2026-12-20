@@ -406,7 +406,9 @@ and can be passed to `--model` for `eval`, `chat`, `serve`, and `agent`.
 | `/clear`, `/reset` | Clear history (keeps system prompt) |
 | `/model` | Show active model name |
 | `/model <name>` | Switch local model (store id or path) or active model label in remote/nostr modes |
-| `/models` | List installed local models with the active one marked `*` |
+| `/models` | List local store models, or the configured remote server models in `remote` mode |
+| `/models <dir>` | List `.safetensors`/`.btq` model files in a folder (or show one file) |
+| `/models <http(s)://...>` | Query another OpenAI-compatible service's `GET /v1/models` |
 | `/system` | Show the current system prompt |
 | `/system <text>` | Replace the system prompt for the current conversation |
 | `/system reset` | Reset the system prompt to the built-in default |

@@ -70,7 +70,72 @@ fn format_timestamp(ts: Option<u64>) -> String {
     ts.map_or_else(|| "-".to_owned(), |value| value.to_string())
 }
 
+fn sort_model_rows(rows: &mut [crate::chat::ModelRow], sort: ModelSortArg) {
+    match sort {
+        ModelSortArg::Name | ModelSortArg::Modified => rows.sort_by(|a, b| a.id.cmp(&b.id)),
+        ModelSortArg::Size => {
+            rows.sort_by(|a, b| {
+                b.size_bytes
+                    .unwrap_or(0)
+                    .cmp(&a.size_bytes.unwrap_or(0))
+                    .then_with(|| a.id.cmp(&b.id))
+            });
+        }
+    }
+}
+
+fn run_list_external(args: &ModelListArgs) -> Option<Result<()>> {
+    if let Some(dir) = &args.dir {
+        return Some((|| {
+            let mut rows = if dir.is_dir() {
+                crate::chat::list_folder_models(dir)?
+            } else if dir.is_file() {
+                vec![crate::chat::ModelRow::from_file(dir)?]
+            } else {
+                bail!("model directory or file does not exist: {}", dir.display());
+            };
+            sort_model_rows(&mut rows, args.sort);
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            if rows.is_empty() {
+                println!(
+                    "No model files (.safetensors, .btq) found in {}",
+                    dir.display()
+                );
+                return Ok(());
+            }
+            println!("Models in {}:", dir.display());
+            crate::chat::write_model_table(&mut std::io::stdout().lock(), &rows, None)?;
+            Ok(())
+        })());
+    }
+    if let Some(service) = &args.service {
+        return Some((|| {
+            let api_key = std::env::var("BITOS_AI_API_KEY").ok();
+            let mut rows = crate::chat::fetch_remote_models(service, api_key.as_deref(), &[])?;
+            sort_model_rows(&mut rows, args.sort);
+            if args.json {
+                println!("{}", serde_json::to_string_pretty(&rows)?);
+                return Ok(());
+            }
+            if rows.is_empty() {
+                println!("Remote service {service} returned no models");
+                return Ok(());
+            }
+            println!("Models from {service}:");
+            crate::chat::write_model_table(&mut std::io::stdout().lock(), &rows, None)?;
+            Ok(())
+        })());
+    }
+    None
+}
+
 fn run_list(args: &ModelListArgs) -> Result<()> {
+    if let Some(result) = run_list_external(args) {
+        return result;
+    }
     let store = Store::resolve();
     let mut models = store
         .list_models()
