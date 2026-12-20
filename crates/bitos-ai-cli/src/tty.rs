@@ -3,14 +3,16 @@
 //! macOS tty line editing is byte-oriented: pressing Backspace while typing a
 //! multi-byte Thai/Lao character removes only the last UTF-8 byte and corrupts
 //! the line. This editor switches the terminal out of canonical mode while
-//! reading a line and handles Backspace by removing a whole Unicode scalar.
-//! Up/Down arrow keys browse previously submitted input lines.
+//! reading a line, edits by Unicode scalar, supports cursor movement/editing
+//! keys, and lets Up/Down arrows browse previously submitted input lines.
 
+use std::fmt;
 use std::io::{self, IsTerminal, Read, Write};
 
 #[cfg(unix)]
 use anyhow::Context;
 use anyhow::{Result, bail};
+use unicode_width::UnicodeWidthStr;
 
 /// Submitted input history with Up/Down browsing state.
 #[derive(Default)]
@@ -70,6 +72,132 @@ impl InputHistory {
     }
 }
 
+/// Editable single-line input buffer operating on Unicode scalars.
+#[derive(Default)]
+struct LineBuffer {
+    chars: Vec<char>,
+    cursor: usize,
+}
+
+impl LineBuffer {
+    fn from_str(text: &str) -> Self {
+        let chars: Vec<char> = text.chars().collect();
+        let cursor = chars.len();
+        Self { chars, cursor }
+    }
+
+    fn is_empty(&self) -> bool {
+        self.chars.is_empty()
+    }
+
+    fn len(&self) -> usize {
+        self.chars.len()
+    }
+
+    const fn cursor(&self) -> usize {
+        self.cursor
+    }
+
+    fn chars(&self) -> impl Iterator<Item = char> + '_ {
+        self.chars.iter().copied()
+    }
+
+    fn insert_char(&mut self, ch: char) {
+        self.chars.insert(self.cursor, ch);
+        self.cursor += 1;
+    }
+
+    fn insert_str(&mut self, text: &str) {
+        for ch in text.chars() {
+            self.insert_char(ch);
+        }
+    }
+
+    fn backspace(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor -= 1;
+        self.chars.remove(self.cursor);
+        true
+    }
+
+    fn delete(&mut self) -> bool {
+        if self.cursor >= self.chars.len() {
+            return false;
+        }
+        self.chars.remove(self.cursor);
+        true
+    }
+
+    fn clear(&mut self) {
+        self.chars.clear();
+        self.cursor = 0;
+    }
+
+    fn move_left(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        self.cursor -= 1;
+        true
+    }
+
+    fn move_right(&mut self) -> bool {
+        if self.cursor >= self.chars.len() {
+            return false;
+        }
+        self.cursor += 1;
+        true
+    }
+
+    fn move_home(&mut self) -> bool {
+        let moved = self.cursor != 0;
+        self.cursor = 0;
+        moved
+    }
+
+    fn move_end(&mut self) -> bool {
+        let moved = self.cursor != self.chars.len();
+        self.cursor = self.chars.len();
+        moved
+    }
+
+    fn kill_to_end(&mut self) -> bool {
+        if self.cursor >= self.chars.len() {
+            return false;
+        }
+        self.chars.truncate(self.cursor);
+        true
+    }
+
+    fn delete_word(&mut self) -> bool {
+        if self.cursor == 0 {
+            return false;
+        }
+        let mut start = self.cursor;
+        while start > 0 && self.chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        while start > 0 && !self.chars[start - 1].is_whitespace() {
+            start -= 1;
+        }
+        let removed = start != self.cursor;
+        self.chars.drain(start..self.cursor);
+        self.cursor = start;
+        removed
+    }
+}
+
+impl fmt::Display for LineBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        for ch in &self.chars {
+            write!(f, "{ch}")?;
+        }
+        Ok(())
+    }
+}
+
 /// Interactive line editor that owns no long-lived terminal state; raw mode is
 /// entered only while reading a line and restored before returning.
 pub struct LineEditor {
@@ -89,11 +217,11 @@ impl LineEditor {
         })
     }
 
-    /// Read one UTF-8 line, echoing typed characters and handling Backspace by
-    /// Unicode scalar. Returns `Ok(None)` on EOF or Ctrl-C.
+    /// Read one UTF-8 line, echoing typed characters and handling editing keys.
+    /// Returns `Ok(None)` on EOF or Ctrl-C.
     pub fn read_line<W: Write>(&mut self, writer: &mut W) -> Result<Option<Vec<u8>>> {
         let _raw = RawMode::enter()?;
-        let mut line = String::new();
+        let mut line = LineBuffer::default();
         let mut pending_utf8 = Vec::with_capacity(4);
         let mut stdin = io::stdin().lock();
         let mut byte = [0_u8; 1];
@@ -105,10 +233,7 @@ impl LineEditor {
                 return if line.is_empty() {
                     Ok(None)
                 } else {
-                    self.history.push(&line);
-                    let mut out = line.into_bytes();
-                    out.push(b'\n');
-                    Ok(Some(out))
+                    Ok(Some(self.finish_line(&line)))
                 };
             }
 
@@ -123,19 +248,13 @@ impl LineEditor {
                 b'\n' => {
                     writer.write_all(b"\n")?;
                     writer.flush()?;
-                    self.history.push(&line);
-                    let mut out = line.into_bytes();
-                    out.push(b'\n');
-                    return Ok(Some(out));
+                    return Ok(Some(self.finish_line(&line)));
                 }
                 b'\r' => {
                     self.skip_next_lf = true;
                     writer.write_all(b"\n")?;
                     writer.flush()?;
-                    self.history.push(&line);
-                    let mut out = line.into_bytes();
-                    out.push(b'\n');
-                    return Ok(Some(out));
+                    return Ok(Some(self.finish_line(&line)));
                 }
                 0x03 | 0x04 => {
                     // Ctrl-C / Ctrl-D: restore the terminal (via `_raw` drop) and exit.
@@ -143,8 +262,36 @@ impl LineEditor {
                     writer.flush()?;
                     return Ok(None);
                 }
+                0x01 => {
+                    // Ctrl-A: move to start of line.
+                    line.move_home();
+                    redraw_prompt(writer, &line)?;
+                }
+                0x02 => {
+                    // Ctrl-B: move left one character.
+                    line.move_left();
+                    redraw_prompt(writer, &line)?;
+                }
+                0x05 => {
+                    // Ctrl-E: move to end of line.
+                    line.move_end();
+                    redraw_prompt(writer, &line)?;
+                }
+                0x06 => {
+                    // Ctrl-F: move right one character.
+                    line.move_right();
+                    redraw_prompt(writer, &line)?;
+                }
                 0x08 | 0x7f => {
-                    if line.pop().is_some() {
+                    if line.backspace() {
+                        pending_utf8.clear();
+                        redraw_prompt(writer, &line)?;
+                    }
+                }
+                0x0b => {
+                    // Ctrl-K: delete from cursor to end of line.
+                    if line.kill_to_end() {
+                        pending_utf8.clear();
                         redraw_prompt(writer, &line)?;
                     }
                 }
@@ -154,64 +301,147 @@ impl LineEditor {
                     pending_utf8.clear();
                     redraw_prompt(writer, &line)?;
                 }
-                0x1b => match read_escape_key(&mut stdin)? {
-                    EscapeKey::Up => {
-                        if let Some(recalled) = self.history.previous(&line) {
-                            line = recalled;
-                            pending_utf8.clear();
-                            redraw_prompt(writer, &line)?;
-                        }
+                0x17 => {
+                    // Ctrl-W: delete the previous word.
+                    if line.delete_word() {
+                        pending_utf8.clear();
+                        redraw_prompt(writer, &line)?;
                     }
-                    EscapeKey::Down => {
-                        if let Some(recalled) = self.history.next() {
-                            line = recalled;
-                            pending_utf8.clear();
-                            redraw_prompt(writer, &line)?;
-                        }
-                    }
-                    EscapeKey::Other => {}
-                },
+                }
+                0x1b => {
+                    let key = read_escape_key(&mut stdin)?;
+                    self.handle_escape_key(key, &mut line, &mut pending_utf8, writer)?;
+                }
                 0x00..=0x1f => {}
                 b if b < 0x80 => {
                     pending_utf8.clear();
-                    line.push(char::from(b));
-                    writer.write_all(&[b])?;
-                    writer.flush()?;
+                    let at_end = line.cursor() == line.len();
+                    line.insert_char(char::from(b));
+                    if at_end {
+                        writer.write_all(&[b])?;
+                        writer.flush()?;
+                    } else {
+                        redraw_prompt(writer, &line)?;
+                    }
                 }
                 b => {
-                    pending_utf8.push(b);
-                    match std::str::from_utf8(&pending_utf8) {
-                        Ok(decoded) if !decoded.is_empty() => {
-                            line.push_str(decoded);
-                            writer.write_all(&pending_utf8)?;
-                            writer.flush()?;
-                            pending_utf8.clear();
-                        }
-                        Ok(_) => {}
-                        Err(err) if err.error_len().is_none() && pending_utf8.len() < 4 => {}
-                        Err(_) => pending_utf8.clear(),
-                    }
+                    handle_utf8_byte(b, &mut line, &mut pending_utf8, writer)?;
                 }
             }
         }
     }
+
+    fn handle_escape_key<W: Write>(
+        &mut self,
+        key: EscapeKey,
+        line: &mut LineBuffer,
+        pending_utf8: &mut Vec<u8>,
+        writer: &mut W,
+    ) -> io::Result<()> {
+        match key {
+            EscapeKey::Up => {
+                let current = line.to_string();
+                if let Some(recalled) = self.history.previous(&current) {
+                    *line = LineBuffer::from_str(&recalled);
+                    pending_utf8.clear();
+                    redraw_prompt(writer, line)?;
+                }
+            }
+            EscapeKey::Down => {
+                if let Some(recalled) = self.history.next() {
+                    *line = LineBuffer::from_str(&recalled);
+                    pending_utf8.clear();
+                    redraw_prompt(writer, line)?;
+                }
+            }
+            EscapeKey::Left => {
+                line.move_left();
+                redraw_prompt(writer, line)?;
+            }
+            EscapeKey::Right => {
+                line.move_right();
+                redraw_prompt(writer, line)?;
+            }
+            EscapeKey::Home => {
+                line.move_home();
+                redraw_prompt(writer, line)?;
+            }
+            EscapeKey::End => {
+                line.move_end();
+                redraw_prompt(writer, line)?;
+            }
+            EscapeKey::Delete => {
+                if line.delete() {
+                    pending_utf8.clear();
+                    redraw_prompt(writer, line)?;
+                }
+            }
+            EscapeKey::Other => {}
+        }
+        Ok(())
+    }
+
+    fn finish_line(&mut self, line: &LineBuffer) -> Vec<u8> {
+        let text = line.to_string();
+        self.history.push(&text);
+        let mut out = text.into_bytes();
+        out.push(b'\n');
+        out
+    }
 }
 
-fn redraw_prompt<W: Write>(writer: &mut W, line: &str) -> io::Result<()> {
-    write!(writer, "\r\x1b[K> {line}")?;
+fn handle_utf8_byte<W: Write>(
+    byte: u8,
+    line: &mut LineBuffer,
+    pending_utf8: &mut Vec<u8>,
+    writer: &mut W,
+) -> io::Result<()> {
+    pending_utf8.push(byte);
+    match std::str::from_utf8(pending_utf8) {
+        Ok(decoded) if !decoded.is_empty() => {
+            let at_end = line.cursor() == line.len();
+            line.insert_str(decoded);
+            if at_end {
+                writer.write_all(pending_utf8)?;
+                writer.flush()?;
+            } else {
+                redraw_prompt(writer, line)?;
+            }
+            pending_utf8.clear();
+        }
+        Ok(_) => {}
+        Err(err) if err.error_len().is_none() && pending_utf8.len() < 4 => {}
+        Err(_) => pending_utf8.clear(),
+    }
+    Ok(())
+}
+
+fn redraw_prompt<W: Write>(writer: &mut W, line: &LineBuffer) -> io::Result<()> {
+    let text = line.to_string();
+    write!(writer, "\r\x1b[K> {text}")?;
+    let suffix: String = line.chars().skip(line.cursor()).collect();
+    let suffix_width = UnicodeWidthStr::width(suffix.as_str());
+    if suffix_width > 0 {
+        write!(writer, "\x1b[{suffix_width}D")?;
+    }
     writer.flush()
 }
 
-/// Recognized arrow-key actions following ESC.
+/// Recognized editing actions following ESC.
+#[derive(Clone, Copy)]
 enum EscapeKey {
     Up,
     Down,
+    Left,
+    Right,
+    Home,
+    End,
+    Delete,
     Other,
 }
 
-/// Parse an ANSI escape sequence following ESC, mapping Up/Down arrows to
-/// history navigation and ignoring other sequences so their bytes do not leak
-/// into the message.
+/// Parse an ANSI escape sequence following ESC, mapping cursor/editing keys and
+/// ignoring other sequences so their bytes do not leak into the message.
 fn read_escape_key<R: Read>(reader: &mut R) -> io::Result<EscapeKey> {
     let mut byte = [0_u8; 1];
     if reader.read(&mut byte)? == 0 {
@@ -219,19 +449,30 @@ fn read_escape_key<R: Read>(reader: &mut R) -> io::Result<EscapeKey> {
     }
     match byte[0] {
         b'[' | b'O' => {
-            let mut has_params = false;
+            let mut params = Vec::new();
             loop {
                 if reader.read(&mut byte)? == 0 {
                     return Ok(EscapeKey::Other);
                 }
                 if (0x40..=0x7e).contains(&byte[0]) {
+                    let params = String::from_utf8_lossy(&params);
                     return Ok(match byte[0] {
-                        b'A' if !has_params => EscapeKey::Up,
-                        b'B' if !has_params => EscapeKey::Down,
+                        b'A' if params.is_empty() => EscapeKey::Up,
+                        b'B' if params.is_empty() => EscapeKey::Down,
+                        b'C' if params.is_empty() => EscapeKey::Right,
+                        b'D' if params.is_empty() => EscapeKey::Left,
+                        b'H' if params.is_empty() => EscapeKey::Home,
+                        b'F' if params.is_empty() => EscapeKey::End,
+                        b'~' => match params.as_ref() {
+                            "1" | "7" => EscapeKey::Home,
+                            "3" => EscapeKey::Delete,
+                            "4" | "8" => EscapeKey::End,
+                            _ => EscapeKey::Other,
+                        },
                         _ => EscapeKey::Other,
                     });
                 }
-                has_params = true;
+                params.push(byte[0]);
             }
         }
         _ => Ok(EscapeKey::Other),
@@ -301,7 +542,7 @@ impl RawMode {
 
 #[cfg(test)]
 mod tests {
-    use super::InputHistory;
+    use super::{InputHistory, LineBuffer};
 
     #[test]
     fn history_browses_previous_and_restores_draft() {
@@ -327,5 +568,41 @@ mod tests {
 
         assert_eq!(history.previous("").as_deref(), Some("same"));
         assert!(history.previous("same").is_none());
+    }
+
+    #[test]
+    fn line_buffer_edits_at_cursor_by_unicode_scalar() {
+        let mut line = LineBuffer::from_str("hello");
+        assert!(line.move_left());
+        assert!(line.move_left());
+        line.insert_char('X');
+        assert_eq!(line.to_string(), "helXlo");
+        assert_eq!(line.cursor(), 4);
+        assert!(line.backspace());
+        assert!(line.delete());
+        assert_eq!(line.to_string(), "helo");
+        assert!(line.move_home());
+        assert!(line.delete());
+        assert_eq!(line.to_string(), "elo");
+        assert!(line.move_end());
+        assert_eq!(line.cursor(), 3);
+    }
+
+    #[test]
+    fn line_buffer_kill_and_word_delete_handle_utf8() {
+        let mut line = LineBuffer::from_str("hello ສະບາຍດີ");
+        assert!(line.delete_word());
+        assert_eq!(line.to_string(), "hello ");
+        assert!(line.delete_word());
+        assert_eq!(line.to_string(), "");
+
+        let mut line = LineBuffer::from_str("alpha beta gamma");
+        assert!(line.move_home());
+        for _ in 0..5 {
+            assert!(line.move_right());
+        }
+        assert!(line.kill_to_end());
+        assert_eq!(line.to_string(), "alpha");
+        assert!(!line.kill_to_end());
     }
 }

@@ -403,12 +403,23 @@ and can be passed to `--model` for `eval`, `chat`, `serve`, and `agent`.
 | Command | Description |
 | :--- | :--- |
 | `/help` | Show available commands |
-| `/clear` | Clear history (keeps system prompt) |
+| `/clear`, `/reset` | Clear history (keeps system prompt) |
 | `/model` | Show active model name |
-| `/model <name>` | Switch active model name |
+| `/model <name>` | Switch local model (store id or path) or active model label in remote/nostr modes |
+| `/models` | List installed local models with the active one marked `*` |
+| `/system` | Show the current system prompt |
+| `/system <text>` | Replace the system prompt for the current conversation |
+| `/system reset` | Reset the system prompt to the built-in default |
+| `/retry` | Regenerate the last assistant reply from the last user message |
+| `/status` | Show mode, model, message counts, and system prompt |
 | `/save <path.md>` | Save transcript as Markdown |
 | `/save <path.json>` | Save transcript as JSON |
 | `/exit`, `/quit` | Exit chat |
+
+Interactive terminal editing keys: `↑`/`↓` browse submitted history, `←`/`→`
+move the cursor by Unicode scalar, `Home`/`End` (`Ctrl-A`/`Ctrl-E`) jump to
+line boundaries, `Backspace`/`Delete` remove characters, `Ctrl-W` deletes the
+previous word, `Ctrl-K` kills to end of line, and `Ctrl-U` clears the line.
 
 ### 5.3 Sampling flags
 

@@ -320,6 +320,7 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "tungstenite",
+ "unicode-width",
  "webpki-roots 0.26.11",
 ]
 

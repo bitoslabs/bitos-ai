@@ -2,12 +2,13 @@
 //!
 //! Supports streaming responses across local `TransformerLM` inference, remote
 //! OpenAI-compatible HTTP/SSE endpoints, and Nostr NIP-90 DVM relays, plus
-//! interactive slash commands (`/clear`, `/model`, `/models`, `/save`, `/help`, `/exit`).
+//! interactive slash commands (`/clear`, `/model`, `/models`, `/system`, `/retry`,
+//! `/status`, `/save`, `/help`, `/exit`).
 
 use std::fmt::Write as _;
 use std::io::{self, BufRead, BufReader, IsTerminal, Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -43,8 +44,8 @@ pub trait ChatBackend {
     fn mode_name(&self) -> &'static str;
     /// Active model identifier or path label.
     fn model_name(&self) -> &str;
-    /// Switch the active model identifier.
-    fn set_model(&mut self, model: String);
+    /// Switch the active model identifier or load a different local model.
+    fn set_model(&mut self, model: String) -> Result<()>;
     /// Stream an assistant reply for `messages`, invoking `on_chunk` for each UTF-8 delta.
     fn stream_reply(
         &mut self,
@@ -75,6 +76,7 @@ pub struct LocalChatBackend {
     model_name: String,
     model: Arc<dyn InferenceModel>,
     tokenizer: LoadedTokenizer,
+    tokenizer_path: Option<PathBuf>,
     sampling: SamplingConfig,
 }
 
@@ -101,6 +103,7 @@ impl LocalChatBackend {
             model_name: loaded.model_name,
             model,
             tokenizer: loaded.tokenizer,
+            tokenizer_path: args.tokenizer.clone(),
             sampling,
         })
     }
@@ -122,8 +125,20 @@ impl ChatBackend for LocalChatBackend {
         &self.model_name
     }
 
-    fn set_model(&mut self, model: String) {
-        self.model_name = model;
+    fn set_model(&mut self, model: String) -> Result<()> {
+        if model == self.model_name {
+            return Ok(());
+        }
+        let loaded = load_local_model(
+            Some(Path::new(&model)),
+            self.tokenizer_path.as_deref(),
+            "bitos-nano-local",
+        )
+        .with_context(|| format!("failed to switch model to `{model}`"))?;
+        self.model = loaded.inference_model();
+        self.tokenizer = loaded.tokenizer;
+        self.model_name = loaded.model_name;
+        Ok(())
     }
 
     fn stream_reply(
@@ -213,6 +228,7 @@ impl ChatBackend for LocalChatBackend {
 pub struct SpeculativeChatBackend {
     target: LoadedLocalModel,
     draft: LoadedLocalModel,
+    tokenizer_path: Option<PathBuf>,
     config: SpeculativeConfig,
     last_metrics: Option<SpeculativeMetrics>,
 }
@@ -243,7 +259,9 @@ impl SpeculativeChatBackend {
             temperature: args.temp,
             seed: 42,
         };
-        Self::new(target, draft, config)
+        let mut backend = Self::new(target, draft, config)?;
+        backend.tokenizer_path.clone_from(&args.tokenizer);
+        Ok(backend)
     }
 
     /// Build a speculative chat backend from loaded target/draft models and config.
@@ -289,6 +307,7 @@ impl SpeculativeChatBackend {
         Ok(Self {
             target,
             draft,
+            tokenizer_path: None,
             config,
             last_metrics: None,
         })
@@ -311,8 +330,37 @@ impl ChatBackend for SpeculativeChatBackend {
         &self.target.model_name
     }
 
-    fn set_model(&mut self, model: String) {
-        self.target.model_name = model;
+    fn set_model(&mut self, model: String) -> Result<()> {
+        if model == self.target.model_name {
+            return Ok(());
+        }
+        let loaded = load_local_model(
+            Some(Path::new(&model)),
+            self.tokenizer_path.as_deref(),
+            "bitos-nano-local",
+        )
+        .with_context(|| format!("failed to switch model to `{model}`"))?;
+        let target_vocab = loaded.model.config().vocab_size;
+        let tokenizer_vocab = loaded.tokenizer.vocab_size();
+        if target_vocab != tokenizer_vocab {
+            bail!(
+                "target model vocab_size {target_vocab} does not match tokenizer vocab_size {tokenizer_vocab}"
+            );
+        }
+        let draft_vocab = self.draft.model.config().vocab_size;
+        if draft_vocab != target_vocab {
+            bail!(
+                "draft model vocab_size {draft_vocab} does not match target/tokenizer vocab_size {target_vocab}"
+            );
+        }
+        if self.draft.tokenizer.vocab_size() != tokenizer_vocab {
+            bail!(
+                "draft tokenizer vocab_size {} does not match target tokenizer vocab_size {tokenizer_vocab}",
+                self.draft.tokenizer.vocab_size()
+            );
+        }
+        self.target = loaded;
+        Ok(())
     }
 
     fn stream_reply(
@@ -694,8 +742,9 @@ impl ChatBackend for RemoteChatBackend {
         &self.model_name
     }
 
-    fn set_model(&mut self, model: String) {
+    fn set_model(&mut self, model: String) -> Result<()> {
         self.model_name = model;
+        Ok(())
     }
 
     fn stream_reply(
@@ -843,8 +892,9 @@ impl<T: RelayTransport> ChatBackend for NostrChatBackend<T> {
         &self.model_name
     }
 
-    fn set_model(&mut self, model: String) {
+    fn set_model(&mut self, model: String) -> Result<()> {
         self.model_name = model;
+        Ok(())
     }
 
     fn stream_reply(
@@ -950,7 +1000,7 @@ impl<B: ChatBackend> ChatRepl<B> {
         )?;
         writeln!(
             writer,
-            "Commands: /clear | /model [name] | /models | /save <path> | /help | /exit"
+            "Commands: /help | /clear | /model | /models | /system | /retry | /status | /save | /exit"
         )?;
 
         loop {
@@ -991,17 +1041,8 @@ impl<B: ChatBackend> ChatRepl<B> {
             }
 
             self.messages.push(ChatMessage::user(trimmed));
-            let mut on_chunk = |delta: &str| -> Result<()> {
-                write!(writer, "{delta}")?;
-                writer.flush()?;
-                Ok(())
-            };
-
-            match self.backend.stream_reply(&self.messages, &mut on_chunk) {
-                Ok(reply) => {
-                    writeln!(writer)?;
-                    self.messages.push(ChatMessage::assistant(reply));
-                }
+            match self.generate_reply(writer) {
+                Ok(reply) => self.messages.push(ChatMessage::assistant(reply)),
                 Err(err) => {
                     self.messages.pop();
                     writeln!(writer, "\n[error] {err}")?;
@@ -1009,6 +1050,28 @@ impl<B: ChatBackend> ChatRepl<B> {
             }
         }
         Ok(())
+    }
+
+    fn generate_reply<W: Write>(&mut self, writer: &mut W) -> Result<String> {
+        let mut on_chunk = |delta: &str| -> Result<()> {
+            write!(writer, "{delta}")?;
+            writer.flush()?;
+            Ok(())
+        };
+        let reply = self.backend.stream_reply(&self.messages, &mut on_chunk)?;
+        writeln!(writer)?;
+        Ok(reply)
+    }
+
+    fn apply_system_prompt(&mut self) {
+        let prompt = self.system_prompt.clone();
+        if let Some(first) = self.messages.first_mut()
+            && first.role == ChatRole::System
+        {
+            first.content = prompt;
+            return;
+        }
+        self.messages.insert(0, ChatMessage::system(prompt));
     }
 
     /// Handle a slash command. Returns `Ok(true)` if the REPL should exit.
@@ -1022,7 +1085,7 @@ impl<B: ChatBackend> ChatRepl<B> {
                 writeln!(writer, "Goodbye.")?;
                 return Ok(true);
             }
-            "/clear" => {
+            "/clear" | "/reset" => {
                 self.messages.clear();
                 self.messages
                     .push(ChatMessage::system(self.system_prompt.clone()));
@@ -1032,12 +1095,53 @@ impl<B: ChatBackend> ChatRepl<B> {
                 if arg.is_empty() {
                     writeln!(writer, "Active model: {}", self.backend.model_name())?;
                 } else {
-                    self.backend.set_model(arg.to_owned());
-                    writeln!(writer, "Switched model to: {}", self.backend.model_name())?;
+                    match self.backend.set_model(arg.to_owned()) {
+                        Ok(()) => {
+                            writeln!(writer, "Switched model to: {}", self.backend.model_name())?;
+                        }
+                        Err(err) => writeln!(writer, "[error] {err}")?,
+                    }
                 }
             }
             "/models" => {
                 self.list_models(writer)?;
+            }
+            "/system" => {
+                if arg.is_empty() {
+                    writeln!(writer, "System prompt: {}", self.system_prompt)?;
+                } else if arg.eq_ignore_ascii_case("reset") {
+                    DEFAULT_SYSTEM_PROMPT.clone_into(&mut self.system_prompt);
+                    self.apply_system_prompt();
+                    writeln!(writer, "System prompt reset to default.")?;
+                } else {
+                    arg.clone_into(&mut self.system_prompt);
+                    self.apply_system_prompt();
+                    writeln!(writer, "System prompt updated.")?;
+                }
+            }
+            "/retry" => {
+                if self
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.role == ChatRole::Assistant)
+                {
+                    self.messages.pop();
+                }
+                if self
+                    .messages
+                    .last()
+                    .is_some_and(|m| m.role == ChatRole::User)
+                {
+                    match self.generate_reply(writer) {
+                        Ok(reply) => self.messages.push(ChatMessage::assistant(reply)),
+                        Err(err) => writeln!(writer, "\n[error] {err}")?,
+                    }
+                } else {
+                    writeln!(writer, "Nothing to retry. Send a message first.")?;
+                }
+            }
+            "/status" => {
+                self.print_status(writer)?;
             }
             "/save" => {
                 if arg.is_empty() {
@@ -1050,7 +1154,7 @@ impl<B: ChatBackend> ChatRepl<B> {
             "/help" => {
                 writeln!(
                     writer,
-                    "Available commands:\n  /clear         Clear conversation history\n  /model [name]  Show or switch active model\n  /models        List installed local models\n  /save <path>   Save transcript as Markdown (.md) or JSON (.json)\n  /exit          Exit chat"
+                    "Available commands:\n  /clear, /reset  Clear conversation history\n  /model [name]   Show or switch active model\n  /models         List installed local models\n  /system [text]  Show, set, or `reset` the system prompt\n  /retry          Regenerate the last assistant reply\n  /status         Show mode, model, and message counts\n  /save <path>    Save transcript as Markdown (.md) or JSON (.json)\n  /exit, /quit    Exit chat"
                 )?;
             }
             _ => {
@@ -1061,6 +1165,32 @@ impl<B: ChatBackend> ChatRepl<B> {
             }
         }
         Ok(false)
+    }
+
+    fn print_status<W: Write>(&self, writer: &mut W) -> io::Result<()> {
+        let (mut user, mut assistant, mut system, mut tool) = (0, 0, 0, 0);
+        for msg in &self.messages {
+            match msg.role {
+                ChatRole::User => user += 1,
+                ChatRole::Assistant => assistant += 1,
+                ChatRole::System => system += 1,
+                ChatRole::Tool => tool += 1,
+            }
+        }
+        writeln!(writer, "Chat status:")?;
+        writeln!(writer, "  Mode: {}", self.backend.mode_name())?;
+        writeln!(writer, "  Model: {}", self.backend.model_name())?;
+        writeln!(
+            writer,
+            "  Messages: {} ({} user, {} assistant, {} system, {} tool)",
+            self.messages.len(),
+            user,
+            assistant,
+            system,
+            tool
+        )?;
+        writeln!(writer, "  System prompt: {}", self.system_prompt)?;
+        Ok(())
     }
 
     fn list_models<W: Write>(&self, writer: &mut W) -> Result<()> {
@@ -1643,10 +1773,15 @@ mod tests {
         let backend = LocalChatBackend::from_args(&args).unwrap();
         let mut repl = ChatRepl::new(backend);
 
+        let dir = temp_test_dir("repl-switch");
+        let switch_path = dir.join("switch.safetensors");
+        write_test_model(&switch_path, &test_model_config(128), 3).unwrap();
+        let switch_label = switch_path.display().to_string();
+
         let save_md = std::env::temp_dir().join("bitos_chat_test.md");
         let save_json = std::env::temp_dir().join("bitos_chat_test.json");
         let script = format!(
-            "/model\n/model bitos-small-q4\nສະບາຍດີ สวัสดี Hello\n/save {}\n/save {}\n/clear\n/exit\n",
+            "/model\n/model {switch_label}\nສະບາຍດີ สวัสดี Hello\n/save {}\n/save {}\n/clear\n/exit\n",
             save_md.display(),
             save_json.display()
         );
@@ -1656,23 +1791,66 @@ mod tests {
         let rendered = String::from_utf8(out).unwrap();
 
         assert!(rendered.contains("Active model: bitos-nano-local"));
-        assert!(rendered.contains("Switched model to: bitos-small-q4"));
+        assert!(rendered.contains(&format!("Switched model to: {switch_label}")));
         assert!(rendered.contains("Conversation history cleared."));
         assert!(rendered.contains("Goodbye."));
         assert_eq!(repl.messages().len(), 1); // system prompt retained after /clear
 
         let md_text = std::fs::read_to_string(&save_md).unwrap();
         assert!(md_text.contains("ສະບາຍດີ สวัสดี Hello"));
-        assert!(md_text.contains("bitos-small-q4"));
+        assert!(md_text.contains(&switch_label));
 
         let json_text = std::fs::read_to_string(&save_json).unwrap();
         let parsed: serde_json::Value = serde_json::from_str(&json_text).unwrap();
         assert_eq!(parsed["mode"], "local");
-        assert_eq!(parsed["model"], "bitos-small-q4");
+        assert_eq!(parsed["model"], switch_label);
         assert_eq!(parsed["messages"].as_array().unwrap().len(), 3);
 
         let _ = std::fs::remove_file(save_md);
         let _ = std::fs::remove_file(save_json);
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
+    #[test]
+    fn repl_system_status_and_reset_commands() {
+        let backend = LocalChatBackend::from_args(&local_args(None, None, 4, 4)).unwrap();
+        let mut repl = ChatRepl::new(backend);
+        let mut out = Vec::new();
+
+        repl.handle_command("/system Be concise.", &mut out)
+            .unwrap();
+        assert_eq!(repl.messages()[0].content, "Be concise.");
+
+        repl.handle_command("/system", &mut out).unwrap();
+        repl.handle_command("/status", &mut out).unwrap();
+        repl.handle_command("/retry", &mut out).unwrap();
+        repl.handle_command("/system reset", &mut out).unwrap();
+        assert_eq!(repl.messages()[0].content, DEFAULT_SYSTEM_PROMPT);
+
+        repl.handle_command("/models", &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(rendered.contains("System prompt: Be concise."));
+        assert!(rendered.contains("Chat status:"));
+        assert!(rendered.contains("Mode: local"));
+        assert!(rendered.contains("Model: bitos-nano-local"));
+        assert!(rendered.contains("Messages: 1 (0 user, 0 assistant, 1 system, 0 tool)"));
+        assert!(rendered.contains("Nothing to retry. Send a message first."));
+        assert!(rendered.contains("System prompt reset to default."));
+    }
+
+    #[test]
+    fn repl_retry_regenerates_last_reply_and_reset_clears_history() {
+        let backend = LocalChatBackend::from_args(&local_args(None, None, 4, 4)).unwrap();
+        let mut repl = ChatRepl::new(backend);
+        let script = "Hello\n/retry\n/status\n/reset\n/exit\n";
+        let mut out = Vec::new();
+        repl.run_io(Cursor::new(script), &mut out).unwrap();
+        let rendered = String::from_utf8(out).unwrap();
+        assert!(!rendered.contains("Nothing to retry"));
+        assert!(!rendered.contains("Unknown command"));
+        assert!(rendered.contains("Messages: 3 (1 user, 1 assistant, 1 system, 0 tool)"));
+        assert!(rendered.contains("Conversation history cleared."));
+        assert_eq!(repl.messages().len(), 1);
     }
 
     #[test]

@@ -51,6 +51,7 @@ memmap2 = "0.9"
 sha2 = "0.10"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+unicode-width = "0.1"
 criterion = "0.5"
 
 [workspace.lints.rust]
