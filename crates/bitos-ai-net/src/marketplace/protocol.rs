@@ -39,6 +39,11 @@ fn expect_kind(event: &NostrEvent, expected: u16, label: &str) -> NetResult<()> 
             event.kind
         )));
     }
+    if !event.verify()? {
+        return Err(NetError::Marketplace(format!(
+            "{label} event has invalid ID or signature"
+        )));
+    }
     Ok(())
 }
 

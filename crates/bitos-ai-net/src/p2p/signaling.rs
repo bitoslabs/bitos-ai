@@ -243,6 +243,11 @@ pub fn parse_p2p_signal_event(event: &NostrEvent) -> NetResult<P2pSignal> {
             event.kind
         )));
     }
+    if !event.verify()? {
+        return Err(NetError::P2p(
+            "P2P signal event has invalid ID or signature".into(),
+        ));
+    }
 
     let content: P2pSignalContent = serde_json::from_str(&event.content)
         .map_err(|err| NetError::P2p(format!("invalid P2P signal content JSON: {err}")))?;

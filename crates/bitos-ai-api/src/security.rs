@@ -21,6 +21,7 @@ use axum::http::header::{
 use axum::http::{HeaderValue, Method, StatusCode};
 use axum::middleware::Next;
 use axum::response::{IntoResponse, Response};
+use bitos_ai_net::nostr::NostrEvent;
 use futures_util::StreamExt;
 use tokio::sync::Semaphore;
 
@@ -317,6 +318,25 @@ pub(crate) fn decode_base64(input: &str) -> ApiResult<Vec<u8>> {
     Ok(out)
 }
 
+/// Verify that a NIP-98 `u` tag URL uses `expected_path` exactly (not a suffix match).
+fn nip98_url_path_matches(candidate: &str, expected_path: &str) -> bool {
+    let Some((scheme, rest)) = candidate.split_once("://") else {
+        return false;
+    };
+    if !scheme.eq_ignore_ascii_case("http") && !scheme.eq_ignore_ascii_case("https") {
+        return false;
+    }
+    let without_fragment = rest.split('#').next().unwrap_or(rest);
+    let without_query = without_fragment
+        .split('?')
+        .next()
+        .unwrap_or(without_fragment);
+    let path = without_query
+        .find('/')
+        .map_or("/", |idx| &without_query[idx..]);
+    path == expected_path
+}
+
 /// Verify a NIP-98 `Authorization: Nostr <base64>` event against HTTP method and path.
 #[cfg(feature = "http")]
 fn verify_nip98_header(
@@ -325,53 +345,47 @@ fn verify_nip98_header(
     expected_path: &str,
 ) -> ApiResult<String> {
     let raw = decode_base64(b64_payload)?;
-    let event: serde_json::Value = serde_json::from_slice(&raw)
+    let event: NostrEvent = serde_json::from_slice(&raw)
         .map_err(|_| ApiError::Unauthorized("invalid NIP-98 event JSON".into()))?;
 
-    let kind = event
-        .get("kind")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| ApiError::Unauthorized("NIP-98 event missing kind".into()))?;
-    if kind != u64::from(KIND_NIP98_HTTP_AUTH) {
+    if event.kind != KIND_NIP98_HTTP_AUTH {
         return Err(ApiError::Unauthorized(format!(
-            "NIP-98 expected kind {KIND_NIP98_HTTP_AUTH}, got {kind}"
+            "NIP-98 expected kind {KIND_NIP98_HTTP_AUTH}, got {}",
+            event.kind
         )));
     }
 
-    let pubkey = event
-        .get("pubkey")
-        .and_then(serde_json::Value::as_str)
-        .filter(|s| s.len() == 64)
-        .ok_or_else(|| ApiError::Unauthorized("NIP-98 event missing valid pubkey".into()))?;
+    if event.pubkey.len() != 64 {
+        return Err(ApiError::Unauthorized(
+            "NIP-98 event missing valid pubkey".into(),
+        ));
+    }
 
-    let created_at = event
-        .get("created_at")
-        .and_then(serde_json::Value::as_u64)
-        .ok_or_else(|| ApiError::Unauthorized("NIP-98 event missing created_at".into()))?;
     let now = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map_or(0, |d| d.as_secs());
-    if now.abs_diff(created_at) > NIP98_MAX_AGE_SECS {
+    if now.abs_diff(event.created_at) > NIP98_MAX_AGE_SECS {
         return Err(ApiError::Unauthorized(
             "NIP-98 auth event timestamp expired".into(),
         ));
     }
 
-    let tags = event
-        .get("tags")
-        .and_then(serde_json::Value::as_array)
-        .ok_or_else(|| ApiError::Unauthorized("NIP-98 event missing tags".into()))?;
+    let valid = event
+        .verify()
+        .map_err(|_| ApiError::Unauthorized("invalid NIP-98 event ID or signature".into()))?;
+    if !valid {
+        return Err(ApiError::Unauthorized(
+            "invalid NIP-98 event ID or signature".into(),
+        ));
+    }
 
     let mut method_ok = false;
     let mut url_ok = false;
-    for tag in tags {
-        if let Some(arr) = tag.as_array()
-            && arr.len() >= 2
-            && let (Some(k), Some(v)) = (arr[0].as_str(), arr[1].as_str())
-        {
+    for tag in &event.tags {
+        if let (Some(k), Some(v)) = (tag.first(), tag.get(1)) {
             if k == "method" && v.eq_ignore_ascii_case(expected_method) {
                 method_ok = true;
-            } else if k == "u" && v.ends_with(expected_path) {
+            } else if k == "u" && nip98_url_path_matches(v, expected_path) {
                 url_ok = true;
             }
         }
@@ -383,7 +397,7 @@ fn verify_nip98_header(
         ));
     }
 
-    Ok(format!("nostr:{pubkey}"))
+    Ok(format!("nostr:{}", event.pubkey))
 }
 
 fn json_error_response(status: StatusCode, error_type: &str, message: String) -> Response {

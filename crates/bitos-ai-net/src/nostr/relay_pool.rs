@@ -293,11 +293,11 @@ impl<T: RelayTransport> RelayPool<T> {
             .count()
     }
 
-    /// Broadcast a signed NIP-01 event across the pool (verifying its canonical ID first).
+    /// Broadcast a signed NIP-01 event across the pool (verifying ID and signature first).
     pub fn publish(&self, event: NostrEvent) -> NetResult<()> {
-        if !event.verify_id()? {
+        if !event.verify()? {
             return Err(NetError::Nostr(
-                "refusing to publish event with invalid ID".into(),
+                "refusing to publish event with invalid ID or signature".into(),
             ));
         }
         self.transport.publish(event)
@@ -312,7 +312,7 @@ impl<T: RelayTransport> RelayPool<T> {
             .map_err(|_| NetError::Nostr("deduplicator lock poisoned".into()))?;
         let mut unique = Vec::new();
         for ev in events {
-            if guard.insert_if_new(&ev.id) {
+            if ev.verify().unwrap_or(false) && guard.insert_if_new(&ev.id) {
                 unique.push(ev);
             }
         }

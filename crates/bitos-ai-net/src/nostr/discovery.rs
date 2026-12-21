@@ -157,6 +157,11 @@ impl NodeCapability {
 
     /// Parse a [`NodeCapability`] from a `kind: 31990` Nostr event.
     pub fn from_event(event: &NostrEvent) -> NetResult<Self> {
+        if !event.verify()? {
+            return Err(NetError::Nostr(
+                "node capability event has invalid ID or signature".into(),
+            ));
+        }
         if event.kind != KIND_NODE_CAPABILITY {
             return Err(NetError::Nostr(format!(
                 "expected capability event kind {KIND_NODE_CAPABILITY}, got {}",

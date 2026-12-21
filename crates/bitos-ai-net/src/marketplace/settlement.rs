@@ -640,7 +640,7 @@ mod live_adapters {
                     response.kind
                 )));
             }
-            if !response.verify_id()? {
+            if !response.verify()? {
                 return Err(NetError::Marketplace(
                     "NWC response event id verification failed".into(),
                 ));

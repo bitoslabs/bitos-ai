@@ -14,6 +14,7 @@ nostr = [
     "dep:tokio",
     "dep:rustls",
     "dep:webpki-roots",
+    "dep:k256",
 ]
 nostr-ws = ["nostr", "dep:tungstenite"]
 nostr-payments = ["nostr"]
@@ -38,6 +39,7 @@ thiserror.workspace = true
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
+k256 = { version = "0.13.4", default-features = false, features = ["std", "schnorr"], optional = true }
 tokio = { workspace = true, optional = true }
 tungstenite = { version = "0.29", features = ["handshake", "rustls-tls-webpki-roots"], optional = true }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"], optional = true }

@@ -6,7 +6,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use crate::error::{NetError, NetResult};
-use crate::nostr::keys::{NostrKeypair, to_hex};
+use crate::nostr::keys::{NostrKeypair, to_hex, verify_event_signature};
 
 /// Standard NIP-01 Nostr event.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -71,6 +71,16 @@ impl NostrEvent {
             &self.content,
         )?;
         Ok(expected == self.id)
+    }
+
+    /// Verify the BIP340 Schnorr signature `sig` over `id` using `pubkey`.
+    pub fn verify_signature(&self) -> NetResult<bool> {
+        Ok(verify_event_signature(&self.pubkey, &self.id, &self.sig))
+    }
+
+    /// Verify both canonical event ID and BIP340 Schnorr signature.
+    pub fn verify(&self) -> NetResult<bool> {
+        Ok(self.verify_id()? && self.verify_signature()?)
     }
 
     /// Find the first tag value matching `tag_name` (e.g. `"e"`, `"p"`, `"i"`, `"status"`).
@@ -139,5 +149,40 @@ impl NostrFilter {
             }
         }
         true
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bip340_event_signature_verifies_and_rejects_tampering_or_wrong_key() {
+        let keys = NostrKeypair::generate_seeded(4242);
+        let other = NostrKeypair::generate_seeded(4243);
+        let event = NostrEvent::new_signed(
+            &keys,
+            1,
+            vec![vec!["p".to_owned(), other.pubkey_hex()]],
+            "hello nostr",
+        )
+        .unwrap();
+        assert!(event.verify_id().unwrap());
+        assert!(event.verify_signature().unwrap());
+        assert!(event.verify().unwrap());
+
+        let mut tampered_sig = event.clone();
+        tampered_sig.sig.replace_range(0..2, "00");
+        assert!(!tampered_sig.verify_signature().unwrap());
+        assert!(!tampered_sig.verify().unwrap());
+
+        let mut wrong_pubkey = event.clone();
+        wrong_pubkey.pubkey = other.pubkey_hex();
+        assert!(!wrong_pubkey.verify_id().unwrap());
+        assert!(!wrong_pubkey.verify().unwrap());
+
+        let mut forged = event.clone();
+        forged.id = "00".repeat(32);
+        assert!(!forged.verify().unwrap());
     }
 }

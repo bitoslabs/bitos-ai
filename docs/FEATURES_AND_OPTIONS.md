@@ -11,7 +11,7 @@ Developer reference for all **Cargo Feature Flags**, **CLI Commands & Options**,
 | `cpu` | `bitos-ai-backend` | Yes | Pure Rust CPU backend with `rayon` multi-threading |
 | `simd` | `bitos-ai-backend` | No | Hardware SIMD acceleration (ARM NEON / x86 AVX2) |
 | `metal` | `bitos-ai-backend` | No | Apple Silicon GPU backend (macOS Metal shaders) |
-| `cuda` | `bitos-ai-backend` | No | CUDA device backend (`CudaBackend`; deterministic host fallback when no driver) |
+| `cuda` | `bitos-ai-backend` | No | CUDA device backend (`CudaBackend`; real driver + cuBLAS + NVRTC kernels when available, deterministic host fallback otherwise) |
 | `wgpu` | `bitos-ai-backend` | No | Cross-platform GPU compute (`wgpu` + WGSL kernels: Metal / Vulkan / DX12) |
 | `candle` | `bitos-ai-backend` | No | Optional Candle optimized backend adapter (ADR-002) |
 | `burn` | `bitos-ai-backend` | No | Optional Burn optimized backend adapter (ADR-002) |

@@ -3,6 +3,7 @@
 use std::fmt;
 
 use bitos_ai_core::{NodeId, SeededRng};
+use k256::schnorr::{Signature as SchnorrSignature, SigningKey, VerifyingKey};
 use sha2::{Digest, Sha256};
 
 use crate::error::{NetError, NetResult};
@@ -160,6 +161,60 @@ pub fn from_hex_32(hex: &str) -> NetResult<[u8; 32]> {
     Ok(out)
 }
 
+fn from_hex_64(hex: &str) -> NetResult<[u8; 64]> {
+    if hex.len() != 128 {
+        return Err(NetError::Nostr(format!(
+            "expected 128 hex chars, got {}",
+            hex.len()
+        )));
+    }
+    let mut out = [0u8; 64];
+    for (i, slot) in out.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16)
+            .map_err(|err| NetError::Nostr(format!("invalid hex byte at {i}: {err}")))?;
+    }
+    Ok(out)
+}
+
+fn signing_key_from_secret(secret: &[u8; 32]) -> SigningKey {
+    if let Ok(key) = SigningKey::from_bytes(secret) {
+        return key;
+    }
+    let mut counter = 0u64;
+    loop {
+        let mut hasher = Sha256::new();
+        hasher.update(b"bitos-nostr-secp256k1-fallback-v1");
+        hasher.update(secret);
+        hasher.update(counter.to_le_bytes());
+        let digest = hasher.finalize();
+        if let Ok(key) = SigningKey::from_bytes(&digest) {
+            return key;
+        }
+        counter = counter.wrapping_add(1);
+    }
+}
+
+/// Verify a NIP-01 BIP340 Schnorr signature (`sig` hex) over an event ID (`id` hex) for `pubkey` hex.
+#[must_use]
+pub fn verify_event_signature(pubkey_hex: &str, event_id_hex: &str, sig_hex: &str) -> bool {
+    let Ok(pubkey_bytes) = from_hex_32(pubkey_hex) else {
+        return false;
+    };
+    let Ok(id_bytes) = from_hex_32(event_id_hex) else {
+        return false;
+    };
+    let Ok(sig_bytes) = from_hex_64(sig_hex) else {
+        return false;
+    };
+    let Ok(verifying_key) = VerifyingKey::from_bytes(&pubkey_bytes) else {
+        return false;
+    };
+    let Ok(signature) = SchnorrSignature::try_from(sig_bytes.as_slice()) else {
+        return false;
+    };
+    verifying_key.verify_raw(&id_bytes, &signature).is_ok()
+}
+
 /// Nostr identity keypair (`npub` / `nsec`).
 ///
 /// Rule #13: `Debug` implementation strictly redacts `secret_key` so private keys
@@ -180,13 +235,11 @@ impl fmt::Debug for NostrKeypair {
 }
 
 impl NostrKeypair {
-    /// Derive a keypair from a 32-byte secret key.
+    /// Derive a keypair from a 32-byte secret key (BIP340 x-only public key).
     #[must_use]
     pub fn from_secret_bytes(secret_key: [u8; 32]) -> Self {
-        let mut hasher = Sha256::new();
-        hasher.update(b"bitos-nostr-pub-v1");
-        hasher.update(secret_key);
-        let public_key: [u8; 32] = hasher.finalize().into();
+        let signing_key = signing_key_from_secret(&secret_key);
+        let public_key: [u8; 32] = signing_key.verifying_key().to_bytes().into();
         Self {
             secret_key,
             public_key,
@@ -243,22 +296,16 @@ impl NostrKeypair {
         encode_bech32("nsec", &self.secret_key)
     }
 
-    /// Compute a deterministic 64-byte signature over a 32-byte event ID hex string.
+    /// Compute a deterministic BIP340 Schnorr signature over a 32-byte event ID hex string.
     #[must_use]
     pub fn sign_event_id(&self, event_id_hex: &str) -> String {
-        let mut h1 = Sha256::new();
-        h1.update(self.secret_key);
-        h1.update(event_id_hex.as_bytes());
-        let p1: [u8; 32] = h1.finalize().into();
-
-        let mut h2 = Sha256::new();
-        h2.update(p1);
-        h2.update(self.public_key);
-        let p2: [u8; 32] = h2.finalize().into();
-
-        let mut sig = [0u8; 64];
-        sig[..32].copy_from_slice(&p1);
-        sig[32..].copy_from_slice(&p2);
-        to_hex(&sig)
+        let Ok(event_id) = from_hex_32(event_id_hex) else {
+            return "00".repeat(64);
+        };
+        let signing_key = signing_key_from_secret(&self.secret_key);
+        let Ok(signature) = signing_key.sign_raw(&event_id, &[0u8; 32]) else {
+            return "00".repeat(64);
+        };
+        to_hex(&signature.to_bytes())
     }
 }

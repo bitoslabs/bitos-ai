@@ -2,83 +2,38 @@
 //! [`bitos_ai_core::Backend`] (T-01.4 / ADR-002 / ADR-003).
 //!
 //! Both adapters preserve strict Hexagonal isolation (`bitos-ai-core` has zero external
-//! engine dependencies) and execute identically to [`crate::CpuBackend`] (and
-//! [`crate::MetalBackend`] when targeting Apple Metal).
+//! engine dependencies):
+//! - `CandleBackend` executes matrix multiplication with `candle-core` on CPU (and
+//!   delegates to [`crate::MetalBackend`] for `Device::Metal { index: 0 }` when built
+//!   with the `metal` feature on macOS).
+//! - `BurnBackend` executes matrix multiplication with Burn's `ndarray` backend on CPU
+//!   (and delegates to `MetalBackend` for `Device::Metal { index: 0 }` on macOS).
 
 use bitos_ai_core::{
-    Backend, BackendError, BackendResult, DType, Device, OpaqueDeviceStorage, Shape, Tensor,
-    TensorStorage,
+    Backend, BackendError, BackendResult, DType, Device, Shape, Tensor, TensorStorage,
 };
 
-#[cfg(feature = "cpu")]
-fn exec_host_matmul(lhs: &Tensor, rhs: &Tensor) -> BackendResult<Tensor> {
-    crate::matmul::cpu_matmul(lhs, rhs)
+fn unsupported_dtype(device: Device, dtype: DType) -> BackendError {
+    BackendError::UnsupportedDType { device, dtype }
 }
 
-#[cfg(not(feature = "cpu"))]
-fn exec_host_matmul(lhs: &Tensor, rhs: &Tensor) -> BackendResult<Tensor> {
-    lhs.matmul(rhs).map_err(|err| BackendError::InvalidShape {
-        reason: err.to_string(),
-    })
-}
-
-/// Shared adapter buffer wrapped inside [`OpaqueDeviceStorage`] for external-engine tensors.
-#[derive(Debug, Clone)]
-struct AdapterBuffer {
-    data: Vec<f32>,
-}
-
-fn materialize_f32(tensor: &Tensor) -> BackendResult<Tensor> {
-    if let TensorStorage::Device(dev) = tensor.storage()
-        && let Some(buf) = dev.downcast_ref::<AdapterBuffer>()
-    {
-        return Tensor::from_storage(
-            tensor.shape().clone(),
-            TensorStorage::from_f32_vec(buf.data.clone()),
-        )
-        .map_err(|err| BackendError::TransferFailed {
+fn ensure_cpu_f32(tensor: &Tensor, backend: Device, op: &'static str) -> BackendResult<()> {
+    if tensor.device() != Device::Cpu {
+        return Err(BackendError::TransferFailed {
             from: tensor.device(),
-            to: Device::Cpu,
-            reason: err.to_string(),
+            to: backend,
+            reason: format!("{op} requires CPU tensors"),
         });
     }
-    let vals = tensor
-        .to_vec_f32()
-        .map_err(|err| BackendError::TransferFailed {
-            from: tensor.device(),
-            to: Device::Cpu,
-            reason: err.to_string(),
-        })?;
-    Tensor::from_storage(tensor.shape().clone(), TensorStorage::from_f32_vec(vals)).map_err(|err| {
-        BackendError::TransferFailed {
-            from: tensor.device(),
-            to: Device::Cpu,
-            reason: err.to_string(),
-        }
-    })
+    if tensor.dtype() != DType::F32 {
+        return Err(unsupported_dtype(tensor.device(), tensor.dtype()));
+    }
+    Ok(())
 }
 
-fn wrap_adapter_tensor(
-    shape: Shape,
-    dtype: DType,
-    device: Device,
-    data: Vec<f32>,
-) -> BackendResult<Tensor> {
-    if device == Device::Cpu {
-        return Tensor::from_storage(shape, TensorStorage::from_f32_vec(data)).map_err(|err| {
-            BackendError::AllocationFailed {
-                device,
-                bytes: 0,
-                reason: err.to_string(),
-            }
-        });
-    }
-    let len = data.len();
-    let storage = OpaqueDeviceStorage::new(device, dtype, len, AdapterBuffer { data });
-    Tensor::from_storage(shape, TensorStorage::Device(storage)).map_err(|err| {
-        BackendError::AllocationFailed {
-            device,
-            bytes: len * dtype.size_in_bytes(),
+fn cpu_tensor_from_f32(shape: Shape, values: Vec<f32>) -> BackendResult<Tensor> {
+    Tensor::from_storage(shape, TensorStorage::from_f32_vec(values)).map_err(|err| {
+        BackendError::InvalidShape {
             reason: err.to_string(),
         }
     })
@@ -87,6 +42,33 @@ fn wrap_adapter_tensor(
 // ---------------------------------------------------------------------------
 // Candle Backend Adapter (--features candle)
 // ---------------------------------------------------------------------------
+
+#[cfg(feature = "candle")]
+fn candle_error(device: Device, op: &'static str, err: &candle_core::Error) -> BackendError {
+    BackendError::ExecutionFailed {
+        device,
+        op,
+        reason: err.to_string(),
+    }
+}
+
+#[cfg(feature = "candle")]
+fn tensor_to_candle(tensor: &Tensor) -> BackendResult<candle_core::Tensor> {
+    ensure_cpu_f32(tensor, Device::Cpu, "candle::matmul")?;
+    let values = tensor
+        .to_vec_f32()
+        .map_err(|err| BackendError::TransferFailed {
+            from: tensor.device(),
+            to: Device::Cpu,
+            reason: err.to_string(),
+        })?;
+    candle_core::Tensor::from_vec(
+        values,
+        candle_core::Shape::from(tensor.dims().to_vec()),
+        &candle_core::Device::Cpu,
+    )
+    .map_err(|err| candle_error(Device::Cpu, "candle::from_vec", &err))
+}
 
 /// Optional **Candle** compute backend adapter (`--features candle`, ADR-002).
 #[cfg(feature = "candle")]
@@ -158,10 +140,33 @@ impl Backend for CandleBackend {
         if let Some(metal) = &self.metal {
             return metal.allocate(shape, dtype);
         }
+        if dtype != DType::F32 {
+            return Err(unsupported_dtype(self.device, dtype));
+        }
         let numel = shape.numel().map_err(|err| BackendError::InvalidShape {
             reason: err.to_string(),
         })?;
-        wrap_adapter_tensor(shape.clone(), dtype, self.device, vec![0.0f32; numel])
+        let candle_tensor = candle_core::Tensor::zeros(
+            candle_core::Shape::from(shape.dims().to_vec()),
+            candle_core::DType::F32,
+            &candle_core::Device::Cpu,
+        )
+        .map_err(|err| candle_error(self.device, "candle::allocate", &err))?;
+        let values = candle_tensor
+            .flatten_all()
+            .and_then(|t| t.to_vec1::<f32>())
+            .map_err(|err| candle_error(self.device, "candle::allocate", &err))?;
+        if values.len() != numel {
+            return Err(BackendError::AllocationFailed {
+                device: self.device,
+                bytes: numel.saturating_mul(dtype.size_in_bytes()),
+                reason: format!(
+                    "candle produced {} values for {numel} elements",
+                    values.len()
+                ),
+            });
+        }
+        cpu_tensor_from_f32(shape.clone(), values)
     }
 
     fn matmul(&self, lhs: &Tensor, rhs: &Tensor) -> BackendResult<Tensor> {
@@ -169,9 +174,17 @@ impl Backend for CandleBackend {
         if let Some(metal) = &self.metal {
             return metal.matmul(lhs, rhs);
         }
-        let l = materialize_f32(lhs)?;
-        let r = materialize_f32(rhs)?;
-        exec_host_matmul(&l, &r)
+        let l = tensor_to_candle(lhs)?;
+        let r = tensor_to_candle(rhs)?;
+        let out = l
+            .broadcast_matmul(&r)
+            .map_err(|err| candle_error(self.device, "candle::matmul", &err))?;
+        let shape = Shape::from(out.dims().to_vec());
+        let values = out
+            .flatten_all()
+            .and_then(|t| t.to_vec1::<f32>())
+            .map_err(|err| candle_error(self.device, "candle::matmul", &err))?;
+        cpu_tensor_from_f32(shape, values)
     }
 
     fn copy_to_device(&self, tensor: &Tensor, target: Device) -> BackendResult<Tensor> {
@@ -179,18 +192,18 @@ impl Backend for CandleBackend {
         if let Some(metal) = &self.metal {
             return metal.copy_to_device(tensor, target);
         }
-        if target != self.device && target != Device::Cpu {
+        if target != Device::Cpu {
             return Err(BackendError::UnsupportedDevice(target));
         }
-        let host = materialize_f32(tensor)?;
-        let data = host
+        ensure_cpu_f32(tensor, target, "candle::copy_to_device")?;
+        let data = tensor
             .to_vec_f32()
             .map_err(|err| BackendError::TransferFailed {
                 from: tensor.device(),
                 to: target,
                 reason: err.to_string(),
             })?;
-        wrap_adapter_tensor(tensor.shape().clone(), tensor.dtype(), target, data)
+        cpu_tensor_from_f32(tensor.shape().clone(), data)
     }
 
     fn synchronize(&self) -> BackendResult<()> {
@@ -205,6 +218,191 @@ impl Backend for CandleBackend {
 // ---------------------------------------------------------------------------
 // Burn Backend Adapter (--features burn)
 // ---------------------------------------------------------------------------
+
+/// Burn NDArray CPU backend engine used by [`BurnBackend`].
+#[cfg(feature = "burn")]
+type BurnEngine = burn_ndarray::NdArray<f32>;
+
+/// Rank-dispatched Burn tensor wrapper (Burn's high-level `Tensor` encodes rank
+/// in a const generic, while [`bitos_ai_core::Backend`] operates on dynamic ranks).
+#[cfg(feature = "burn")]
+#[derive(Clone)]
+enum BurnTensor {
+    R1(burn_tensor::Tensor<BurnEngine, 1>),
+    R2(burn_tensor::Tensor<BurnEngine, 2>),
+    R3(burn_tensor::Tensor<BurnEngine, 3>),
+    R4(burn_tensor::Tensor<BurnEngine, 4>),
+    R5(burn_tensor::Tensor<BurnEngine, 5>),
+    R6(burn_tensor::Tensor<BurnEngine, 6>),
+    R7(burn_tensor::Tensor<BurnEngine, 7>),
+    R8(burn_tensor::Tensor<BurnEngine, 8>),
+}
+
+#[cfg(feature = "burn")]
+fn burn_error(device: Device, op: &'static str, reason: impl Into<String>) -> BackendError {
+    BackendError::ExecutionFailed {
+        device,
+        op,
+        reason: reason.into(),
+    }
+}
+
+#[cfg(feature = "burn")]
+impl BurnTensor {
+    fn device() -> burn_ndarray::NdArrayDevice {
+        burn_ndarray::NdArrayDevice::Cpu
+    }
+
+    fn from_f32_with_rank(data: Vec<f32>, shape: &[usize], rank: usize) -> BackendResult<Self> {
+        if shape.len() != rank {
+            return Err(BackendError::InvalidShape {
+                reason: format!(
+                    "burn shape rank {} does not match target rank {rank}",
+                    shape.len()
+                ),
+            });
+        }
+        let tensor_data = burn_tensor::TensorData::new(data, shape.to_vec());
+        let device = Self::device();
+        match rank {
+            1 => Ok(Self::R1(burn_tensor::Tensor::from_data(
+                tensor_data,
+                &device,
+            ))),
+            2 => Ok(Self::R2(burn_tensor::Tensor::from_data(
+                tensor_data,
+                &device,
+            ))),
+            3 => Ok(Self::R3(burn_tensor::Tensor::from_data(
+                tensor_data,
+                &device,
+            ))),
+            4 => Ok(Self::R4(burn_tensor::Tensor::from_data(
+                tensor_data,
+                &device,
+            ))),
+            5 => Ok(Self::R5(burn_tensor::Tensor::from_data(
+                tensor_data,
+                &device,
+            ))),
+            6 => Ok(Self::R6(burn_tensor::Tensor::from_data(
+                tensor_data,
+                &device,
+            ))),
+            7 => Ok(Self::R7(burn_tensor::Tensor::from_data(
+                tensor_data,
+                &device,
+            ))),
+            8 => Ok(Self::R8(burn_tensor::Tensor::from_data(
+                tensor_data,
+                &device,
+            ))),
+            other => Err(BackendError::InvalidShape {
+                reason: format!("burn adapter supports ranks 1..=8, got {other}"),
+            }),
+        }
+    }
+
+    fn zeros(shape: &[usize]) -> BackendResult<Self> {
+        let device = Self::device();
+        match shape.len() {
+            1 => Ok(Self::R1(burn_tensor::Tensor::zeros(
+                shape.to_vec(),
+                &device,
+            ))),
+            2 => Ok(Self::R2(burn_tensor::Tensor::zeros(
+                shape.to_vec(),
+                &device,
+            ))),
+            3 => Ok(Self::R3(burn_tensor::Tensor::zeros(
+                shape.to_vec(),
+                &device,
+            ))),
+            4 => Ok(Self::R4(burn_tensor::Tensor::zeros(
+                shape.to_vec(),
+                &device,
+            ))),
+            5 => Ok(Self::R5(burn_tensor::Tensor::zeros(
+                shape.to_vec(),
+                &device,
+            ))),
+            6 => Ok(Self::R6(burn_tensor::Tensor::zeros(
+                shape.to_vec(),
+                &device,
+            ))),
+            7 => Ok(Self::R7(burn_tensor::Tensor::zeros(
+                shape.to_vec(),
+                &device,
+            ))),
+            8 => Ok(Self::R8(burn_tensor::Tensor::zeros(
+                shape.to_vec(),
+                &device,
+            ))),
+            other => Err(BackendError::InvalidShape {
+                reason: format!("burn adapter supports ranks 1..=8, got {other}"),
+            }),
+        }
+    }
+
+    fn to_parts(&self) -> BackendResult<(Shape, Vec<f32>)> {
+        let (shape, data) = match self {
+            Self::R1(t) => (t.shape().dims, t.clone().into_data().into_vec::<f32>()),
+            Self::R2(t) => (t.shape().dims, t.clone().into_data().into_vec::<f32>()),
+            Self::R3(t) => (t.shape().dims, t.clone().into_data().into_vec::<f32>()),
+            Self::R4(t) => (t.shape().dims, t.clone().into_data().into_vec::<f32>()),
+            Self::R5(t) => (t.shape().dims, t.clone().into_data().into_vec::<f32>()),
+            Self::R6(t) => (t.shape().dims, t.clone().into_data().into_vec::<f32>()),
+            Self::R7(t) => (t.shape().dims, t.clone().into_data().into_vec::<f32>()),
+            Self::R8(t) => (t.shape().dims, t.clone().into_data().into_vec::<f32>()),
+        };
+        let data =
+            data.map_err(|err| burn_error(Device::Cpu, "burn::into_data", err.to_string()))?;
+        Ok((Shape::from(shape), data))
+    }
+
+    fn matmul(&self, rhs: &Self) -> BackendResult<Self> {
+        macro_rules! same_rank_matmul {
+            ($l:expr, $r:expr) => {
+                $l.clone().matmul($r.clone())
+            };
+        }
+        match (self, rhs) {
+            (Self::R1(l), Self::R1(r)) => Ok(Self::R1(same_rank_matmul!(l, r))),
+            (Self::R2(l), Self::R2(r)) => Ok(Self::R2(same_rank_matmul!(l, r))),
+            (Self::R3(l), Self::R3(r)) => Ok(Self::R3(same_rank_matmul!(l, r))),
+            (Self::R4(l), Self::R4(r)) => Ok(Self::R4(same_rank_matmul!(l, r))),
+            (Self::R5(l), Self::R5(r)) => Ok(Self::R5(same_rank_matmul!(l, r))),
+            (Self::R6(l), Self::R6(r)) => Ok(Self::R6(same_rank_matmul!(l, r))),
+            (Self::R7(l), Self::R7(r)) => Ok(Self::R7(same_rank_matmul!(l, r))),
+            (Self::R8(l), Self::R8(r)) => Ok(Self::R8(same_rank_matmul!(l, r))),
+            _ => Err(BackendError::InvalidShape {
+                reason: "burn matmul operands must have matching padded rank".into(),
+            }),
+        }
+    }
+}
+
+#[cfg(feature = "burn")]
+fn tensor_to_burn(tensor: &Tensor, target_rank: usize) -> BackendResult<BurnTensor> {
+    ensure_cpu_f32(tensor, Device::Cpu, "burn::matmul")?;
+    let values = tensor
+        .to_vec_f32()
+        .map_err(|err| BackendError::TransferFailed {
+            from: tensor.device(),
+            to: Device::Cpu,
+            reason: err.to_string(),
+        })?;
+    let mut shape = tensor.dims().to_vec();
+    if shape.len() > target_rank {
+        return Err(BackendError::InvalidShape {
+            reason: "burn matmul target rank smaller than operand rank".into(),
+        });
+    }
+    while shape.len() < target_rank {
+        shape.insert(0, 1);
+    }
+    BurnTensor::from_f32_with_rank(values, &shape, target_rank)
+}
 
 /// Optional **Burn** compute backend adapter (`--features burn`, ADR-002).
 #[cfg(feature = "burn")]
@@ -286,10 +484,12 @@ impl Backend for BurnBackend {
         if let Some(metal) = &self.metal {
             return metal.allocate(shape, dtype);
         }
-        let numel = shape.numel().map_err(|err| BackendError::InvalidShape {
-            reason: err.to_string(),
-        })?;
-        wrap_adapter_tensor(shape.clone(), dtype, self.device, vec![0.0f32; numel])
+        if dtype != DType::F32 {
+            return Err(unsupported_dtype(self.device, dtype));
+        }
+        let tensor = BurnTensor::zeros(shape.dims())?;
+        let (out_shape, values) = tensor.to_parts()?;
+        cpu_tensor_from_f32(out_shape, values)
     }
 
     fn matmul(&self, lhs: &Tensor, rhs: &Tensor) -> BackendResult<Tensor> {
@@ -297,9 +497,19 @@ impl Backend for BurnBackend {
         if let Some(metal) = &self.metal {
             return metal.matmul(lhs, rhs);
         }
-        let l = materialize_f32(lhs)?;
-        let r = materialize_f32(rhs)?;
-        exec_host_matmul(&l, &r)
+        if lhs.device() != Device::Cpu || rhs.device() != Device::Cpu {
+            return Err(BackendError::TransferFailed {
+                from: lhs.device(),
+                to: Device::Cpu,
+                reason: "burn matmul requires CPU tensors".into(),
+            });
+        }
+        let rank = lhs.rank().max(rhs.rank());
+        let l = tensor_to_burn(lhs, rank)?;
+        let r = tensor_to_burn(rhs, rank)?;
+        let out = l.matmul(&r)?;
+        let (shape, values) = out.to_parts()?;
+        cpu_tensor_from_f32(shape, values)
     }
 
     fn copy_to_device(&self, tensor: &Tensor, target: Device) -> BackendResult<Tensor> {
@@ -307,18 +517,18 @@ impl Backend for BurnBackend {
         if let Some(metal) = &self.metal {
             return metal.copy_to_device(tensor, target);
         }
-        if target != self.device && target != Device::Cpu {
+        if target != Device::Cpu {
             return Err(BackendError::UnsupportedDevice(target));
         }
-        let host = materialize_f32(tensor)?;
-        let data = host
+        ensure_cpu_f32(tensor, target, "burn::copy_to_device")?;
+        let data = tensor
             .to_vec_f32()
             .map_err(|err| BackendError::TransferFailed {
                 from: tensor.device(),
                 to: target,
                 reason: err.to_string(),
             })?;
-        wrap_adapter_tensor(tensor.shape().clone(), tensor.dtype(), target, data)
+        cpu_tensor_from_f32(tensor.shape().clone(), data)
     }
 
     fn synchronize(&self) -> BackendResult<()> {
@@ -360,6 +570,39 @@ mod tests {
         for i in 0..out_cpu.len() {
             assert!((out_cpu[i] - out_candle[i]).abs() < 1e-6);
             assert!((out_cpu[i] - out_burn[i]).abs() < 1e-6);
+        }
+
+        // Non-contiguous transposed view and batched broadcast with rank mismatch.
+        let base = Tensor::randn([4, 6], 303, DType::F32, Device::Cpu).unwrap();
+        let lhs_view = base.transpose(0, 1).unwrap();
+        let rhs = Tensor::randn([4, 3], 404, DType::F32, Device::Cpu).unwrap();
+        let expected = cpu.matmul(&lhs_view, &rhs).unwrap().to_vec_f32().unwrap();
+        let candle_view = candle
+            .matmul(&lhs_view, &rhs)
+            .unwrap()
+            .to_vec_f32()
+            .unwrap();
+        let burn_view = burn.matmul(&lhs_view, &rhs).unwrap().to_vec_f32().unwrap();
+        assert_eq!(expected.len(), candle_view.len());
+        assert_eq!(expected.len(), burn_view.len());
+        for i in 0..expected.len() {
+            assert!((expected[i] - candle_view[i]).abs() < 1e-5);
+            assert!((expected[i] - burn_view[i]).abs() < 1e-5);
+        }
+
+        let batched_lhs = Tensor::randn([2, 1, 2, 3], 505, DType::F32, Device::Cpu).unwrap();
+        let batched_rhs = Tensor::randn([3, 4], 606, DType::F32, Device::Cpu).unwrap();
+        let expected_batched = cpu.matmul(&batched_lhs, &batched_rhs).unwrap();
+        let candle_batched = candle.matmul(&batched_lhs, &batched_rhs).unwrap();
+        let burn_batched = burn.matmul(&batched_lhs, &batched_rhs).unwrap();
+        assert_eq!(expected_batched.dims(), candle_batched.dims());
+        assert_eq!(expected_batched.dims(), burn_batched.dims());
+        let exp = expected_batched.to_vec_f32().unwrap();
+        let can = candle_batched.to_vec_f32().unwrap();
+        let bur = burn_batched.to_vec_f32().unwrap();
+        for i in 0..exp.len() {
+            assert!((exp[i] - can[i]).abs() < 1e-5);
+            assert!((exp[i] - bur[i]).abs() < 1e-5);
         }
 
         // Allocation & synchronize parity across adapters

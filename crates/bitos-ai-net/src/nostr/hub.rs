@@ -153,6 +153,11 @@ impl HubArtifactManifest {
 
     /// Parse and validate a [`HubArtifactManifest`] from a `kind: 31995` Nostr event.
     pub fn from_event(event: &NostrEvent) -> NetResult<Self> {
+        if !event.verify()? {
+            return Err(NetError::Nostr(
+                "hub manifest event has invalid ID or signature".into(),
+            ));
+        }
         if event.kind != KIND_HUB_MANIFEST {
             return Err(NetError::Nostr(format!(
                 "expected Hub manifest kind {KIND_HUB_MANIFEST}, got {}",

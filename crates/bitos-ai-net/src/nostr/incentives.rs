@@ -83,7 +83,7 @@ pub fn mine_nip13_event(
 
 /// Verify that `event` has a valid canonical NIP-01 ID and satisfies NIP-13 `min_difficulty`.
 pub fn verify_nip13_pow(event: &NostrEvent, min_difficulty: u32) -> NetResult<bool> {
-    if !event.verify_id()? {
+    if !event.verify()? {
         return Ok(false);
     }
     if leading_zero_bits(&event.id) < min_difficulty {
@@ -144,9 +144,9 @@ impl ZapReceipt {
                 event.kind
             )));
         }
-        if !event.verify_id()? {
+        if !event.verify()? {
             return Err(NetError::Nostr(
-                "invalid NIP-57 zap receipt event ID".into(),
+                "invalid NIP-57 zap receipt event ID or signature".into(),
             ));
         }
         let recipient_pubkey = event
@@ -242,8 +242,10 @@ impl CashuNutzap {
                 event.kind
             )));
         }
-        if !event.verify_id()? {
-            return Err(NetError::Nostr("invalid NIP-61 nutzap event ID".into()));
+        if !event.verify()? {
+            return Err(NetError::Nostr(
+                "invalid NIP-61 nutzap event ID or signature".into(),
+            ));
         }
         let mint_url = event
             .first_tag_value("u")

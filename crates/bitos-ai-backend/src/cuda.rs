@@ -1,18 +1,183 @@
 //! NVIDIA CUDA compute backend (`--features cuda`, T-02.8).
 //!
-//! Uses deterministic host-backed device buffers when no CUDA driver is present
-//! (matching the Candle/Burn adapter pattern) so the backend API and tensor core
-//! test suite work on any build host; buffers carry `Device::Cuda { index }` identity.
+//! Uses the real CUDA driver, cuBLAS SGEMM, and NVRTC-compiled softmax/RMSNorm kernels when
+//! a CUDA runtime is available. When no CUDA driver/library can be loaded (or kernel
+//! compilation fails), falls back deterministically to host-backed device buffers carrying
+//! `Device::Cuda { index }` identity so the backend API and tensor tests work on any host.
+
+use std::sync::Arc;
 
 use bitos_ai_core::{
-    Backend, BackendError, BackendResult, DType, Device, OpaqueDeviceStorage, Shape, Tensor,
-    TensorStorage,
+    Backend, BackendError, BackendResult, DType, Device, OpaqueDeviceStorage, Shape, Strides,
+    Tensor, TensorStorage,
+};
+use cudarc::cublas::sys::cublasOperation_t;
+use cudarc::cublas::{CudaBlas, Gemm, GemmConfig};
+use cudarc::driver::{
+    CudaContext, CudaFunction, CudaSlice, CudaStream, LaunchConfig, PushKernelArg,
 };
 
-/// Host-backed CUDA device buffer wrapped inside [`OpaqueDeviceStorage`].
+const CUDA_KERNEL_SOURCE: &str = r#"
+extern "C" __global__ void bitos_softmax_f32(
+    const float* input,
+    float* output,
+    int rows,
+    int cols
+) {
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) { return; }
+    const float* src = input + (long long)row * cols;
+    float* dst = output + (long long)row * cols;
+    float max_val = -INFINITY;
+    for (int c = 0; c < cols; ++c) {
+        max_val = fmaxf(max_val, src[c]);
+    }
+    float sum = 0.0f;
+    for (int c = 0; c < cols; ++c) {
+        float e = expf(src[c] - max_val);
+        dst[c] = e;
+        sum += e;
+    }
+    float inv = 1.0f / sum;
+    for (int c = 0; c < cols; ++c) {
+        dst[c] *= inv;
+    }
+}
+
+extern "C" __global__ void bitos_rmsnorm_f32(
+    const float* input,
+    const float* weight,
+    float* output,
+    int rows,
+    int cols,
+    float eps
+) {
+    int row = blockIdx.x * blockDim.x + threadIdx.x;
+    if (row >= rows) { return; }
+    const float* src = input + (long long)row * cols;
+    float* dst = output + (long long)row * cols;
+    float sum_sq = 0.0f;
+    for (int c = 0; c < cols; ++c) {
+        sum_sq += src[c] * src[c];
+    }
+    float inv_rms = rsqrtf(sum_sq / (float)cols + eps);
+    for (int c = 0; c < cols; ++c) {
+        dst[c] = src[c] * inv_rms * weight[c];
+    }
+}
+"#;
+
+/// Shape/broadcast plan for CUDA matmul, independent of the operand device.
+struct CudaMatMulPlan {
+    out_shape: Shape,
+    m: usize,
+    k: usize,
+    n: usize,
+    batch_shape: Shape,
+    batch_count: usize,
+    lhs_batch_strides: Strides,
+    rhs_batch_strides: Strides,
+}
+
+impl CudaMatMulPlan {
+    fn build(lhs: &Tensor, rhs: &Tensor) -> BackendResult<Self> {
+        let lhs_dims = lhs.dims();
+        let rhs_dims = rhs.dims();
+        if lhs_dims.len() < 2 || rhs_dims.len() < 2 {
+            return Err(BackendError::InvalidShape {
+                reason: format!(
+                    "cuda::matmul requires ranks >= 2, got {lhs_dims:?} and {rhs_dims:?}"
+                ),
+            });
+        }
+        let m = lhs_dims[lhs_dims.len() - 2];
+        let k = lhs_dims[lhs_dims.len() - 1];
+        let r_k = rhs_dims[rhs_dims.len() - 2];
+        let n = rhs_dims[rhs_dims.len() - 1];
+        if k != r_k {
+            return Err(BackendError::InvalidShape {
+                reason: format!("cuda::matmul inner dim mismatch: {k} != {r_k}"),
+            });
+        }
+        let lhs_batch_shape = Shape::from(&lhs_dims[..lhs_dims.len() - 2]);
+        let rhs_batch_shape = Shape::from(&rhs_dims[..rhs_dims.len() - 2]);
+        let batch_shape = lhs_batch_shape
+            .broadcast_with(&rhs_batch_shape)
+            .map_err(|err| BackendError::InvalidShape {
+                reason: err.to_string(),
+            })?;
+        let lhs_unit =
+            lhs_batch_shape
+                .contiguous_strides()
+                .map_err(|err| BackendError::InvalidShape {
+                    reason: err.to_string(),
+                })?;
+        let rhs_unit =
+            rhs_batch_shape
+                .contiguous_strides()
+                .map_err(|err| BackendError::InvalidShape {
+                    reason: err.to_string(),
+                })?;
+        let lhs_batch_strides = lhs_unit
+            .broadcast_to(&lhs_batch_shape, &batch_shape)
+            .map_err(|err| BackendError::InvalidShape {
+                reason: err.to_string(),
+            })?;
+        let rhs_batch_strides = rhs_unit
+            .broadcast_to(&rhs_batch_shape, &batch_shape)
+            .map_err(|err| BackendError::InvalidShape {
+                reason: err.to_string(),
+            })?;
+        let batch_count = batch_shape
+            .numel()
+            .map_err(|err| BackendError::InvalidShape {
+                reason: err.to_string(),
+            })?;
+        let mut out_dims = batch_shape.dims().to_vec();
+        out_dims.push(m);
+        out_dims.push(n);
+        let out_shape = Shape::new(out_dims);
+        Ok(Self {
+            out_shape,
+            m,
+            k,
+            n,
+            batch_shape,
+            batch_count,
+            lhs_batch_strides,
+            rhs_batch_strides,
+        })
+    }
+
+    fn batch_offsets(&self, mut linear_batch: usize) -> (usize, usize) {
+        let dims = self.batch_shape.dims();
+        let lhs_s = self.lhs_batch_strides.as_slice();
+        let rhs_s = self.rhs_batch_strides.as_slice();
+        let mut lhs_b = 0usize;
+        let mut rhs_b = 0usize;
+        for axis in (0..dims.len()).rev() {
+            let dim = dims[axis];
+            if dim > 0 {
+                let coord = linear_batch % dim;
+                linear_batch /= dim;
+                lhs_b += coord * lhs_s[axis];
+                rhs_b += coord * rhs_s[axis];
+            }
+        }
+        (lhs_b, rhs_b)
+    }
+}
+
+/// CUDA device buffer (real device slice or deterministic host fallback).
+enum CudaBuffer {
+    Host(Vec<f32>),
+    Device(CudaSlice<f32>),
+}
+
 #[derive(Debug, Clone)]
-struct CudaBuffer {
-    data: Vec<f32>,
+struct CudaKernels {
+    softmax: CudaFunction,
+    rmsnorm: CudaFunction,
 }
 
 /// Validate shape/data length, wrap `data`, and return a CUDA-device tensor.
@@ -35,7 +200,39 @@ fn wrap_cuda_tensor(
             ),
         });
     }
-    let storage = OpaqueDeviceStorage::new(device, dtype, numel, CudaBuffer { data });
+    wrap_cuda_buffer(device, shape, dtype, CudaBuffer::Host(data), numel)
+}
+
+fn wrap_cuda_slice(
+    device: Device,
+    shape: Shape,
+    dtype: DType,
+    slice: CudaSlice<f32>,
+) -> BackendResult<Tensor> {
+    let numel = shape.numel().map_err(|err| BackendError::InvalidShape {
+        reason: err.to_string(),
+    })?;
+    if slice.len() != numel {
+        return Err(BackendError::AllocationFailed {
+            device,
+            bytes: numel.saturating_mul(dtype.size_in_bytes()),
+            reason: format!(
+                "CUDA device slice length {} does not match tensor numel {numel}",
+                slice.len()
+            ),
+        });
+    }
+    wrap_cuda_buffer(device, shape, dtype, CudaBuffer::Device(slice), numel)
+}
+
+fn wrap_cuda_buffer(
+    device: Device,
+    shape: Shape,
+    dtype: DType,
+    buffer: CudaBuffer,
+    numel: usize,
+) -> BackendResult<Tensor> {
+    let storage = OpaqueDeviceStorage::new(device, dtype, numel, buffer);
     Tensor::from_storage(shape, TensorStorage::Device(storage)).map_err(|err| {
         BackendError::AllocationFailed {
             device,
@@ -49,24 +246,9 @@ fn wrap_cuda_tensor(
 /// honoring view strides/offset.
 fn gather_cuda_contiguous(tensor: &Tensor, data: &[f32]) -> BackendResult<Vec<f32>> {
     let len = tensor.numel();
-    if tensor.is_contiguous() {
-        let start = tensor.offset();
-        let end = start
-            .checked_add(len)
-            .ok_or_else(|| BackendError::InvalidShape {
-                reason: "CUDA tensor storage range overflow".into(),
-            })?;
-        let Some(slice) = data.get(start..end) else {
-            let have = data.len();
-            return Err(BackendError::TransferFailed {
-                from: tensor.device(),
-                to: Device::Cpu,
-                reason: format!("CUDA buffer too small: need {end} elements, have {have}"),
-            });
-        };
-        return Ok(slice.to_vec());
+    if tensor.is_contiguous() && tensor.offset() == 0 && data.len() == len {
+        return Ok(data.to_vec());
     }
-
     let rank = tensor.rank();
     let dims = tensor.dims();
     let strides = tensor.strides().as_slice();
@@ -106,7 +288,7 @@ fn gather_cuda_contiguous(tensor: &Tensor, data: &[f32]) -> BackendResult<Vec<f3
     Ok(out)
 }
 
-/// Materialize tensor values as a flat `Vec<f32>` from CPU or CUDA host-fallback storage.
+/// Materialize tensor values as a flat `Vec<f32>` from CPU or CUDA storage.
 fn materialize_f32(tensor: &Tensor) -> BackendResult<Vec<f32>> {
     if tensor.dtype() != DType::F32 {
         return Err(BackendError::UnsupportedDType {
@@ -120,10 +302,18 @@ fn materialize_f32(tensor: &Tensor) -> BackendResult<Vec<f32>> {
                 return Err(BackendError::TransferFailed {
                     from: tensor.device(),
                     to: Device::Cpu,
-                    reason: "tensor storage is not a CUDA host-fallback buffer".into(),
+                    reason: "tensor storage is not a CUDA buffer".into(),
                 });
             };
-            gather_cuda_contiguous(tensor, &buf.data)
+            match buf {
+                CudaBuffer::Host(data) => gather_cuda_contiguous(tensor, data),
+                CudaBuffer::Device(slice) => {
+                    let base = slice.stream().clone_dtoh(slice).map_err(|err| {
+                        cuda_driver_error(tensor.device(), "cuda::copy_dtoh", err)
+                    })?;
+                    gather_cuda_contiguous(tensor, &base)
+                }
+            }
         }
         _ => tensor
             .to_vec_f32()
@@ -158,15 +348,105 @@ fn is_foreign_device_tensor(tensor: &Tensor) -> bool {
     }
 }
 
+fn cuda_driver_error(
+    device: Device,
+    op: &'static str,
+    err: impl std::fmt::Display,
+) -> BackendError {
+    BackendError::ExecutionFailed {
+        device,
+        op,
+        reason: err.to_string(),
+    }
+}
+
+fn cuda_library_candidates(base: &str) -> Vec<String> {
+    let prefix = if cfg!(target_os = "windows") {
+        ""
+    } else {
+        "lib"
+    };
+    let suffix = if cfg!(target_os = "windows") {
+        ".dll"
+    } else if cfg!(target_os = "macos") {
+        ".dylib"
+    } else {
+        ".so"
+    };
+    let ptr = if cfg!(target_pointer_width = "64") {
+        "64"
+    } else {
+        "32"
+    };
+    let mut names = vec![
+        format!("{prefix}{base}{suffix}"),
+        format!("{prefix}{base}{ptr}{suffix}"),
+        format!("{prefix}{base}{ptr}_12{suffix}"),
+        format!("{prefix}{base}{ptr}_12_4{suffix}"),
+        format!("{prefix}{base}{ptr}_12_4_0{suffix}"),
+        format!("{prefix}{base}{ptr}_120_4{suffix}"),
+        format!("{prefix}{base}{ptr}_120_0{suffix}"),
+        format!("{prefix}{base}{suffix}.13"),
+        format!("{prefix}{base}{suffix}.12"),
+        format!("{prefix}{base}{suffix}.12.4"),
+        format!("{prefix}{base}{suffix}.11"),
+        format!("{prefix}{base}{suffix}.10"),
+        format!("{prefix}{base}{suffix}.9"),
+        format!("{prefix}{base}{suffix}.1"),
+    ];
+    if cfg!(target_os = "windows") && base == "cuda" {
+        names.push("nvcuda.dll".to_owned());
+    }
+    names
+}
+
+fn library_is_loadable(names: &[String]) -> bool {
+    names.iter().any(|name| {
+        // SAFETY: probing a dynamically loaded shared library only; any loaded handle is
+        // dropped immediately and no symbols are resolved from it.
+        #[allow(unsafe_code)]
+        let loaded = unsafe { libloading::Library::new(name) }.is_ok();
+        loaded
+    })
+}
+
+fn cuda_runtime_available() -> bool {
+    ["cuda", "cublas", "nvrtc"].iter().all(|base| {
+        let names = cuda_library_candidates(base);
+        library_is_loadable(&names)
+    })
+}
+
+fn compile_cuda_kernels(ctx: &Arc<CudaContext>) -> Result<CudaKernels, String> {
+    let ptx = cudarc::nvrtc::compile_ptx(CUDA_KERNEL_SOURCE).map_err(|err| err.to_string())?;
+    let module = ctx.load_module(ptx).map_err(|err| err.to_string())?;
+    let softmax = module
+        .load_function("bitos_softmax_f32")
+        .map_err(|err| err.to_string())?;
+    let rmsnorm = module
+        .load_function("bitos_rmsnorm_f32")
+        .map_err(|err| err.to_string())?;
+    Ok(CudaKernels { softmax, rmsnorm })
+}
+
+fn cuda_dim_i32(device: Device, op: &'static str, value: usize) -> BackendResult<i32> {
+    i32::try_from(value).map_err(|_| BackendError::InvalidShape {
+        reason: format!("{op} dimension {value} exceeds CUDA i32 limit on {device}"),
+    })
+}
+
 /// NVIDIA CUDA compute backend (`--features cuda`).
 ///
-/// Uses deterministic host-backed device buffers when no CUDA driver is present
-/// (matching the Candle/Burn adapter pattern) so the backend API and tensor core
-/// test suite work on any build host; buffers carry `Device::Cuda { index }` identity.
+/// Uses cuBLAS/NVRTC kernels when a CUDA driver is present; otherwise uses deterministic
+/// host-backed device buffers so the backend remains usable on hosts without a GPU.
 #[derive(Debug, Clone)]
 pub struct CudaBackend {
     index: usize,
     device_name: String,
+    ctx: Option<Arc<CudaContext>>,
+    stream: Option<Arc<CudaStream>>,
+    blas: Option<Arc<CudaBlas>>,
+    kernels: Option<CudaKernels>,
 }
 
 impl CudaBackend {
@@ -177,10 +457,32 @@ impl CudaBackend {
 
     /// Initialize CUDA backend bound to an explicit device `index` (`Device::Cuda { index }`).
     pub fn with_device_index(index: usize) -> BackendResult<Self> {
-        Ok(Self {
+        let mut backend = Self {
             index,
             device_name: format!("CUDA Device {index} (host fallback)"),
-        })
+            ctx: None,
+            stream: None,
+            blas: None,
+            kernels: None,
+        };
+        if cuda_runtime_available()
+            && let Ok(ctx) = CudaContext::new(index)
+        {
+            let stream = ctx.default_stream();
+            let name = ctx
+                .name()
+                .unwrap_or_else(|_| format!("CUDA Device {index}"));
+            if let Ok(kernels) = compile_cuda_kernels(&ctx)
+                && let Ok(blas) = CudaBlas::new(stream.clone())
+            {
+                backend.device_name = name;
+                backend.ctx = Some(ctx);
+                backend.stream = Some(stream);
+                backend.blas = Some(Arc::new(blas));
+                backend.kernels = Some(kernels);
+            }
+        }
+        Ok(backend)
     }
 
     /// Human-readable device name (non-empty).
@@ -190,10 +492,110 @@ impl CudaBackend {
     }
 
     /// Whether tensor operations are executed through the deterministic host fallback
-    /// (true on builds/hosts without a CUDA driver/kernel runtime).
+    /// (true when no CUDA driver/runtime could be initialized).
     #[must_use]
     pub const fn uses_host_fallback(&self) -> bool {
-        true
+        self.ctx.is_none()
+    }
+
+    fn runtime(&self) -> Option<(&Arc<CudaStream>, &Arc<CudaBlas>, &CudaKernels)> {
+        Some((
+            self.stream.as_ref()?,
+            self.blas.as_ref()?,
+            self.kernels.as_ref()?,
+        ))
+    }
+
+    fn launch_softmax_kernel(
+        &self,
+        input: &Tensor,
+        values: &[f32],
+        rows: usize,
+        cols: usize,
+    ) -> BackendResult<Tensor> {
+        let Some((stream, _, kernels)) = self.runtime() else {
+            return Err(BackendError::ExecutionFailed {
+                device: self.device(),
+                op: "cuda::softmax",
+                reason: "CUDA runtime not initialized".into(),
+            });
+        };
+        let input_dev = stream
+            .clone_htod(values)
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::softmax_htod", err))?;
+        let mut out_dev = stream
+            .alloc_zeros::<f32>(values.len())
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::softmax_alloc", err))?;
+        let rows_i = cuda_dim_i32(self.device(), "cuda::softmax", rows)?;
+        let cols_i = cuda_dim_i32(self.device(), "cuda::softmax", cols)?;
+        let cfg = LaunchConfig {
+            grid_dim: ((rows as u32).div_ceil(64).max(1), 1, 1),
+            block_dim: (64, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&kernels.softmax);
+        launch.arg(&input_dev);
+        launch.arg(&mut out_dev);
+        launch.arg(&rows_i);
+        launch.arg(&cols_i);
+        // SAFETY: the loaded NVRTC kernel expects `(const float*, float*, int, int)`;
+        // `input_dev`/`out_dev` are valid CUDA slices with matching `rows * cols` elements,
+        // and scalar ints are live for the duration of the launch call.
+        #[allow(unsafe_code)]
+        let launch_result = unsafe { launch.launch(cfg) };
+        launch_result
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::softmax_launch", err))?;
+        wrap_cuda_slice(self.device(), input.shape().clone(), DType::F32, out_dev)
+    }
+
+    fn launch_rmsnorm_kernel(
+        &self,
+        input: &Tensor,
+        weight: &Tensor,
+        eps: f32,
+        rows: usize,
+        cols: usize,
+    ) -> BackendResult<Tensor> {
+        let Some((stream, _, kernels)) = self.runtime() else {
+            return Err(BackendError::ExecutionFailed {
+                device: self.device(),
+                op: "cuda::rmsnorm",
+                reason: "CUDA runtime not initialized".into(),
+            });
+        };
+        let in_values = materialize_f32(input)?;
+        let w_values = materialize_f32(weight)?;
+        let input_dev = stream
+            .clone_htod(&in_values)
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::rmsnorm_htod", err))?;
+        let weight_dev = stream
+            .clone_htod(&w_values)
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::rmsnorm_htod", err))?;
+        let mut out_dev = stream
+            .alloc_zeros::<f32>(in_values.len())
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::rmsnorm_alloc", err))?;
+        let rows_i = cuda_dim_i32(self.device(), "cuda::rmsnorm", rows)?;
+        let cols_i = cuda_dim_i32(self.device(), "cuda::rmsnorm", cols)?;
+        let cfg = LaunchConfig {
+            grid_dim: ((rows as u32).div_ceil(64).max(1), 1, 1),
+            block_dim: (64, 1, 1),
+            shared_mem_bytes: 0,
+        };
+        let mut launch = stream.launch_builder(&kernels.rmsnorm);
+        launch.arg(&input_dev);
+        launch.arg(&weight_dev);
+        launch.arg(&mut out_dev);
+        launch.arg(&rows_i);
+        launch.arg(&cols_i);
+        launch.arg(&eps);
+        // SAFETY: the loaded NVRTC kernel expects
+        // `(const float*, const float*, float*, int, int, float)`; slices cover the
+        // row-major `rows * cols` input/output and `cols` weight elements.
+        #[allow(unsafe_code)]
+        let launch_result = unsafe { launch.launch(cfg) };
+        launch_result
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::rmsnorm_launch", err))?;
+        wrap_cuda_slice(self.device(), input.shape().clone(), DType::F32, out_dev)
     }
 
     /// Numerically stable last-axis Softmax on CUDA device semantics.
@@ -211,6 +613,9 @@ impl CudaBackend {
             });
         }
         let rows = input.numel() / cols;
+        if !self.uses_host_fallback() && rows > 0 {
+            return self.launch_softmax_kernel(input, &materialize_f32(input)?, rows, cols);
+        }
         let vals = materialize_f32(input)?;
         let mut out = vec![0.0f32; vals.len()];
 
@@ -260,7 +665,16 @@ impl CudaBackend {
                 reason: format!("cuda::rmsnorm weight len {wlen} != last dim {cols}"),
             });
         }
+        if !weight.device().is_cpu() && weight.device() != self.device() {
+            return Err(BackendError::DeviceMismatch {
+                expected: self.device(),
+                actual: weight.device(),
+            });
+        }
         let rows = input.numel() / cols;
+        if !self.uses_host_fallback() && rows > 0 {
+            return self.launch_rmsnorm_kernel(input, weight, eps, rows, cols);
+        }
         let in_vals = materialize_f32(input)?;
         let w_vals = materialize_f32(weight)?;
         let mut out = vec![0.0f32; in_vals.len()];
@@ -288,6 +702,115 @@ impl CudaBackend {
 
         wrap_cuda_tensor(self.device(), input.shape().clone(), DType::F32, out)
     }
+
+    fn matmul_cublas(&self, lhs: &Tensor, rhs: &Tensor) -> BackendResult<Tensor> {
+        let plan = CudaMatMulPlan::build(lhs, rhs)?;
+        let Some((stream, blas, _)) = self.runtime() else {
+            return Err(BackendError::ExecutionFailed {
+                device: self.device(),
+                op: "cuda::matmul",
+                reason: "CUDA runtime not initialized".into(),
+            });
+        };
+        let l_values = materialize_f32(lhs)?;
+        let r_values = materialize_f32(rhs)?;
+        let lhs_dev = stream
+            .clone_htod(&l_values)
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::matmul_htod", err))?;
+        let rhs_dev = stream
+            .clone_htod(&r_values)
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::matmul_htod", err))?;
+        let out_numel = plan
+            .out_shape
+            .numel()
+            .map_err(|err| BackendError::InvalidShape {
+                reason: err.to_string(),
+            })?;
+        let mut out_dev = stream
+            .alloc_zeros::<f32>(out_numel)
+            .map_err(|err| cuda_driver_error(self.device(), "cuda::matmul_alloc", err))?;
+        if plan.m == 0 || plan.n == 0 || plan.k == 0 {
+            return wrap_cuda_slice(self.device(), plan.out_shape, DType::F32, out_dev);
+        }
+        let m_i = cuda_dim_i32(self.device(), "cuda::matmul", plan.m)?;
+        let k_i = cuda_dim_i32(self.device(), "cuda::matmul", plan.k)?;
+        let n_i = cuda_dim_i32(self.device(), "cuda::matmul", plan.n)?;
+        let lhs_mat = plan
+            .m
+            .checked_mul(plan.k)
+            .ok_or_else(|| BackendError::InvalidShape {
+                reason: "cuda::matmul lhs matrix size overflow".into(),
+            })?;
+        let rhs_mat = plan
+            .k
+            .checked_mul(plan.n)
+            .ok_or_else(|| BackendError::InvalidShape {
+                reason: "cuda::matmul rhs matrix size overflow".into(),
+            })?;
+        let out_mat = plan
+            .m
+            .checked_mul(plan.n)
+            .ok_or_else(|| BackendError::InvalidShape {
+                reason: "cuda::matmul out matrix size overflow".into(),
+            })?;
+
+        for batch in 0..plan.batch_count {
+            let (lb, rb) = plan.batch_offsets(batch);
+            let lhs_start = lb
+                .checked_mul(lhs_mat)
+                .ok_or_else(|| BackendError::InvalidShape {
+                    reason: "cuda::matmul lhs batch offset overflow".into(),
+                })?;
+            let rhs_start = rb
+                .checked_mul(rhs_mat)
+                .ok_or_else(|| BackendError::InvalidShape {
+                    reason: "cuda::matmul rhs batch offset overflow".into(),
+                })?;
+            let out_start =
+                batch
+                    .checked_mul(out_mat)
+                    .ok_or_else(|| BackendError::InvalidShape {
+                        reason: "cuda::matmul out batch offset overflow".into(),
+                    })?;
+            let a_view = lhs_dev
+                .try_slice(lhs_start..lhs_start + lhs_mat)
+                .ok_or_else(|| BackendError::InvalidShape {
+                    reason: "cuda::matmul lhs batch slice out of bounds".into(),
+                })?;
+            let b_view = rhs_dev
+                .try_slice(rhs_start..rhs_start + rhs_mat)
+                .ok_or_else(|| BackendError::InvalidShape {
+                    reason: "cuda::matmul rhs batch slice out of bounds".into(),
+                })?;
+            let mut c_view = out_dev
+                .try_slice_mut(out_start..out_start + out_mat)
+                .ok_or_else(|| BackendError::InvalidShape {
+                    reason: "cuda::matmul out batch slice out of bounds".into(),
+                })?;
+            // Row-major A[m,k] @ B[k,n] == column-major (B^T[n,k]) @ (A^T[k,m]) = C^T[n,m].
+            let cfg = GemmConfig {
+                transa: cublasOperation_t::CUBLAS_OP_N,
+                transb: cublasOperation_t::CUBLAS_OP_N,
+                m: n_i,
+                n: m_i,
+                k: k_i,
+                alpha: 1.0f32,
+                lda: n_i,
+                ldb: k_i,
+                beta: 0.0f32,
+                ldc: n_i,
+            };
+            // SAFETY: operands are contiguous F32 slices with dimensions matching the
+            // row-major-to-column-major mapping above; both device views belong to the same
+            // CUDA stream, and scalar alpha/beta are valid stack values for the call.
+            #[allow(unsafe_code)]
+            let gemm_result = unsafe { blas.gemm(cfg, &b_view, &a_view, &mut c_view) };
+            gemm_result
+                .map_err(|err| cuda_driver_error(self.device(), "cuda::matmul_cublas", err))?;
+        }
+
+        wrap_cuda_slice(self.device(), plan.out_shape, DType::F32, out_dev)
+    }
 }
 
 impl Backend for CudaBackend {
@@ -304,18 +827,33 @@ impl Backend for CudaBackend {
         let numel = shape.numel().map_err(|err| BackendError::InvalidShape {
             reason: err.to_string(),
         })?;
-        numel
-            .checked_mul(dtype.size_in_bytes())
-            .ok_or_else(|| BackendError::InvalidShape {
-                reason: "CUDA allocation byte size overflow".into(),
-            })?;
+        let bytes =
+            numel
+                .checked_mul(dtype.size_in_bytes())
+                .ok_or_else(|| BackendError::InvalidShape {
+                    reason: "CUDA allocation byte size overflow".into(),
+                })?;
         if dtype != DType::F32 {
             return Err(BackendError::UnsupportedDType { device, dtype });
+        }
+        if let Some(stream) = &self.stream {
+            let slice =
+                stream
+                    .alloc_zeros::<f32>(numel)
+                    .map_err(|err| BackendError::AllocationFailed {
+                        device,
+                        bytes,
+                        reason: err.to_string(),
+                    })?;
+            return wrap_cuda_slice(device, shape.clone(), dtype, slice);
         }
         wrap_cuda_tensor(device, shape.clone(), dtype, vec![0.0f32; numel])
     }
 
     fn matmul(&self, lhs: &Tensor, rhs: &Tensor) -> BackendResult<Tensor> {
+        if !self.uses_host_fallback() {
+            return self.matmul_cublas(lhs, rhs);
+        }
         let l_dims = lhs.dims();
         let r_dims = rhs.dims();
         if l_dims.len() < 2 || r_dims.len() < 2 || l_dims.len() != r_dims.len() {
@@ -396,7 +934,43 @@ impl Backend for CudaBackend {
     }
 
     fn copy_to_device(&self, tensor: &Tensor, target: Device) -> BackendResult<Tensor> {
-        if target == self.device() {
+        if let (Some(stream), Some(_)) = (&self.stream, &self.ctx) {
+            if target == self.device() {
+                if is_foreign_device_tensor(tensor) {
+                    return Err(BackendError::TransferFailed {
+                        from: tensor.device(),
+                        to: target,
+                        reason: "tensor resides on an unsupported accelerator device".into(),
+                    });
+                }
+                let data = materialize_f32(tensor)?;
+                let slice = stream
+                    .clone_htod(&data)
+                    .map_err(|err| cuda_driver_error(self.device(), "cuda::copy_htod", err))?;
+                return wrap_cuda_slice(self.device(), tensor.shape().clone(), DType::F32, slice);
+            }
+            if target == Device::Cpu {
+                if is_foreign_device_tensor(tensor) {
+                    return Err(BackendError::TransferFailed {
+                        from: tensor.device(),
+                        to: Device::Cpu,
+                        reason: "tensor resides on an unsupported accelerator device".into(),
+                    });
+                }
+                let data = materialize_f32(tensor)?;
+                return Tensor::from_storage(
+                    tensor.shape().clone(),
+                    TensorStorage::from_f32_vec(data),
+                )
+                .map_err(|err| BackendError::TransferFailed {
+                    from: tensor.device(),
+                    to: Device::Cpu,
+                    reason: err.to_string(),
+                });
+            }
+            return Err(BackendError::UnsupportedDevice(target));
+        }
+        if target == (Device::Cuda { index: self.index }) {
             if is_foreign_device_tensor(tensor) {
                 return Err(BackendError::TransferFailed {
                     from: tensor.device(),
@@ -427,6 +1001,11 @@ impl Backend for CudaBackend {
     }
 
     fn synchronize(&self) -> BackendResult<()> {
+        if let Some(stream) = &self.stream {
+            stream
+                .synchronize()
+                .map_err(|err| cuda_driver_error(self.device(), "cuda::synchronize", err))?;
+        }
         Ok(())
     }
 }

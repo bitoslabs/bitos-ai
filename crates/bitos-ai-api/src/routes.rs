@@ -1873,6 +1873,7 @@ mod tests {
     }
 
     #[tokio::test]
+    #[allow(clippy::too_many_lines)]
     async fn enforces_bearer_nip98_401_and_rate_limit_429() {
         let tok = Arc::new(ByteLevelTokenizer::new());
         let cfg = ModelConfig {
@@ -1935,18 +1936,22 @@ mod tests {
             assert_eq!(r.status(), expected);
         }
 
-        // Valid NIP-98 kind: 27235 -> 200 OK (separate client bucket from Bearer).
-        let now = unix_timestamp();
-        let nip98_json = serde_json::json!({
-            "kind": 27235,
-            "pubkey": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
-            "created_at": now,
-            "tags": [["u", "http://localhost:8080/v1/models"], ["method", "GET"]],
-            "content": ""
-        })
-        .to_string();
+        // Valid NIP-98 kind: 27235 (signed BIP340 event) -> 200 OK (separate bucket from Bearer).
+        let nostr_keys = bitos_ai_net::nostr::NostrKeypair::generate_seeded(0x5151);
+        let nip98_event = bitos_ai_net::nostr::NostrEvent::new_signed(
+            &nostr_keys,
+            27235,
+            vec![
+                vec!["u".to_owned(), "http://localhost:8080/v1/models".to_owned()],
+                vec!["method".to_owned(), "GET".to_owned()],
+            ],
+            "",
+        )
+        .unwrap();
+        let nip98_json = serde_json::to_string(&nip98_event).unwrap();
         let b64 = encode_base64_for_test(nip98_json.as_bytes());
         let nip98_resp = app
+            .clone()
             .oneshot(
                 Request::get("/v1/models")
                     .header("authorization", format!("Nostr {b64}"))
@@ -1956,6 +1961,51 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(nip98_resp.status(), StatusCode::OK);
+
+        // Tampered signature -> 401 before rate limiting.
+        let mut tampered = nip98_event.clone();
+        let last = tampered.sig.pop().unwrap_or('0');
+        tampered.sig.push(if last == '0' { '1' } else { '0' });
+        let tampered_b64 =
+            encode_base64_for_test(serde_json::to_string(&tampered).unwrap().as_bytes());
+        let tampered_resp = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/models")
+                    .header("authorization", format!("Nostr {tampered_b64}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(tampered_resp.status(), StatusCode::UNAUTHORIZED);
+
+        // Signed event whose URL only ends with the path must be rejected.
+        let spoofed_event = bitos_ai_net::nostr::NostrEvent::new_signed(
+            &nostr_keys,
+            27235,
+            vec![
+                vec![
+                    "u".to_owned(),
+                    "http://evil.example/prefix/v1/models".to_owned(),
+                ],
+                vec!["method".to_owned(), "GET".to_owned()],
+            ],
+            "",
+        )
+        .unwrap();
+        let spoofed_b64 =
+            encode_base64_for_test(serde_json::to_string(&spoofed_event).unwrap().as_bytes());
+        let spoofed_resp = app
+            .oneshot(
+                Request::get("/v1/models")
+                    .header("authorization", format!("Nostr {spoofed_b64}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(spoofed_resp.status(), StatusCode::UNAUTHORIZED);
     }
 
     #[derive(Default)]

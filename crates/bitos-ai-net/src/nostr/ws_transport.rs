@@ -441,9 +441,9 @@ fn record_failure(entry: &mut RelayEntry, policy: &ReconnectPolicy, error: Strin
 impl RelayTransport for WebSocketRelayTransport {
     fn publish(&self, event: NostrEvent) -> NetResult<()> {
         validate_reconnect_policy(&self.reconnect_policy)?;
-        if !event.verify_id()? {
+        if !event.verify()? {
             return Err(NetError::Nostr(format!(
-                "refusing to publish event with invalid ID: {}",
+                "refusing to publish event with invalid ID or signature: {}",
                 event.id
             )));
         }

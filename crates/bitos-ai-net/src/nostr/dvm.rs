@@ -561,6 +561,11 @@ impl DvmTextRequest {
                 event.kind
             )));
         }
+        if !event.verify()? {
+            return Err(NetError::Nostr(
+                "invalid NIP-90 request event ID or signature".into(),
+            ));
+        }
         let prompt = event
             .first_tag_value("i")
             .ok_or_else(|| NetError::Nostr("NIP-90 request missing `i` input tag".into()))?
@@ -761,6 +766,11 @@ impl DvmFeedback {
                 event.kind
             )));
         }
+        if !event.verify()? {
+            return Err(NetError::Nostr(
+                "invalid NIP-90 feedback event ID or signature".into(),
+            ));
+        }
         let status = event
             .first_tag_value("status")
             .unwrap_or("processing")
@@ -932,6 +942,11 @@ impl DvmResult {
                 "expected DVM result kind {kind}, got {}",
                 event.kind
             )));
+        }
+        if !event.verify()? {
+            return Err(NetError::Nostr(
+                "invalid NIP-90 result event ID or signature".into(),
+            ));
         }
         let request_id = event
             .first_tag_value("e")

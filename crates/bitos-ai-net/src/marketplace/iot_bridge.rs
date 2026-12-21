@@ -543,7 +543,7 @@ mod nostr_bridge {
                     request_event.kind
                 )));
             }
-            if !request_event.verify_id()? {
+            if !request_event.verify()? {
                 return Err(NetError::Nostr(
                     "IoT bridge rejected request with invalid event id".into(),
                 ));
