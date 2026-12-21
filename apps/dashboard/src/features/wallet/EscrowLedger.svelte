@@ -1,6 +1,5 @@
 <script lang="ts">
   import {
-    AlertTriangle,
     ChevronRight,
     CircleCheck,
     CircleX,
@@ -8,7 +7,6 @@
     FileSpreadsheet,
     Lock,
     Receipt,
-    RefreshCw,
   } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
@@ -59,7 +57,6 @@
   ];
 
   let now = $state(Date.now());
-  let refreshing = $state(false);
   let drawerOpen = $state(false);
   let selected = $state<SettlementRecord | null>(null);
 
@@ -77,20 +74,6 @@
     }),
   );
   const heldCount = $derived(wallet.escrows.filter((entry) => entry.state === "Held").length);
-
-  async function refresh(): Promise<void> {
-    if (refreshing) return;
-    refreshing = true;
-    try {
-      await wallet.refreshLedger();
-      ui.toast(wallet.demoMode ? "Ledger refreshed (demo data)" : "Ledger refreshed", {
-        tone: wallet.demoMode ? "info" : "success",
-        dedupeKey: "ledger-refresh",
-      });
-    } finally {
-      refreshing = false;
-    }
-  }
 
   function exportStamp(): string {
     return new Date().toISOString().slice(0, 19).replace(/[:T]/g, "-");
@@ -187,43 +170,21 @@
 
 <Card
   title="Escrow & split-sats ledger"
-  description="Active escrow locks with live timeout countdowns, settlement proofs, and exact multi-node split payout breakdowns."
+  description="Active escrow locks with live timeout countdowns, settlement proofs, and exact multi-node split payout breakdowns. Exports are redacted and marked when demo data is shown."
   icon={Lock}
 >
   {#snippet actions()}
-    <Button variant="outline" size="sm" icon={RefreshCw} loading={refreshing} onclick={() => void refresh()}>
-      Refresh ledger
-    </Button>
     <Button variant="outline" size="sm" icon={FileJson} onclick={exportJson}>Export JSON</Button>
     <Button variant="outline" size="sm" icon={FileSpreadsheet} onclick={exportCsv}>Export CSV</Button>
   {/snippet}
-
-  {#if wallet.demoMode || wallet.ledgerError}
-    <div
-      class="mb-4 flex flex-col gap-2 rounded-[var(--radius-widget)] border border-[var(--warn-border)] bg-[var(--warn-soft)] px-3 py-2.5 sm:flex-row sm:items-center sm:justify-between"
-    >
-      <div class="flex items-start gap-2 text-[11px] leading-relaxed text-toned">
-        <AlertTriangle class="mt-0.5 size-3.5 shrink-0 text-[var(--warn)]" />
-        <div>
-          <span class="font-semibold text-[var(--warn)]">Demo data.</span>
-          {#if wallet.ledgerError}
-            Live ledger unavailable (<span class="font-mono">{wallet.ledgerError}</span>) — showing sample rows.
-          {:else}
-            <span class="font-mono">/v1/payments/ledger</span> returned no rows — showing sample escrows and settlements.
-          {/if}
-          Exports are marked <span class="font-mono">demo_mode: true</span>.
-        </div>
-      </div>
-      <Button variant="outline" size="sm" icon={RefreshCw} loading={refreshing} onclick={() => void refresh()}>
-        Refresh
-      </Button>
-    </div>
-  {/if}
 
   <div class="space-y-5">
     <section aria-label="Active escrow locks">
       <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
+          <span class="icon-box size-6 border-transparent bg-warn-soft text-[var(--warn)]">
+            <Lock class="size-3" />
+          </span>
           <h3 class="font-display text-[13px] font-semibold tracking-tight text-fg">Active escrow locks</h3>
           <Badge tone={heldCount > 0 ? "warn" : "muted"}>{heldCount} held</Badge>
           {#if escrowsSorted.length !== heldCount}
@@ -251,6 +212,9 @@
     <section aria-label="Completed settlements">
       <div class="mb-2.5 flex flex-wrap items-center justify-between gap-2">
         <div class="flex items-center gap-2">
+          <span class="icon-box size-6 border-transparent bg-ok-soft text-[var(--ok)]">
+            <Receipt class="size-3" />
+          </span>
           <h3 class="font-display text-[13px] font-semibold tracking-tight text-fg">Completed settlements</h3>
           <Badge tone="muted">{wallet.settlements.length}</Badge>
         </div>

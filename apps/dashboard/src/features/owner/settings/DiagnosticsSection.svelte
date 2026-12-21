@@ -1,8 +1,9 @@
 <script lang="ts">
-  import { Check, Copy, Download, FileJson, ShieldCheck } from "@lucide/svelte";
+  import { Check, Copy, Download, ShieldCheck } from "@lucide/svelte";
   import Button from "$components/Button.svelte";
-  import Card from "$components/Card.svelte";
   import CodeBlock from "$components/CodeBlock.svelte";
+  import SettingsRow from "$components/SettingsRow.svelte";
+  import SettingsSection from "$components/SettingsSection.svelte";
   import { copyText, downloadText } from "$lib/utils";
   import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
@@ -40,6 +41,9 @@
     appearance: {
       theme: ui.theme,
       resolvedTheme: ui.resolvedTheme,
+      accent: ui.accent,
+      width: ui.width,
+      motion: ui.motion,
       radius: ui.radius,
       density: ui.density,
     },
@@ -96,27 +100,41 @@
   }
 </script>
 
-<div class="space-y-5">
-  <Card
-    title="Redacted diagnostics"
-    description="Copy or export a checklist for support. API keys, nsec keys and NWC URIs are never included."
-    icon={FileJson}
+<SettingsSection
+  title="Redacted diagnostics"
+  description="Copy or export a checklist for support. API keys, nsec keys and NWC URIs are never included."
+>
+  <SettingsRow
+    label="Diagnostics export"
+    description="Only whitelisted fields are serialized: endpoint presence booleans, public npub, node health, relay states and appearance settings."
   >
-    <div class="mb-3 flex items-start gap-2 rounded-[var(--radius-widget)] border border-[var(--ok-border)] bg-[var(--ok-soft)] px-3 py-2.5">
-      <ShieldCheck class="mt-0.5 size-4 shrink-0 text-[var(--ok)]" />
-      <p class="text-[11px] leading-relaxed text-[var(--ok)]">
-        Only whitelisted fields are serialized: endpoint presence booleans, public npub, node health,
-        relay states and appearance settings. Credentials are stripped before export.
-      </p>
-    </div>
-    <div class="flex flex-wrap items-center gap-2">
-      <Button variant="primary" size="sm" icon={copied ? Check : Copy} onclick={copyDiagnostics}>
-        {copied ? "Copied" : "Copy diagnostics"}
-      </Button>
-      <Button variant="outline" size="sm" icon={Download} onclick={downloadJson}>Download JSON</Button>
-    </div>
-    <div class="mt-4">
-      <CodeBlock code={preview} language="json" filename="bitos-dashboard-diagnostics.json" maxHeight="360" />
-    </div>
-  </Card>
-</div>
+    <span
+      class="inline-flex items-center gap-1.5 rounded-full border border-[var(--ok-border)] bg-[var(--ok-soft)] px-2.5 py-1 text-[10.5px] font-semibold text-[var(--ok)]"
+    >
+      <ShieldCheck class="size-3" />
+      Secrets excluded
+    </span>
+  </SettingsRow>
+
+  <SettingsRow
+    label="Export options"
+    description="Copy to clipboard or download as JSON. Credentials are stripped before export."
+  >
+    <Button variant="primary" size="sm" icon={copied ? Check : Copy} onclick={copyDiagnostics}>
+      {copied ? "Copied" : "Copy diagnostics"}
+    </Button>
+    <Button variant="outline" size="sm" icon={Download} onclick={downloadJson}>
+      Download JSON
+    </Button>
+  </SettingsRow>
+
+  <div class="py-4">
+    <p class="mb-2 text-[11px] font-medium text-muted">Payload preview</p>
+    <CodeBlock
+      code={preview}
+      language="json"
+      filename="bitos-dashboard-diagnostics.json"
+      maxHeight="360"
+    />
+  </div>
+</SettingsSection>

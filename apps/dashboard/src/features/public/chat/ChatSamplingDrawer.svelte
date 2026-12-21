@@ -111,7 +111,7 @@
               {preset.label}
             </span>
             <span class="mt-0.5 block text-[10.5px] text-muted">{preset.hint}</span>
-            <span class="mt-1.5 block font-mono text-[10px] text-muted-2 tabular">
+            <span class="mt-1.5 block whitespace-nowrap font-mono text-[9.5px] text-muted-2 tabular">
               T {preset.temperature} · p {preset.topP} · {preset.maxTokens}
             </span>
           </button>
@@ -196,12 +196,12 @@
           class="input font-mono tabular"
           bind:value={maxTokens}
         />
-        <div class="mt-1.5 flex flex-wrap gap-1">
+        <div class="mt-1.5 flex flex-nowrap gap-1">
           {#each tokenChips as chip (chip)}
             <button
               type="button"
               class={cn(
-                "rounded-md border px-1.5 py-0.5 font-mono text-[10px] tabular transition-colors",
+                "rounded-md border px-1.5 py-0.5 font-mono text-[9.5px] tabular transition-colors whitespace-nowrap",
                 maxTokens === chip
                   ? "border-[var(--accent-border)] bg-accent-soft text-accent font-semibold"
                   : "border-line bg-surface text-muted-2 hover:border-(--border-bright) hover:text-fg",

@@ -1,4 +1,7 @@
 export type ThemeMode = "dark" | "light" | "system";
+export type AccentMode = "violet" | "gold" | "cyan" | "emerald" | "amber" | "garden";
+export type WidthMode = "standard" | "wide";
+export type MotionMode = "full" | "reduced";
 export type RadiusMode = "soft" | "balanced" | "sharp";
 export type DensityMode = "comfortable" | "compact";
 
@@ -318,8 +321,10 @@ export interface ChatSource {
 }
 
 export interface ChatMessage {
+  id?: string;
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  createdAt?: number;
   attachments?: ChatAttachment[];
   meta?: {
     model?: string;
@@ -331,6 +336,19 @@ export interface ChatMessage {
     sources?: ChatSource[];
     webSearch?: boolean;
   };
+}
+
+export interface ChatThread {
+  id: string;
+  title: string;
+  messages: ChatMessage[];
+  targetId: string;
+  modelOverride: string;
+  systemPrompt: string;
+  pinned?: boolean;
+  ephemeral?: boolean;
+  createdAt: number;
+  updatedAt: number;
 }
 
 export interface ChatOptions {

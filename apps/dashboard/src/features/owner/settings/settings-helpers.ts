@@ -1,4 +1,13 @@
-import type { AdminStatus, DensityMode, IdentityMode, RadiusMode, ThemeMode } from "$lib/types";
+import type {
+  AccentMode,
+  AdminStatus,
+  DensityMode,
+  IdentityMode,
+  MotionMode,
+  RadiusMode,
+  ThemeMode,
+  WidthMode,
+} from "$lib/types";
 import { formatBytes } from "$lib/utils";
 
 export type CheckTone = "ok" | "warn" | "err" | "muted";
@@ -24,6 +33,16 @@ export const RADIUS_OPTIONS: Array<{ id: RadiusMode; label: string; hint: string
 export const DENSITY_OPTIONS: Array<{ id: DensityMode; label: string; hint: string }> = [
   { id: "comfortable", label: "Comfortable", hint: "Roomy spacing" },
   { id: "compact", label: "Compact", hint: "Dense rows" },
+];
+
+export const WIDTH_OPTIONS: Array<{ id: WidthMode; label: string; hint: string }> = [
+  { id: "standard", label: "Standard", hint: "Readable centered canvas" },
+  { id: "wide", label: "Wide", hint: "Edge-to-edge dashboards" },
+];
+
+export const MOTION_OPTIONS: Array<{ id: MotionMode; label: string; hint: string }> = [
+  { id: "full", label: "Full", hint: "Standard transitions" },
+  { id: "reduced", label: "Reduced", hint: "Minimal animation" },
 ];
 
 export function endpointKeyStatus(
@@ -209,6 +228,9 @@ export interface DiagnosticsInput {
   appearance: {
     theme: ThemeMode;
     resolvedTheme: "dark" | "light";
+    accent?: AccentMode;
+    width?: WidthMode;
+    motion?: MotionMode;
     radius: RadiusMode;
     density: DensityMode;
   };

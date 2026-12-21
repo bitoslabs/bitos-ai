@@ -22,6 +22,7 @@
   import { jobs } from "$state/jobs.svelte";
   import { nodes } from "$state/nodes.svelte";
   import { relays } from "$state/relays.svelte";
+  import { ui } from "$state/ui.svelte";
 
   const nostrClient = new NostrPoolClient();
   let started = false;
@@ -83,8 +84,9 @@
     <Topbar />
     <main
       class={isChat
-        ? "mx-auto flex h-[calc(100dvh-4rem)] min-h-0 w-full max-w-[1500px] flex-1 flex-col overflow-hidden px-4 py-3 sm:px-6 sm:py-4"
-        : "mx-auto w-full min-w-0 max-w-[1500px] flex-1 px-4 py-5 sm:px-6 sm:py-6"}
+        ? "mx-auto flex h-[calc(100dvh-4rem)] min-h-0 w-full flex-1 flex-col overflow-hidden px-4 py-3 sm:px-6 sm:py-4"
+        : "mx-auto w-full min-w-0 flex-1 px-4 py-5 sm:px-6 sm:py-6"}
+      style:max-width={ui.width === "wide" ? "1500px" : `${isChat ? 1500 : 1200}px`}
     >
       {#key router.path}
         <div class={isChat ? "fade-up flex h-full min-h-0 flex-1 flex-col" : "fade-up"}>

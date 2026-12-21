@@ -10,6 +10,9 @@
     }
     var root = document.documentElement;
     root.dataset.theme = theme;
+    root.dataset.accent = parsed.accent || "violet";
+    root.dataset.width = parsed.width || "standard";
+    root.dataset.motion = parsed.motion || "full";
     root.dataset.radius = parsed.radius || "balanced";
     root.dataset.density = parsed.density || "comfortable";
   } catch (_) {}

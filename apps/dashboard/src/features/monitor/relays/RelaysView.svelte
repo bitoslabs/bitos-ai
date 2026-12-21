@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { AlertTriangle, Plus, Radio, RefreshCw } from "@lucide/svelte";
+  import { Activity, AlertTriangle, Globe, Plus, Radio, RefreshCw } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
@@ -129,8 +129,9 @@
 
 </script>
 
-<PageHeader
-  eyebrow="Phase 3 · Network"
+<div class="space-y-5 sm:space-y-6">
+  <PageHeader
+    eyebrow="Monitor · Relay Network"
   title="Join Relay Manager"
   description="Add public or LAN Nostr relays, monitor live RTT and errors, apply Web-of-Trust filtering, and join cluster pools so discovery stays healthy."
   icon={Radio}
@@ -150,50 +151,74 @@
 </PageHeader>
 
 <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+  <!-- Connected relays -->
   <div class="app-card p-4">
     <div class="flex items-center justify-between gap-2">
-      <span class="dash-eyebrow">Connected relays</span>
+      <div class="flex items-center gap-2.5">
+        <span class="icon-box size-8 shrink-0 border-transparent bg-accent-soft text-accent">
+          <Radio class="size-4" />
+        </span>
+        <span class="dash-eyebrow">Connected relays</span>
+      </div>
       <StatusDot state={relays.connectedCount > 0 ? "connected" : "offline"} pulse={relays.connectedCount > 0} />
     </div>
-    <div class="mt-2 font-display text-2xl font-bold tracking-[-0.03em] tabular text-fg">
+    <div class="mt-3 font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] tabular text-fg">
       {relays.connectedCount}<span class="text-sm font-medium text-muted">/{relays.enabledUrls.length}</span>
     </div>
-    <p class="mt-1 text-[11px] text-muted">enabled relays currently reachable</p>
+    <p class="mt-1.5 text-[11px] text-muted">enabled relays currently reachable</p>
   </div>
 
+  <!-- Periodic probes -->
   <div class="app-card p-4">
     <div class="flex items-center justify-between gap-2">
-      <span class="dash-eyebrow">Periodic probes</span>
+      <div class="flex items-center gap-2.5">
+        <span class="icon-box size-8 shrink-0 border-transparent bg-surface-2 text-muted">
+          <RefreshCw class="size-4" />
+        </span>
+        <span class="dash-eyebrow">Periodic probes</span>
+      </div>
       <StatusDot state={relays.monitoring ? "ok" : "paused"} pulse={relays.monitoring} />
     </div>
-    <div class="mt-2 font-display text-2xl font-bold tracking-[-0.03em] text-fg">
+    <div class="mt-3 font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] text-fg">
       {relays.monitoring ? "Active" : "Paused"}
     </div>
-    <p class="mt-1 text-[11px] text-muted">
+    <p class="mt-1.5 text-[11px] text-muted">
       {relays.monitoring ? "auto-probe every 20s · RTT history rolling" : "manual probe only"}
     </p>
   </div>
 
+  <!-- Events per minute -->
   <div class="app-card p-4">
     <div class="flex items-center justify-between gap-2">
-      <span class="dash-eyebrow">Events / min</span>
+      <div class="flex items-center gap-2.5">
+        <span class="icon-box size-8 shrink-0 border-transparent bg-info-soft text-[var(--info)]">
+          <Activity class="size-4" />
+        </span>
+        <span class="dash-eyebrow">Events / min</span>
+      </div>
       <Badge tone="muted">live</Badge>
     </div>
-    <div class="mt-2 font-display text-2xl font-bold tracking-[-0.03em] tabular text-fg">
+    <div class="mt-3 font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] tabular text-fg">
       {formatNumber(totalEventsPerMin)}
     </div>
-    <p class="mt-1 text-[11px] text-muted">sum across enabled relays</p>
+    <p class="mt-1.5 text-[11px] text-muted">sum across enabled relays</p>
   </div>
 
+  <!-- Cluster scope -->
   <div class="app-card p-4">
     <div class="flex items-center justify-between gap-2">
-      <span class="dash-eyebrow">Cluster scope</span>
+      <div class="flex items-center gap-2.5">
+        <span class="icon-box size-8 shrink-0 border-transparent bg-surface-2 text-muted">
+          <Globe class="size-4" />
+        </span>
+        <span class="dash-eyebrow">Cluster scope</span>
+      </div>
       <Badge tone={relays.clusterNpub ? "accent" : "muted"}>{relays.clusterNpub ? "Scoped" : "Global"}</Badge>
     </div>
-    <div class="mt-2 truncate font-display text-xl font-bold tracking-[-0.03em] text-fg" title={clusterScopeLabel}>
+    <div class="mt-3 truncate font-display text-xl font-bold leading-none tracking-[-0.03em] text-fg" title={clusterScopeLabel}>
       {clusterScopeLabel}
     </div>
-    <p class="mt-1 text-[11px] text-muted">
+    <p class="mt-1.5 truncate text-[11px] text-muted">
       {relays.clusterNpub ? "Task Board & Fleet filtered to pool" : "all public pools visible"}
     </p>
   </div>
@@ -268,12 +293,11 @@
         onchange={toggleMonitoring}
       />
       <div class="flex flex-wrap items-center gap-2 pt-1">
-        <Button variant="outline" size="sm" icon={RefreshCw} loading={probing} onclick={() => void probeAll()}>
-          Probe all relays
-        </Button>
         <span class="text-[11px] text-muted-2">
           {relays.enabledUrls.length} enabled · {relays.readUrls.length} read · {relays.writeUrls.length} write
         </span>
+        <span class="text-[11px] text-muted-2">·</span>
+        <span class="text-[11px] text-muted-2">Use “Probe all relays” above for an immediate check.</span>
       </div>
     </div>
   </Card>
@@ -334,4 +358,5 @@
 <div class="grid gap-4 lg:grid-cols-2">
   <ClusterInviteCard />
   <QuickIdentityCard />
+</div>
 </div>

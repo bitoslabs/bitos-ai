@@ -396,11 +396,32 @@ body {
     }
   }
 
+  /* Console-style settings sections and rows */
+  .settings-section-head {
+    border-bottom: 1px solid var(--border);
+    padding-bottom: 0.75rem;
+  }
+  .settings-row {
+    padding-top: 1.125rem;
+    padding-bottom: 1.125rem;
+  }
+  html[data-density="compact"] .settings-section-head {
+    padding-bottom: 0.5rem;
+  }
+  html[data-density="compact"] .settings-row {
+    padding-top: 0.65rem;
+    padding-bottom: 0.65rem;
+  }
+  html[data-density="compact"] .app-card-body {
+    padding-top: 0.75rem;
+    padding-bottom: 0.75rem;
+  }
+
   .animate-fade {
     animation: fade-in 0.18s ease both;
   }
   .fade-up {
-    animation: fade-up 0.24s cubic-bezier(0.16, 1, 0.3, 1) both;
+    animation: fade-up 0.24s cubic-bezier(0.16, 1, 0.3, 1) backwards;
   }
 }
 

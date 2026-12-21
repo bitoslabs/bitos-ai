@@ -42,7 +42,7 @@ html[data-theme="dark"] {
   --accent-2: #22d3ee;
   --accent-hover: #c3a7ff;
   --accent-contrast: #140a26;
-  --accent-gradient: linear-gradient(135deg, #8d3dff, #22d3ee);
+  --accent-gradient: linear-gradient(135deg, var(--accent), var(--accent-2));
 
   --ok: #34d399;
   --warn: #fbbf24;
@@ -123,7 +123,7 @@ html[data-theme="light"] {
   --accent-2: #0891b2;
   --accent-hover: #5b21b6;
   --accent-contrast: #ffffff;
-  --accent-gradient: linear-gradient(135deg, #6d28d9, #0891b2);
+  --accent-gradient: linear-gradient(135deg, var(--accent), var(--accent-2));
 
   --ok: #059669;
   --warn: #b45309;
@@ -209,4 +209,91 @@ html[data-density="comfortable"],
   --font-display: "Space Grotesk Variable", ui-sans-serif, system-ui, "Noto Sans Lao", "Noto Sans Thai",
     sans-serif;
   --font-mono: "JetBrains Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+
+
+/* --------------------------------------------------------------------------
+   Accent palettes — applied via html[data-accent] from Settings → Appearance.
+   -------------------------------------------------------------------------- */
+html[data-theme="light"][data-accent="violet"] {
+  --accent: #6d28d9;
+  --accent-2: #8d3dff;
+  --accent-hover: #5b21b6;
+  --accent-contrast: #ffffff;
+}
+html[data-theme="dark"][data-accent="violet"] {
+  --accent: #a775ff;
+  --accent-2: #c3a7ff;
+  --accent-hover: #c3a7ff;
+  --accent-contrast: #140a26;
+}
+html[data-theme="light"][data-accent="gold"] {
+  --accent: #c2410c;
+  --accent-2: #d97706;
+  --accent-hover: #9a3412;
+  --accent-contrast: #ffffff;
+}
+html[data-theme="dark"][data-accent="gold"] {
+  --accent: #f7931a;
+  --accent-2: #ffc107;
+  --accent-hover: #ffc107;
+  --accent-contrast: #1a1206;
+}
+html[data-theme="light"][data-accent="cyan"] {
+  --accent: #0891b2;
+  --accent-2: #06b6d4;
+  --accent-hover: #0e7490;
+  --accent-contrast: #ffffff;
+}
+html[data-theme="dark"][data-accent="cyan"] {
+  --accent: #22d3ee;
+  --accent-2: #67e8f9;
+  --accent-hover: #67e8f9;
+  --accent-contrast: #062a30;
+}
+html[data-theme="light"][data-accent="emerald"] {
+  --accent: #059669;
+  --accent-2: #10b981;
+  --accent-hover: #047857;
+  --accent-contrast: #ffffff;
+}
+html[data-theme="dark"][data-accent="emerald"] {
+  --accent: #34d399;
+  --accent-2: #6ee7b7;
+  --accent-hover: #6ee7b7;
+  --accent-contrast: #052e22;
+}
+html[data-theme="light"][data-accent="amber"] {
+  --accent: #b45309;
+  --accent-2: #d97706;
+  --accent-hover: #92400e;
+  --accent-contrast: #ffffff;
+}
+html[data-theme="dark"][data-accent="amber"] {
+  --accent: #fbbf24;
+  --accent-2: #fcd34d;
+  --accent-hover: #fcd34d;
+  --accent-contrast: #2a1a02;
+}
+html[data-theme="light"][data-accent="garden"] {
+  --accent: #4d7c0f;
+  --accent-2: #65a30d;
+  --accent-hover: #3f6710;
+  --accent-contrast: #f6faf2;
+}
+html[data-theme="dark"][data-accent="garden"] {
+  --accent: #c4f042;
+  --accent-2: #8de314;
+  --accent-hover: #d4ff52;
+  --accent-contrast: #0a0e0a;
+}
+
+/* Reduced motion preference (Settings → Appearance). */
+html[data-motion="reduced"] *,
+html[data-motion="reduced"] *::before,
+html[data-motion="reduced"] *::after {
+  animation-duration: 0.01ms !important;
+  animation-iteration-count: 1 !important;
+  transition-duration: 0.01ms !important;
+  scroll-behavior: auto !important;
 }

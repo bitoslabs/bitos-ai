@@ -26,6 +26,13 @@
     lg: "max-w-3xl",
   };
 
+  function portal(node: HTMLElement): () => void {
+    document.body.appendChild(node);
+    return () => {
+      node.remove();
+    };
+  }
+
   function close(): void {
     open = false;
     onClose?.();
@@ -40,6 +47,7 @@
 
 {#if open}
   <div
+    {@attach portal}
     class="fixed inset-0 z-[70] flex items-center justify-center overflow-y-auto bg-[var(--scrim)] px-4 py-6 backdrop-blur-md animate-fade"
     role="presentation"
     onclick={(e) => {

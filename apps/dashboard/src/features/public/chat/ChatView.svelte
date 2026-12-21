@@ -2,12 +2,13 @@
   import {
     CircleCheck,
     CircleExclamationPoint,
+    Download,
+    EyeOff,
     Image as ImageIcon,
     Lock,
-    MessageSquare,
+    PanelLeft,
     PanelRight,
     Settings,
-    SlidersHorizontal,
     Trash,
     Wifi,
   } from "@lucide/svelte";
@@ -15,11 +16,12 @@
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
-  import PageHeader from "$components/PageHeader.svelte";
   import StatusDot from "$components/StatusDot.svelte";
   import { router } from "$lib/router.svelte";
   import type { ChatAttachment, ChatMessage, ChatOptions, ChatSource } from "$lib/types";
+  import { cn } from "$lib/utils";
   import { auth } from "$state/auth.svelte";
+  import { chat } from "$state/chat.svelte";
   import { nodes } from "$state/nodes.svelte";
   import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
@@ -29,6 +31,7 @@
   import ChatInspector from "./ChatInspector.svelte";
   import ChatMessages from "./ChatMessages.svelte";
   import ChatSamplingDrawer from "./ChatSamplingDrawer.svelte";
+  import ChatSidebar from "./ChatSidebar.svelte";
   import ChatSystemDrawer from "./ChatSystemDrawer.svelte";
   import {
     buildChatTargets,
@@ -42,27 +45,28 @@
     type ChatTarget,
   } from "./chat-helpers";
 
-  let messages = $state<ChatMessage[]>([]);
   let input = $state("");
-  let streaming = $state(false);
-  let controller: AbortController | null = null;
   let endpointError = $state<string | null>(null);
   let endpointErrorHint = $state<string | null>(null);
   let samplingOpen = $state(false);
-  let inspectorOpen = $state(false);
   let systemOpen = $state(false);
+  let mobileListOpen = $state(false);
   let attachments = $state<ChatAttachment[]>([]);
   let webSearch = $state(false);
-  let systemPrompt = $state("");
-  let selectedTargetId = $state("local");
   let extraTarget = $state<ChatTarget | null>(null);
   let focusRequest = $state(0);
 
   let temperature = $state(0.7);
   let topP = $state(0.9);
   let maxTokens = $state(512);
-  let modelOverride = $state("");
   let seedInput = $state("");
+
+  const activeThread = $derived(chat.activeThread);
+  const messages = $derived(activeThread?.messages ?? []);
+  const streaming = $derived(activeThread ? chat.isStreaming(activeThread.id) : false);
+  const selectedTargetId = $derived(activeThread?.targetId ?? "local");
+  const modelOverride = $derived(activeThread?.modelOverride ?? "");
+  const systemPrompt = $derived(activeThread?.systemPrompt ?? "");
 
   const targets = $derived.by(() => {
     const list = buildChatTargets(nodes.all, auth.activeEndpoint);
@@ -87,11 +91,11 @@
   });
   const connectionLabel = $derived.by(() => {
     if (selectedTarget?.type === "dvm") {
-      return relays.connectedCount > 0 ? `${relays.connectedCount} relay(s) connected` : "Relays not connected";
+      return relays.connectedCount > 0 ? `${relays.connectedCount} relay(s)` : "No relays";
     }
-    if (auth.nodeHealth === "online") return "Endpoint online";
-    if (auth.nodeHealth === "offline") return "Endpoint offline";
-    return "Checking endpoint";
+    if (auth.nodeHealth === "online") return "Online";
+    if (auth.nodeHealth === "offline") return "Offline";
+    return "Checking";
   });
   const targetKindLabel = $derived.by(() => {
     if (selectedTarget?.type === "local") return "Local SSE";
@@ -111,18 +115,18 @@
   onMount(() => {
     const stored = readStoredChatTarget();
     if (!stored) return;
-    if (stored.type === "local") {
-      selectedTargetId = "local";
-    } else {
+    let nextTargetId = "local";
+    if (stored.type !== "local") {
       const existing = nodes.all.find((node) => node.id === stored.id);
       if (existing) {
-        selectedTargetId = `node:${existing.id}`;
+        nextTargetId = `node:${existing.id}`;
       } else {
         const synthetic = targetFromStored(stored);
         extraTarget = synthetic;
-        selectedTargetId = synthetic.id;
+        nextTargetId = synthetic.id;
       }
     }
+    chat.createThread({ targetId: nextTargetId });
     clearStoredChatTarget();
     ui.toast("Chat target loaded", { tone: "info", description: stored.name, dedupeKey: "chat-target" });
   });
@@ -132,33 +136,79 @@
     endpointErrorHint = null;
   }
 
+  function setTargetId(nextId: string): void {
+    clearErrors();
+    if (activeThread) chat.updateThread(activeThread.id, { targetId: nextId });
+  }
+
+  function setModelOverride(next: string): void {
+    if (activeThread) chat.updateThread(activeThread.id, { modelOverride: next });
+  }
+
+  function setSystemPrompt(next: string): void {
+    if (activeThread) chat.updateThread(activeThread.id, { systemPrompt: next });
+  }
+
   function useSuggestion(text: string): void {
     input = text;
     focusRequest += 1;
+  }
+
+  function newChat(ephemeral = false): void {
+    clearErrors();
+    chat.createThread({ targetId: selectedTargetId, ephemeral });
+    input = "";
+    attachments = [];
+    focusRequest += 1;
+    if (ephemeral) {
+      ui.toast("Temporary chat started", {
+        tone: "info",
+        description: "This conversation will not be saved locally.",
+        dedupeKey: "chat-temp",
+      });
+    }
   }
 
   function resetSampling(): void {
     temperature = 0.7;
     topP = 0.9;
     maxTokens = 512;
-    modelOverride = "";
+    setModelOverride("");
     seedInput = "";
   }
 
   function stop(): void {
-    if (!controller) return;
-    controller.abort();
-    controller = null;
-    streaming = false;
+    if (!activeThread) return;
+    chat.stopStream(activeThread.id);
     ui.toast("Generation stopped", { tone: "info", dedupeKey: "chat-stop" });
   }
 
   function clearChat(): void {
-    if (streaming) stop();
-    messages = [];
+    if (!activeThread) return;
+    chat.clearThread(activeThread.id);
     attachments = [];
     clearErrors();
     ui.toast("Chat cleared", { tone: "info", dedupeKey: "chat-clear" });
+  }
+
+  function exportChat(): void {
+    if (!activeThread || activeThread.messages.length === 0) return;
+    const md = chat.exportMarkdown(activeThread.id);
+    const slug = activeThread.title
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, "-")
+      .replace(/^-|-$/g, "")
+      .slice(0, 48);
+    const blob = new Blob([md], { type: "text/markdown;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = `${slug || "bitos-chat"}.md`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+    ui.toast("Exported Markdown", { tone: "success", dedupeKey: "chat-export" });
   }
 
   function openImageGenTask(): void {
@@ -173,105 +223,83 @@
     router.navigate("/tasks");
   }
 
-  async function send(overrideText?: string): Promise<void> {
-    const typed = (overrideText ?? input).trim();
-    const outgoing = [...attachments];
-    if ((!typed && outgoing.length === 0) || streaming) return;
-    const target = selectedTarget;
-    if (!target) return;
+  function handleWindowKeydown(event: KeyboardEvent): void {
+    if ((event.metaKey || event.ctrlKey) && event.shiftKey && event.key.toLowerCase() === "o") {
+      event.preventDefault();
+      newChat(false);
+    }
+  }
 
-    clearErrors();
-    input = "";
-    attachments = [];
-    const modelWasWeb = webSearch;
-    const promptText =
-      typed || (outgoing.some((item) => item.kind === "image") ? "See attached image." : "See attached file.");
-
-    messages = [
-      ...messages,
-      {
-        role: "user",
-        content: promptText,
-        attachments: outgoing.length > 0 ? outgoing : undefined,
-      },
-    ];
-    const assistantIndex = messages.length;
-    messages = [
-      ...messages,
-      {
-        role: "assistant",
-        content: "",
-        meta: { model: activeModel, e2ee: target.type === "dvm", webSearch: modelWasWeb || undefined },
-      },
-    ];
-
-    streaming = true;
-    const ctrl = new AbortController();
-    controller = ctrl;
+  async function runCompletion(
+    threadId: string,
+    target: ChatTarget,
+    promptForSearch: string,
+    historySnapshot: ChatMessage[],
+    assistantId: string,
+    opts: {
+      model: string;
+      systemPromptText: string;
+      webSearchEnabled: boolean;
+      temp: number;
+      topPVal: number;
+      maxTokensVal: number;
+      seedStr: string;
+    },
+  ): Promise<void> {
+    const ctrl = chat.startStream(threadId);
     const started = performance.now();
     let tokenCount = 0;
     let sources: ChatSource[] = [];
 
-    const patchAssistant = (patch: Partial<ChatMessage>) => {
-      messages = messages.map((msg, i) => (i === assistantIndex ? { ...msg, ...patch } : msg));
-    };
-    const patchMeta = (metaPatch: Partial<NonNullable<ChatMessage["meta"]>>) => {
-      messages = messages.map((msg, i) =>
-        i === assistantIndex ? { ...msg, meta: { ...msg.meta, ...metaPatch } } : msg,
-      );
-    };
     const appendToken = (token: string) => {
       if (!token) return;
       tokenCount += 1;
-      messages = messages.map((msg, i) =>
-        i === assistantIndex ? { ...msg, content: msg.content + token } : msg,
-      );
+      chat.appendToken(threadId, assistantId, token);
     };
     const finalize = (model?: string, tokens?: number, latencyMs?: number) => {
       const count = tokens && tokens > 0 ? tokens : tokenCount;
-      patchMeta({
-        model: model || activeModel,
+      chat.patchMessageMeta(threadId, assistantId, {
+        model: model || opts.model,
         latencyMs: Math.round(latencyMs ?? performance.now() - started),
         tokens: count,
         costSats: estimateCostSats(target, count),
         sources: sources.length > 0 ? sources : undefined,
-        webSearch: modelWasWeb || undefined,
+        webSearch: opts.webSearchEnabled || undefined,
       });
     };
     const handleError = (error: Error) => {
       const status = error instanceof ApiError ? error.status : undefined;
       const hint = networkErrorHint(error.message, status);
-      endpointError = error.message || "Request failed";
-      endpointErrorHint = hint;
-      const existing = messages[assistantIndex]?.content ?? "";
+      if (chat.activeThreadId === threadId) {
+        endpointError = error.message || "Request failed";
+        endpointErrorHint = hint;
+      }
+      const threadNow = chat.threads.find((t) => t.id === threadId);
+      const existing = threadNow?.messages.find((m) => m.id === assistantId)?.content ?? "";
       const errorContent = existing
         ? `${existing}\n\n**Stream error:** ${error.message}`
         : `**Stream error:** ${error.message}\n\n${hint}`;
-      messages = messages.map((msg, i) =>
-        i === assistantIndex
-          ? {
-              ...msg,
-              content: errorContent,
-              meta: {
-                ...msg.meta,
-                model: msg.meta?.model ?? activeModel,
-                error: true,
-                e2ee: target.type === "dvm",
-                latencyMs: Math.round(performance.now() - started),
-                tokens: tokenCount,
-                sources: sources.length > 0 ? sources : undefined,
-                webSearch: modelWasWeb || undefined,
-              },
-            }
-          : msg,
-      );
+      chat.patchMessage(threadId, assistantId, {
+        content: errorContent,
+        meta: {
+          model: opts.model,
+          error: true,
+          e2ee: target.type === "dvm",
+          latencyMs: Math.round(performance.now() - started),
+          tokens: tokenCount,
+          sources: sources.length > 0 ? sources : undefined,
+          webSearch: opts.webSearchEnabled || undefined,
+        },
+      });
     };
 
     try {
-      let systemContext = systemPrompt.trim();
+      let systemContext = opts.systemPromptText.trim();
 
-      if (modelWasWeb && typed) {
-        const found = await searchWeb(typed, { signal: ctrl.signal, limit: 4 }).catch(() => [] as ChatSource[]);
+      if (opts.webSearchEnabled && promptForSearch) {
+        const found = await searchWeb(promptForSearch, { signal: ctrl.signal, limit: 4 }).catch(
+          () => [] as ChatSource[],
+        );
         if (ctrl.signal.aborted) return;
         sources = found;
         if (sources.length > 0) {
@@ -282,7 +310,7 @@
             description: `${sources.length} source(s) found`,
             dedupeKey: "web-search",
           });
-        } else if (typed) {
+        } else {
           ui.toast("Web search returned no results", {
             tone: "warning",
             description: "Continuing with model knowledge only.",
@@ -292,13 +320,13 @@
       }
 
       if (target.type === "dvm") {
-        const dvmPrompt = systemContext ? `${systemContext}\n\n${typed || promptText}` : typed || promptText;
+        const dvmPrompt = systemContext ? `${systemContext}\n\n${promptForSearch}` : promptForSearch;
         await simulateDvmStream(dvmPrompt, ctrl.signal, appendToken);
         if (!ctrl.signal.aborted) finalize("dvm-preview", tokenCount);
       } else {
         const history: ChatMessage[] = [];
         if (systemContext) history.push({ role: "system", content: systemContext });
-        for (const msg of messages.slice(0, assistantIndex)) {
+        for (const msg of historySnapshot) {
           const textAttachments = (msg.attachments ?? []).filter((a) => a.kind === "text");
           const imageAttachments = (msg.attachments ?? []).filter((a) => a.kind === "image");
           if (msg.role === "user" && textAttachments.length > 0) {
@@ -318,12 +346,12 @@
             });
           }
         }
-        const seedValue = Number.parseInt(seedInput, 10);
+        const seedValue = Number.parseInt(opts.seedStr, 10);
         const options: ChatOptions = {
-          model: activeModel && activeModel !== "default" ? activeModel : undefined,
-          maxTokens: maxTokens > 0 ? maxTokens : undefined,
-          temperature,
-          topP,
+          model: opts.model && opts.model !== "default" ? opts.model : undefined,
+          maxTokens: opts.maxTokensVal > 0 ? opts.maxTokensVal : undefined,
+          temperature: opts.temp,
+          topP: opts.topPVal,
           seed: Number.isFinite(seedValue) ? seedValue : undefined,
         };
         await auth.api.streamChat(
@@ -342,169 +370,349 @@
         handleError(error instanceof Error ? error : new Error("stream failed"));
       }
     } finally {
-      if (controller === ctrl) {
-        controller = null;
-        streaming = false;
-      }
+      chat.finishStream(threadId, ctrl);
       if (ctrl.signal.aborted) {
-        patchMeta({
-          model: target.type === "dvm" ? "dvm-preview" : activeModel,
+        const currentMsg = chat.threads
+          .find((t) => t.id === threadId)
+          ?.messages.find((m) => m.id === assistantId);
+        chat.patchMessageMeta(threadId, assistantId, {
+          model: target.type === "dvm" ? "dvm-preview" : opts.model,
           latencyMs: Math.round(performance.now() - started),
           tokens: tokenCount,
           costSats: estimateCostSats(target, tokenCount),
           sources: sources.length > 0 ? sources : undefined,
-          webSearch: modelWasWeb || undefined,
+          webSearch: opts.webSearchEnabled || undefined,
         });
-        if (!messages[assistantIndex]?.content) {
-          patchAssistant({ content: "_Generation stopped before any tokens arrived._" });
+        if (!currentMsg?.content) {
+          chat.patchMessage(threadId, assistantId, {
+            content: "_Generation stopped before any tokens arrived._",
+          });
         }
       }
     }
   }
+
+  async function send(overrideText?: string): Promise<void> {
+    if (!activeThread || !selectedTarget) return;
+    const threadId = activeThread.id;
+    if (chat.isStreaming(threadId)) return;
+
+    const typed = (overrideText ?? input).trim();
+    const outgoing = [...attachments];
+    if (!typed && outgoing.length === 0) return;
+
+    clearErrors();
+    input = "";
+    attachments = [];
+    const promptText =
+      typed || (outgoing.some((item) => item.kind === "image") ? "See attached image." : "See attached file.");
+
+    chat.appendMessage(threadId, {
+      role: "user",
+      content: promptText,
+      attachments: outgoing.length > 0 ? outgoing : undefined,
+    });
+    const historySnapshot = [...(chat.threads.find((t) => t.id === threadId)?.messages ?? [])];
+    const assistantMsg = chat.appendMessage(threadId, {
+      role: "assistant",
+      content: "",
+      meta: {
+        model: activeModel,
+        e2ee: selectedTarget.type === "dvm",
+        webSearch: webSearch || undefined,
+      },
+    });
+
+    await runCompletion(threadId, selectedTarget, typed || promptText, historySnapshot, assistantMsg.id!, {
+      model: activeModel,
+      systemPromptText: systemPrompt,
+      webSearchEnabled: webSearch,
+      temp: temperature,
+      topPVal: topP,
+      maxTokensVal: maxTokens,
+      seedStr: seedInput,
+    });
+  }
+
+  async function handleRegenerate(assistantId: string): Promise<void> {
+    if (!activeThread || !selectedTarget || streaming) return;
+    const threadId = activeThread.id;
+    const idx = activeThread.messages.findIndex((m) => m.id === assistantId);
+    if (idx === -1) return;
+
+    const historySnapshot = activeThread.messages.slice(0, idx);
+    const lastUser = [...historySnapshot].reverse().find((m) => m.role === "user");
+    chat.truncateFrom(threadId, assistantId, true);
+    const nextAssistant = chat.appendMessage(threadId, {
+      role: "assistant",
+      content: "",
+      meta: {
+        model: activeModel,
+        e2ee: selectedTarget.type === "dvm",
+        webSearch: webSearch || undefined,
+      },
+    });
+    clearErrors();
+    await runCompletion(
+      threadId,
+      selectedTarget,
+      lastUser?.content ?? "",
+      historySnapshot,
+      nextAssistant.id!,
+      {
+        model: activeModel,
+        systemPromptText: systemPrompt,
+        webSearchEnabled: webSearch,
+        temp: temperature,
+        topPVal: topP,
+        maxTokensVal: maxTokens,
+        seedStr: seedInput,
+      },
+    );
+  }
+
+  async function handleEditResend(messageId: string, newContent: string): Promise<void> {
+    if (!activeThread || !selectedTarget || streaming) return;
+    const threadId = activeThread.id;
+    const original = activeThread.messages.find((m) => m.id === messageId);
+    if (!original) return;
+    chat.truncateFrom(threadId, messageId, true);
+    clearErrors();
+    chat.appendMessage(threadId, {
+      role: "user",
+      content: newContent,
+      attachments: original.attachments,
+    });
+    const historySnapshot = [...(chat.threads.find((t) => t.id === threadId)?.messages ?? [])];
+    const nextAssistant = chat.appendMessage(threadId, {
+      role: "assistant",
+      content: "",
+      meta: {
+        model: activeModel,
+        e2ee: selectedTarget.type === "dvm",
+        webSearch: webSearch || undefined,
+      },
+    });
+    await runCompletion(threadId, selectedTarget, newContent, historySnapshot, nextAssistant.id!, {
+      model: activeModel,
+      systemPromptText: systemPrompt,
+      webSearchEnabled: webSearch,
+      temp: temperature,
+      topPVal: topP,
+      maxTokensVal: maxTokens,
+      seedStr: seedInput,
+    });
+  }
+
+  function handleDeleteMessage(messageId: string): void {
+    if (!activeThread || streaming) return;
+    chat.deleteMessage(activeThread.id, messageId);
+  }
 </script>
 
-<div class="flex h-full min-h-0 flex-col gap-3 sm:gap-4">
-  <PageHeader
-    eyebrow="Public · AI Chat"
-    title="Multi-target AI Chat"
-    description="Stream UTF-8 Markdown replies from a local endpoint, a marketplace node, or a Nostr NIP-90 DVM with NIP-44 E2EE — with abort, sampling controls and per-message cost, latency and token badges."
-    icon={MessageSquare}
-  >
-    {#snippet actions()}
-      {#if nodes.demoMode}
-        <Badge tone="warn">Demo nodes</Badge>
-      {/if}
-      <Button variant="outline" size="sm" icon={SlidersHorizontal} onclick={() => (samplingOpen = true)}>
-        Sampling
-      </Button>
-      <Button
-        variant="ghost"
-        size="sm"
-        icon={Trash}
-        disabled={messages.length === 0 && !streaming}
-        onclick={clearChat}
-      >
-        Clear chat
-      </Button>
-    {/snippet}
-  </PageHeader>
+<svelte:window onkeydown={handleWindowKeydown} />
 
-  <div class="grid min-h-0 flex-1 gap-4 lg:grid-cols-[minmax(0,1fr)_300px] xl:grid-cols-[minmax(0,1fr)_330px]">
-    <Card padded={false} class="flex h-full min-h-0 flex-col overflow-clip">
-      <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3.5 py-3 sm:px-4">
-        <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
-          <label for="chat-target" class="sr-only">Chat target</label>
-          <select
-            id="chat-target"
-            class="input min-w-[170px] max-w-full flex-1 basis-[220px] sm:max-w-[360px]"
-            aria-label="Chat target"
-            bind:value={selectedTargetId}
-            onchange={clearErrors}
-          >
-            {#each targets as target (target.id)}
-              <option value={target.id}>{target.label} · {target.detail}</option>
-            {/each}
-          </select>
-          {#if isDvm}
-            <Badge tone="accent">
-              <Lock class="size-3" />
-              NIP-44 E2EE
+<div
+  class={cn(
+    "grid h-[calc(100dvh-5.5rem)] min-h-[520px] gap-3",
+    chat.sidebarOpen
+      ? chat.inspectorOpen
+        ? "md:grid-cols-[248px_minmax(0,1fr)] xl:grid-cols-[248px_minmax(0,1fr)_300px]"
+        : "md:grid-cols-[248px_minmax(0,1fr)]"
+      : chat.inspectorOpen
+        ? "xl:grid-cols-[minmax(0,1fr)_300px]"
+        : "grid-cols-1",
+  )}
+>
+  <!-- Left: Multi-chat sidebar -->
+  <div class={cn(chat.sidebarOpen ? "md:block" : "md:hidden", "min-h-0")}>
+    <ChatSidebar
+      bind:mobileOpen={mobileListOpen}
+      onnew={() => newChat(false)}
+      onnewephemeral={() => newChat(true)}
+      onselect={() => clearErrors()}
+    />
+  </div>
+
+  <!-- Center: Active conversation -->
+  <Card padded={false} class="flex h-full min-h-0 flex-col overflow-clip">
+    <div class="flex flex-wrap items-center justify-between gap-2 border-b border-line px-3 py-2.5 sm:px-4">
+      <div class="flex min-w-0 flex-1 flex-wrap items-center gap-2">
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon btn-sm shrink-0 md:hidden"
+          title="Chat history"
+          aria-label="Open chat history"
+          onclick={() => (mobileListOpen = true)}
+        >
+          <PanelLeft class="size-4" />
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon btn-sm hidden shrink-0 md:inline-flex"
+          title={chat.sidebarOpen ? "Hide chat list" : "Show chat list"}
+          aria-label={chat.sidebarOpen ? "Hide chat list" : "Show chat list"}
+          onclick={() => chat.toggleSidebar()}
+        >
+          <PanelLeft class="size-4" />
+        </button>
+
+        <label for="chat-target" class="sr-only">Chat target</label>
+        <select
+          id="chat-target"
+          class="input !h-8 min-w-[160px] max-w-full flex-1 basis-[200px] text-xs sm:max-w-[320px]"
+          aria-label="Chat target"
+          value={selectedTargetId}
+          onchange={(e) => setTargetId(e.currentTarget.value)}
+        >
+          {#each targets as target (target.id)}
+            <option value={target.id}>{target.label} · {target.detail}</option>
+          {/each}
+        </select>
+
+        {#if activeThread?.ephemeral}
+          <Badge tone="warn">
+            <EyeOff class="size-3" />
+            Temp
+          </Badge>
+        {/if}
+        {#if isDvm}
+          <Badge tone="accent">
+            <Lock class="size-3" />
+            E2EE
+          </Badge>
+          {#if auth.nip07Available}
+            <Badge tone="ok">
+              <CircleCheck class="size-3" />
+              NIP-07
             </Badge>
-            {#if auth.nip07Available}
-              <Badge tone="ok">
-                <CircleCheck class="size-3" />
-                NIP-07 ready
-              </Badge>
-            {:else}
-              <Badge tone="warn">NIP-07 required</Badge>
-            {/if}
-          {:else}
-            <Badge tone="muted">{targetKindLabel}</Badge>
           {/if}
-          {#if webSearch}
-            <Badge tone="info">Web search</Badge>
-          {/if}
-          {#if systemPrompt.trim().length > 0}
-            <Badge tone="accent">System</Badge>
-          {/if}
-        </div>
-        <div class="flex items-center gap-2">
-          <StatusDot state={connectionState} label={connectionLabel} />
-          <Button
-            variant="ghost"
-            size="sm"
-            icon={PanelRight}
-            class="lg:hidden"
-            onclick={() => (inspectorOpen = !inspectorOpen)}
-          >
-            Inspector
-          </Button>
-        </div>
+        {:else}
+          <Badge tone="muted">{targetKindLabel}</Badge>
+        {/if}
+        {#if nodes.demoMode}
+          <Badge tone="warn">Demo</Badge>
+        {/if}
       </div>
 
-      {#if selectedTarget?.service === "image-gen"}
-        <div class="flex flex-wrap items-center gap-2 border-b border-line bg-info-soft px-3.5 py-2 text-[11px] leading-relaxed text-[var(--info)] sm:px-4">
-          <ImageIcon class="size-3.5 shrink-0" />
-          <span class="min-w-0 flex-1">
-            This target advertises <strong>image generation</strong>. Chat expects an LLM target — submit an
-            image-gen task instead.
-          </span>
-          <Button variant="outline" size="sm" onclick={openImageGenTask}>Open Tasks</Button>
-        </div>
-      {/if}
-
-      <ChatMessages {messages} {streaming} {suggestions} onpick={useSuggestion} />
-
-      {#if endpointOffline && !endpointError}
-        <div class="flex flex-wrap items-start gap-2.5 border-t border-[var(--warn-border)] bg-warn-soft px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--warn)] sm:px-4">
-          <Wifi class="mt-0.5 size-3.5 shrink-0" />
-          <div class="min-w-0 flex-1">
-            <span class="font-semibold">Active endpoint appears offline.</span>
-            {auth.activeEndpoint.baseUrl} is not responding. Start <code class="font-mono">bitos-ai serve</code> or update
-            it in Settings/Auth.
-          </div>
-          <Button variant="outline" size="sm" icon={Settings} onclick={() => router.navigate("/settings")}>Settings</Button>
-        </div>
-      {/if}
-
-      {#if endpointError}
-        <div
-          class="flex flex-wrap items-start gap-2.5 border-t border-[var(--err-border)] bg-err-soft px-3.5 py-2.5 text-[11.5px] leading-relaxed text-[var(--err)] sm:px-4"
-          role="alert"
+      <div class="flex shrink-0 items-center gap-1.5">
+        <StatusDot state={connectionState} label={connectionLabel} />
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon btn-sm"
+          title="Export chat as Markdown"
+          aria-label="Export chat as Markdown"
+          disabled={messages.length === 0}
+          onclick={exportChat}
         >
-          <CircleExclamationPoint class="mt-0.5 size-3.5 shrink-0" />
-          <div class="min-w-0 flex-1">
-            <span class="font-semibold">Request failed:</span> {endpointError}
-            {#if endpointErrorHint}
-              <p class="mt-0.5 text-muted">{endpointErrorHint}</p>
-            {/if}
-          </div>
-          <Button variant="outline" size="sm" icon={Settings} onclick={() => router.navigate("/settings")}>
-            Open Settings
-          </Button>
+          <Download class="size-3.5" />
+        </button>
+        <button
+          type="button"
+          class="btn btn-ghost btn-icon btn-sm"
+          title="Clear messages"
+          aria-label="Clear chat"
+          disabled={messages.length === 0 && !streaming}
+          onclick={clearChat}
+        >
+          <Trash class="size-3.5" />
+        </button>
+        <button
+          type="button"
+          class={cn("btn btn-ghost btn-icon btn-sm", chat.inspectorOpen && "bg-accent-soft text-accent")}
+          title={chat.inspectorOpen ? "Hide inspector" : "Show inspector"}
+          aria-label="Toggle inspector"
+          aria-pressed={chat.inspectorOpen}
+          onclick={() => chat.toggleInspector()}
+        >
+          <PanelRight class="size-4" />
+        </button>
+      </div>
+    </div>
+
+    {#if selectedTarget?.service === "image-gen"}
+      <div class="flex flex-wrap items-center gap-2 border-b border-line bg-info-soft px-3.5 py-2 text-[11px] leading-relaxed text-[var(--info)] sm:px-4">
+        <ImageIcon class="size-3.5 shrink-0" />
+        <span class="min-w-0 flex-1">
+          This target advertises <strong>image generation</strong>. Chat expects an LLM target — submit an
+          image-gen task instead.
+        </span>
+        <Button variant="outline" size="sm" onclick={openImageGenTask}>Open Tasks</Button>
+      </div>
+    {/if}
+
+    {#if isDvm && !auth.nip07Available}
+      <div class="flex flex-wrap items-center gap-2 border-b border-[var(--accent-border)] bg-accent-soft px-3.5 py-2 text-[11px] leading-relaxed text-accent sm:px-4">
+        <Lock class="size-3.5 shrink-0" />
+        <span class="min-w-0 flex-1">
+          <strong>Preview mode:</strong> Connect a NIP-07 signer to send live encrypted kind:5050 DVM jobs.
+        </span>
+      </div>
+    {/if}
+
+    <ChatMessages
+      {messages}
+      {streaming}
+      {suggestions}
+      onpick={useSuggestion}
+      onregenerate={(id) => void handleRegenerate(id)}
+      onedit={(id, text) => void handleEditResend(id, text)}
+      ondelete={handleDeleteMessage}
+    />
+
+    {#if endpointOffline && !endpointError && !isDvm}
+      <div class="flex flex-wrap items-start gap-2.5 border-t border-[var(--warn-border)] bg-warn-soft px-3.5 py-2 text-[11.5px] leading-relaxed text-[var(--warn)] sm:px-4">
+        <Wifi class="mt-0.5 size-3.5 shrink-0" />
+        <div class="min-w-0 flex-1">
+          <span class="font-semibold">Endpoint offline:</span>
+          {auth.activeEndpoint.baseUrl} is not responding. Start <code class="font-mono">bitos-ai serve</code>.
         </div>
-      {/if}
+        <Button variant="outline" size="sm" icon={Settings} onclick={() => router.navigate("/settings")}>
+          Settings
+        </Button>
+      </div>
+    {/if}
 
-      <ChatComposer
-        bind:input
-        bind:attachments
-        bind:webSearch
-        {streaming}
-        systemActive={systemPrompt.trim().length > 0}
-        placeholder={composerPlaceholder}
-        modelLabel={activeModel}
-        {temperature}
-        {topP}
-        {maxTokens}
-        {focusRequest}
-        onsend={() => void send()}
-        onstop={stop}
-        onsampling={() => (samplingOpen = true)}
-        onsystem={() => (systemOpen = true)}
-      />
-    </Card>
+    {#if endpointError}
+      <div
+        class="flex flex-wrap items-start gap-2.5 border-t border-[var(--err-border)] bg-err-soft px-3.5 py-2 text-[11.5px] leading-relaxed text-[var(--err)] sm:px-4"
+        role="alert"
+      >
+        <CircleExclamationPoint class="mt-0.5 size-3.5 shrink-0" />
+        <div class="min-w-0 flex-1">
+          <span class="font-semibold">Request failed:</span> {endpointError}
+          {#if endpointErrorHint}
+            <p class="mt-0.5 text-muted">{endpointErrorHint}</p>
+          {/if}
+        </div>
+        <Button variant="outline" size="sm" icon={Settings} onclick={() => router.navigate("/settings")}>
+          Settings
+        </Button>
+      </div>
+    {/if}
 
-    <div class={inspectorOpen ? "min-h-0 overflow-y-auto" : "hidden min-h-0 overflow-y-auto lg:block"}>
+    <ChatComposer
+      bind:input
+      bind:attachments
+      bind:webSearch
+      {streaming}
+      systemActive={systemPrompt.trim().length > 0}
+      placeholder={composerPlaceholder}
+      modelLabel={activeModel}
+      {temperature}
+      {topP}
+      {maxTokens}
+      {focusRequest}
+      onsend={() => void send()}
+      onstop={stop}
+      onsampling={() => (samplingOpen = true)}
+      onsystem={() => (systemOpen = true)}
+    />
+  </Card>
+
+  <!-- Right: Optional Inspector -->
+  {#if chat.inspectorOpen}
+    <div class="hidden min-h-0 overflow-y-auto xl:block">
       <ChatInspector
         target={selectedTarget}
         {isDvm}
@@ -520,7 +728,7 @@
         onsystem={() => (systemOpen = true)}
       />
     </div>
-  </div>
+  {/if}
 </div>
 
 <ChatSamplingDrawer
@@ -528,7 +736,7 @@
   bind:temperature
   bind:topP
   bind:maxTokens
-  bind:modelOverride
+  bind:modelOverride={() => modelOverride, setModelOverride}
   bind:seedInput
   effectiveModelLabel={effectiveModel(selectedTarget, "")}
   onreset={resetSampling}
@@ -536,6 +744,6 @@
 
 <ChatSystemDrawer
   bind:open={systemOpen}
-  bind:systemPrompt
-  onreset={() => (systemPrompt = "")}
+  bind:systemPrompt={() => systemPrompt, setSystemPrompt}
+  onreset={() => setSystemPrompt("")}
 />

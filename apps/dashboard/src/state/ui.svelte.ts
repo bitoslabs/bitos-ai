@@ -1,18 +1,34 @@
-import type { DensityMode, RadiusMode, ThemeMode, ToastMessage } from "$lib/types";
+import type {
+  AccentMode,
+  DensityMode,
+  MotionMode,
+  RadiusMode,
+  ThemeMode,
+  ToastMessage,
+  WidthMode,
+} from "$lib/types";
 import { uid } from "$lib/utils";
 
 const STORAGE_KEY = "bitos.ui";
 
 interface PersistedUi {
   theme: ThemeMode;
+  accent: AccentMode;
+  width: WidthMode;
+  motion: MotionMode;
   radius: RadiusMode;
   density: DensityMode;
   sidebarCollapsed: boolean;
 }
 
+const ACCENTS: AccentMode[] = ["violet", "gold", "cyan", "emerald", "amber", "garden"];
+
 function loadPersisted(): PersistedUi {
   const fallback: PersistedUi = {
     theme: "dark",
+    accent: "violet",
+    width: "standard",
+    motion: "full",
     radius: "balanced",
     density: "comfortable",
     sidebarCollapsed: false,
@@ -27,6 +43,11 @@ function loadPersisted(): PersistedUi {
         parsed.theme === "light" || parsed.theme === "system" || parsed.theme === "dark"
           ? parsed.theme
           : "dark",
+      accent: ACCENTS.includes(parsed.accent as AccentMode)
+        ? (parsed.accent as AccentMode)
+        : "violet",
+      width: parsed.width === "wide" ? "wide" : "standard",
+      motion: parsed.motion === "reduced" ? "reduced" : "full",
       radius: parsed.radius === "soft" || parsed.radius === "sharp" ? parsed.radius : "balanced",
       density: parsed.density === "compact" ? "compact" : "comfortable",
       sidebarCollapsed: parsed.sidebarCollapsed === true,
@@ -38,6 +59,9 @@ function loadPersisted(): PersistedUi {
 
 class UiStore {
   theme = $state<ThemeMode>("dark");
+  accent = $state<AccentMode>("violet");
+  width = $state<WidthMode>("standard");
+  motion = $state<MotionMode>("full");
   radius = $state<RadiusMode>("balanced");
   density = $state<DensityMode>("comfortable");
   sidebarCollapsed = $state(false);
@@ -48,6 +72,9 @@ class UiStore {
   constructor() {
     const saved = loadPersisted();
     this.theme = saved.theme;
+    this.accent = saved.accent;
+    this.width = saved.width;
+    this.motion = saved.motion;
     this.radius = saved.radius;
     this.density = saved.density;
     this.sidebarCollapsed = saved.sidebarCollapsed;
@@ -76,6 +103,9 @@ class UiStore {
     if (typeof document === "undefined") return;
     const root = document.documentElement;
     root.dataset.theme = this.resolvedTheme;
+    root.dataset.accent = this.accent;
+    root.dataset.width = this.width;
+    root.dataset.motion = this.motion;
     root.dataset.radius = this.radius;
     root.dataset.density = this.density;
     const meta = document.querySelector('meta[name="theme-color"]');
@@ -89,6 +119,9 @@ class UiStore {
         STORAGE_KEY,
         JSON.stringify({
           theme: this.theme,
+          accent: this.accent,
+          width: this.width,
+          motion: this.motion,
           radius: this.radius,
           density: this.density,
           sidebarCollapsed: this.sidebarCollapsed,
@@ -107,6 +140,35 @@ class UiStore {
 
   toggleTheme(): void {
     this.setTheme(this.resolvedTheme === "dark" ? "light" : "dark");
+  }
+
+  setAccent(accent: AccentMode): void {
+    this.accent = accent;
+    this.apply();
+    this.persist();
+  }
+
+  setWidth(width: WidthMode): void {
+    this.width = width;
+    this.apply();
+    this.persist();
+  }
+
+  setMotion(motion: MotionMode): void {
+    this.motion = motion;
+    this.apply();
+    this.persist();
+  }
+
+  resetAppearance(): void {
+    this.setTheme("dark");
+    this.accent = "violet";
+    this.width = "standard";
+    this.motion = "full";
+    this.radius = "balanced";
+    this.density = "comfortable";
+    this.apply();
+    this.persist();
   }
 
   setRadius(radius: RadiusMode): void {

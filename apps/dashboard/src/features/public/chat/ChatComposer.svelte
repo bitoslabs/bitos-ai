@@ -91,7 +91,20 @@
   let dragOver = $state(false);
   let listening = $state(false);
   let voiceAvailable = $state(false);
+  let voiceLang = $state<"en-US" | "lo-LA" | "th-TH">("en-US");
   let recognition: SpeechLike | null = null;
+
+  const voiceLangs: Array<{ code: "en-US" | "lo-LA" | "th-TH"; label: string }> = [
+    { code: "en-US", label: "EN" },
+    { code: "lo-LA", label: "LO" },
+    { code: "th-TH", label: "TH" },
+  ];
+
+  function cycleVoiceLang(): void {
+    const idx = voiceLangs.findIndex((item) => item.code === voiceLang);
+    voiceLang = voiceLangs[(idx + 1) % voiceLangs.length].code;
+    ui.toast(`Voice language: ${voiceLang}`, { tone: "info", dedupeKey: "voice-lang" });
+  }
 
   interface SpeechLike {
     continuous: boolean;
@@ -275,7 +288,7 @@
     const rec = new Ctor();
     rec.continuous = false;
     rec.interimResults = false;
-    rec.lang = "en-US";
+    rec.lang = voiceLang;
     rec.onresult = (event) => {
       const text = event.results[event.results.length - 1]?.[0]?.transcript?.trim() ?? "";
       if (text) input = input.trim() ? `${input.trim()} ${text}` : text;
@@ -399,8 +412,8 @@
       }}
     ></textarea>
 
-    <div class="flex flex-wrap items-center justify-between gap-2 px-1 pb-0.5 pt-1">
-      <div class="flex min-w-0 flex-wrap items-center gap-0.5">
+    <div class="flex items-center justify-between gap-2 px-1 pb-0.5 pt-1">
+      <div class="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
         <input
           bind:this={imageInputEl}
           type="file"
@@ -420,7 +433,7 @@
 
         <button
           type="button"
-          class={toolBtn}
+          class={cn(toolBtn, "shrink-0")}
           title="Attach file or image"
           aria-label="Attach file or image"
           onclick={() => fileInputEl?.click()}
@@ -429,7 +442,7 @@
         </button>
         <button
           type="button"
-          class={toolBtn}
+          class={cn(toolBtn, "shrink-0")}
           title="Attach image (vision)"
           aria-label="Attach image"
           onclick={() => imageInputEl?.click()}
@@ -437,7 +450,7 @@
           <ImageIcon class="size-3.5" />
         </button>
 
-        <div class="relative">
+        <div class="relative shrink-0">
           <button
             type="button"
             class={cn(toolBtn, templatesOpen && "bg-accent-soft text-accent")}
@@ -450,7 +463,7 @@
             }}
           >
             <LayoutTemplate class="size-3.5" />
-            <span class="hidden lg:inline">Templates</span>
+            <span class="hidden xl:inline">Templates</span>
           </button>
           {#if templatesOpen}
             <div
@@ -475,25 +488,25 @@
 
         <button
           type="button"
-          class={cn(toolBtn, webSearch && "bg-accent-soft text-accent hover:text-accent")}
+          class={cn(toolBtn, "shrink-0", webSearch && "bg-accent-soft text-accent hover:text-accent")}
           title="Web search (Wikipedia + DuckDuckGo context)"
           aria-label="Toggle web search"
           aria-pressed={webSearch}
           onclick={() => (webSearch = !webSearch)}
         >
           <Globe class="size-3.5" />
-          <span class="hidden lg:inline">Web search</span>
+          <span class="hidden xl:inline">Web</span>
         </button>
 
         <button
           type="button"
-          class={cn(toolBtn, systemActive && "text-accent")}
+          class={cn(toolBtn, "shrink-0", systemActive && "text-accent")}
           title="System prompt"
           aria-label="System prompt"
           onclick={() => onsystem?.()}
         >
           <Pencil class="size-3.5" />
-          <span class="hidden lg:inline">System</span>
+          <span class="hidden xl:inline">System</span>
           {#if systemActive}
             <span class="inline-block size-1.5 rounded-full bg-accent"></span>
           {/if}
@@ -502,45 +515,50 @@
         {#if voiceAvailable}
           <button
             type="button"
-            class={cn(toolBtn, listening && "bg-err-soft text-[var(--err)]")}
-            title={listening ? "Stop voice input" : "Voice input"}
+            class={cn(toolBtn, "shrink-0", listening && "bg-err-soft text-[var(--err)]")}
+            title={listening ? `Stop voice input (${voiceLang})` : `Voice input (${voiceLang})`}
             aria-label={listening ? "Stop voice input" : "Voice input"}
             aria-pressed={listening}
             onclick={toggleVoice}
           >
             <Mic class="size-3.5" />
           </button>
+          <button
+            type="button"
+            class="shrink-0 rounded px-1 py-0.5 font-mono text-[10px] font-semibold text-muted-2 transition hover:bg-surface-2 hover:text-fg"
+            title="Switch voice language (EN / LO / TH)"
+            aria-label="Switch voice language"
+            onclick={cycleVoiceLang}
+          >
+            {voiceLangs.find((item) => item.code === voiceLang)?.label ?? "EN"}
+          </button>
         {/if}
 
-        <span class="mx-1 hidden h-4 w-px bg-line sm:inline-block" aria-hidden="true"></span>
+        <span class="mx-1 hidden h-4 w-px shrink-0 bg-line sm:inline-block" aria-hidden="true"></span>
 
         <button
           type="button"
-          class={toolBtn}
-          title="Sampling parameters"
+          class={cn(toolBtn, "shrink-0")}
+          title={`Sampling: temp ${temperature.toFixed(1)}, top_p ${topP.toFixed(2)}, max ${maxTokens}`}
           onclick={() => onsampling?.()}
         >
           <SlidersHorizontal class="size-3.5" />
-          <span class="hidden lg:inline">Sampling</span>
+          <span class="hidden font-mono text-[10.5px] tabular sm:inline">
+            {temperature.toFixed(1)} · {maxTokens}
+          </span>
         </button>
         <span
-          class="hidden max-w-[140px] truncate rounded-lg bg-surface px-2 py-1 font-mono text-[10.5px] text-toned md:inline-block"
+          class="hidden max-w-[120px] shrink-0 truncate rounded-md bg-surface px-1.5 py-0.5 font-mono text-[10px] text-toned md:inline-block"
         >
           {modelLabel}
         </span>
       </div>
 
       <div class="flex shrink-0 items-center gap-2">
-        <span class="hidden text-[9.5px] text-muted-2 tabular xl:inline">
-          temp {temperature.toFixed(1)} · top_p {topP.toFixed(2)} · max {maxTokens}
-        </span>
-        <span class="hidden font-mono text-[9.5px] text-muted-2 2xl:inline">
-          Enter to send · Shift+Enter newline
-        </span>
         {#if streaming}
           <button
             type="button"
-            class="grid size-[34px] shrink-0 place-items-center rounded-[10px] bg-[var(--gradient-danger)] text-white shadow-sm transition hover:brightness-110 active:scale-95"
+            class="grid size-[34px] shrink-0 place-items-center rounded-[10px] bg-[var(--err)] text-white shadow-sm transition hover:brightness-110 active:scale-95"
             aria-label="Stop generation"
             title="Stop generation"
             onclick={() => onstop?.()}
@@ -550,7 +568,8 @@
         {:else}
           <button
             type="submit"
-            class="grid size-[34px] shrink-0 place-items-center rounded-[10px] bg-[var(--gradient-brand)] text-white shadow-[0_0_16px_var(--accent-glow)] transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-45 disabled:shadow-none"
+            style="background: var(--gradient-brand);"
+            class="grid size-[34px] shrink-0 place-items-center rounded-[10px] text-white shadow-[0_2px_10px_var(--accent-glow)] transition hover:brightness-110 active:scale-95 disabled:cursor-not-allowed disabled:opacity-40 disabled:shadow-none"
             aria-label="Send"
             title="Send (Enter)"
             disabled={!canSend}
@@ -561,9 +580,14 @@
       </div>
     </div>
   </div>
-  {#if dragOver}
-    <p class="mx-auto mt-1.5 max-w-[820px] text-center text-[10.5px] font-medium text-accent">
-      Drop files to attach (images or text/code)
-    </p>
-  {/if}
+  <div class="mx-auto mt-1.5 flex max-w-[820px] items-center justify-between px-1 text-[10px] text-muted-2">
+    <span class="tabular">
+      {#if dragOver}
+        <span class="font-medium text-accent">Drop files to attach (images or text/code)</span>
+      {:else}
+        temp {temperature.toFixed(1)} · top_p {topP.toFixed(2)} · max {maxTokens}
+      {/if}
+    </span>
+    <span class="hidden font-mono sm:inline">Enter to send · Shift+Enter newline</span>
+  </div>
 </form>

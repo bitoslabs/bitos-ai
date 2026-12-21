@@ -136,11 +136,11 @@
     </nav>
 
     <!-- Footer -->
-    <div class="shrink-0 p-3">
-      {#if !collapsed}
+    {#if !collapsed}
+      <div class="shrink-0 p-3">
         <button
           type="button"
-          class="mb-2 flex w-full items-center gap-2.5 rounded-[var(--radius-control)] border border-line bg-surface px-2.5 py-2 text-left transition hover:border-(--border-bright)"
+          class="flex w-full items-center gap-2.5 rounded-[var(--radius-control)] border border-line bg-surface px-2.5 py-2 text-left transition hover:border-(--border-bright)"
           onclick={() => go("/settings")}
         >
           <span class="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent">
@@ -159,21 +159,7 @@
             </span>
           </span>
         </button>
-      {/if}
-      <button
-        type="button"
-        class={cn(
-          "flex w-full items-center gap-2 rounded-[var(--radius-control)] px-2.5 py-1.5 text-[11.5px] font-medium text-muted transition hover:bg-surface-2 hover:text-fg",
-          collapsed && "justify-center px-0",
-        )}
-        onclick={() => ui.toggleTheme()}
-        title="Toggle theme"
-      >
-        {ui.resolvedTheme === "dark" ? "🌙" : "☀️"}
-        {#if !collapsed}
-          <span>{ui.resolvedTheme === "dark" ? "Dark mode" : "Light mode"}</span>
-        {/if}
-      </button>
-    </div>
+      </div>
+    {/if}
   {/if}
 </aside>

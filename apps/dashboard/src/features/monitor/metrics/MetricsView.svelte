@@ -344,8 +344,9 @@
   });
 </script>
 
-<PageHeader
-  eyebrow="Phase 6 · System Monitor"
+<div class="space-y-5 sm:space-y-6">
+  <PageHeader
+    eyebrow="Monitor · System Health"
   title="Metrics & Health Monitor"
   description="Polls /health/live, /health/ready, and Prometheus /metrics every 5s. Rolling history charts clean up automatically on route change."
   icon={Activity}
@@ -466,4 +467,5 @@
 <div class="grid gap-4 lg:grid-cols-2">
   <MetricsRuntimeCard node={nodeStatus} error={nodeError} />
   <MetricsDetectedCard raw={rawMetrics} scrape={metricsState} />
+</div>
 </div>

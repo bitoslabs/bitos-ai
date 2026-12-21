@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Cpu, Globe, Sparkles } from "@lucide/svelte";
+  import { ArrowDown, Cpu, Globe, Sparkles } from "@lucide/svelte";
   import type { ChatMessage } from "$lib/types";
   import { ui } from "$state/ui.svelte";
   import ChatMessageBubble from "./ChatMessageBubble.svelte";
@@ -9,14 +9,22 @@
     streaming,
     suggestions,
     onpick,
+    onregenerate,
+    onedit,
+    ondelete,
   }: {
     messages: ChatMessage[];
     streaming: boolean;
     suggestions: string[];
     onpick: (text: string) => void;
+    onregenerate?: (messageId: string) => void;
+    onedit?: (messageId: string, content: string) => void;
+    ondelete?: (messageId: string) => void;
   } = $props();
 
   let container: HTMLDivElement | undefined = $state();
+  let pinnedToBottom = $state(true);
+  let showJump = $state(false);
 
   const starterMeta = [
     { hint: "Protocol & architecture" },
@@ -25,20 +33,38 @@
     { hint: "General question" },
   ];
 
+  function handleScroll(): void {
+    if (!container) return;
+    const distance = container.scrollHeight - container.scrollTop - container.clientHeight;
+    pinnedToBottom = distance < 80;
+    showJump = distance > 180;
+  }
+
+  function jumpToLatest(): void {
+    if (!container) return;
+    container.scrollTo({ top: container.scrollHeight, behavior: "smooth" });
+    pinnedToBottom = true;
+    showJump = false;
+  }
+
   $effect(() => {
     const last = messages[messages.length - 1];
     void last?.content;
     void messages.length;
-    if (container) container.scrollTop = container.scrollHeight;
+    if (container && pinnedToBottom) {
+      container.scrollTop = container.scrollHeight;
+    }
   });
 </script>
 
-<div
-  bind:this={container}
-  class="min-h-0 flex-1 overflow-y-auto px-3.5 py-4 sm:px-5"
-  aria-live="polite"
-  aria-label="Chat messages"
->
+<div class="relative min-h-0 flex-1 overflow-hidden">
+  <div
+    bind:this={container}
+    onscroll={handleScroll}
+    class="h-full overflow-y-auto px-3.5 py-4 sm:px-5"
+    aria-live="polite"
+    aria-label="Chat messages"
+  >
   {#if messages.length === 0}
     <div class="mx-auto flex w-full max-w-[760px] flex-col items-center px-1 py-6 text-center">
       <img
@@ -93,13 +119,30 @@
       </div>
     </div>
   {:else}
-    <div class="mx-auto flex w-full max-w-[820px] flex-col gap-5">
-      {#each messages as message, index (index)}
+    <div class="mx-auto flex w-full max-w-[820px] flex-col gap-5 pb-4">
+      {#each messages as message, index (message.id ?? index)}
         <ChatMessageBubble
           {message}
           streaming={streaming && index === messages.length - 1 && message.role === "assistant"}
+          canAct={!streaming && Boolean(message.id)}
+          onregenerate={message.id ? () => onregenerate?.(message.id!) : undefined}
+          onedit={message.id ? (text) => onedit?.(message.id!, text) : undefined}
+          ondelete={message.id ? () => ondelete?.(message.id!) : undefined}
         />
       {/each}
     </div>
+  {/if}
+  </div>
+
+  {#if showJump && messages.length > 0}
+    <button
+      type="button"
+      class="absolute bottom-3 left-1/2 z-10 inline-flex -translate-x-1/2 items-center gap-1.5 rounded-full border border-line bg-panel/95 px-3 py-1.5 text-[11px] font-semibold text-fg shadow-md backdrop-blur transition hover:border-[var(--accent-border)] hover:text-accent"
+      aria-label="Jump to latest message"
+      onclick={jumpToLatest}
+    >
+      <ArrowDown class="size-3.5" />
+      Jump to latest
+    </button>
   {/if}
 </div>

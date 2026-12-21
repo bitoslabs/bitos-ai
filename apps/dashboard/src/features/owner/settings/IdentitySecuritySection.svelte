@@ -1,8 +1,17 @@
 <script lang="ts">
-  import { KeyRound, RefreshCw, ShieldCheck, ShieldAlert, UserRound, Eye, LogOut } from "@lucide/svelte";
+  import {
+    Eye,
+    KeyRound,
+    LogOut,
+    RefreshCw,
+    ShieldAlert,
+    ShieldCheck,
+    UserRound,
+  } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
-  import Card from "$components/Card.svelte";
+  import SettingsRow from "$components/SettingsRow.svelte";
+  import SettingsSection from "$components/SettingsSection.svelte";
   import { auth } from "$state/auth.svelte";
   import { ui } from "$state/ui.svelte";
   import { summarizeAdminSecurity, type SecurityCheck } from "./settings-helpers";
@@ -13,9 +22,7 @@
   let adminError = $state("");
   let loadingStatus = $state(false);
 
-  const checks = $derived<SecurityCheck[]>(
-    adminStatus ? summarizeAdminSecurity(adminStatus) : [],
-  );
+  const checks = $derived<SecurityCheck[]>(adminStatus ? summarizeAdminSecurity(adminStatus) : []);
 
   const toneClass: Record<string, string> = {
     ok: "badge-ok",
@@ -74,129 +81,132 @@
 
   $effect(() => {
     void auth.activeEndpointId;
-    void loadAdminStatus();
+    if (auth.apiKey) {
+      void loadAdminStatus();
+    } else {
+      adminStatus = null;
+      adminError = "Add an owner API key for this endpoint (Endpoints tab) to load the security summary.";
+    }
   });
 </script>
 
-<div class="space-y-5">
-  <Card
+<div class="space-y-9">
+  <SettingsSection
     title="Identity & permissions"
     description="Signing identities never leave your browser. Raw nsec keys are never requested or stored."
-    icon={UserRound}
   >
-    <div class="flex flex-wrap items-center gap-2 rounded-[var(--radius-widget)] border border-line bg-surface px-3 py-2.5">
-      {#if auth.mode === "none"}
-        <Eye class="size-4 text-muted-2" />
-        <span class="text-xs font-medium text-fg">No identity connected</span>
-      {:else}
-        <ShieldCheck class="size-4 text-[var(--ok)]" />
-        <span class="text-xs font-medium text-fg">
-          {auth.mode === "nip07" ? "NIP-07 signer" : "Watch-only identity"}
-        </span>
-      {/if}
-      {#if auth.npub}
-        <code class="max-w-full truncate font-mono text-[11px] text-muted">{auth.npub}</code>
-      {/if}
-      <Badge tone="accent">{auth.permissions.role}</Badge>
-      {#if auth.mode !== "none"}
-        <Button variant="outline" size="sm" icon={LogOut} onclick={disconnect} class="ml-auto">Disconnect</Button>
-      {/if}
-    </div>
-
-    <div class="mt-4 grid gap-4 sm:grid-cols-2">
-      <div class="rounded-[var(--radius-widget)] border border-line bg-surface p-4">
-        <div class="flex items-center gap-2">
-          <KeyRound class="size-4 text-accent" />
-          <h3 class="text-xs font-semibold text-fg">NIP-07 browser extension</h3>
-        </div>
-        <p class="mt-1 text-[11px] leading-relaxed text-muted">
-          Alby, nos2x, or Amber signs events without exposing the private key to the dashboard.
-        </p>
-        <div class="mt-3 flex flex-wrap items-center gap-2">
-          <Button variant="primary" size="sm" loading={busy} onclick={connectNip07}>
-            {auth.nip07Available ? "Connect NIP-07" : "Detect extension"}
-          </Button>
-          <span class="text-[10.5px] text-muted-2">
-            {auth.nip07Available ? "Extension detected" : "No window.nostr found"}
+    <SettingsRow
+      label="Current identity"
+      description="Identity mode, public key and effective permission scope for node actions."
+    >
+      <div class="flex flex-wrap items-center gap-2">
+        {#if auth.mode === "none"}
+          <span class="inline-flex items-center gap-1.5 text-xs font-medium text-muted">
+            <Eye class="size-3.5" />
+            No identity connected
           </span>
-        </div>
+        {:else}
+          <span class="inline-flex items-center gap-1.5 text-xs font-medium text-fg">
+            <ShieldCheck class="size-3.5 text-[var(--ok)]" />
+            {auth.mode === "nip07" ? "NIP-07 signer" : "Watch-only identity"}
+          </span>
+        {/if}
+        {#if auth.npub}
+          <code class="max-w-[180px] truncate font-mono text-[11px] text-muted" title={auth.npub}>
+            {auth.npub}
+          </code>
+        {/if}
+        <Badge tone="accent">{auth.permissions.role}</Badge>
+        {#if auth.mode !== "none"}
+          <Button variant="outline" size="sm" icon={LogOut} onclick={disconnect}>Disconnect</Button>
+        {/if}
       </div>
+    </SettingsRow>
 
-      <div class="rounded-[var(--radius-widget)] border border-line bg-surface p-4">
-        <div class="flex items-center gap-2">
-          <Eye class="size-4 text-accent" />
-          <h3 class="text-xs font-semibold text-fg">Watch mode (read-only)</h3>
-        </div>
-        <p class="mt-1 text-[11px] leading-relaxed text-muted">
-          Follow relays and inspect fleets with an npub. Never paste an nsec here.
-        </p>
-        <div class="mt-3 flex flex-wrap items-center gap-2">
+    <SettingsRow
+      label="NIP-07 browser extension"
+      description="Alby, nos2x or Amber signs events without exposing the private key to the dashboard."
+    >
+      <span class="text-[10.5px] text-muted-2">
+        {auth.nip07Available ? "Extension detected" : "No window.nostr found"}
+      </span>
+      <Button
+        variant="primary"
+        size="sm"
+        icon={KeyRound}
+        loading={busy}
+        onclick={connectNip07}
+      >
+        {auth.nip07Available ? "Connect NIP-07" : "Detect extension"}
+      </Button>
+    </SettingsRow>
+
+    <SettingsRow
+      label="Watch mode (read-only)"
+      description="Follow relays and inspect fleets with an npub. Never paste a raw nsec here."
+    >
+      <div class="flex flex-col items-end gap-1.5">
+        <div class="flex flex-wrap items-center gap-2">
           <input
-            class="input min-w-[180px] flex-1 font-mono"
+            class="input h-9 w-56 font-mono"
             placeholder="npub1…"
             bind:value={watchInput}
             aria-label="Watch npub"
           />
-          <Button variant="outline" size="sm" onclick={connectWatch}>Watch</Button>
+          <Button variant="outline" size="sm" icon={UserRound} onclick={connectWatch}>Watch</Button>
         </div>
         {#if auth.authError}
-          <p class="mt-2 text-[11px] text-[var(--err)]" role="alert">{auth.authError}</p>
+          <p class="max-w-[280px] text-right text-[10.5px] text-[var(--err)]" role="alert">
+            {auth.authError}
+          </p>
         {/if}
       </div>
-    </div>
+    </SettingsRow>
 
-    <div class="mt-4 rounded-[var(--radius-widget)] border border-line bg-surface p-4">
-      <div class="flex flex-wrap items-center justify-between gap-2">
-        <div class="flex items-center gap-2">
-          <ShieldAlert class="size-4 text-[var(--warn)]" />
-          <h3 class="text-xs font-semibold text-fg">Node API key</h3>
-        </div>
-        <div class="flex items-center gap-2">
-          <Badge tone={auth.apiKey ? "ok" : "muted"}>
-            {auth.apiKey ? "Key in session" : "No key"}
-          </Badge>
-          {#if auth.apiKey}
-            <Button variant="outline" size="sm" onclick={clearKey}>Clear key</Button>
-          {/if}
-        </div>
-      </div>
-      <p class="mt-1 text-[11px] leading-relaxed text-muted">
-        API keys are kept in memory and sessionStorage only for
-        <code class="font-mono text-[10.5px]"> {auth.activeEndpoint.label}</code>; values are never
-        rendered or logged once saved. Add or update a key from the Endpoints tab.
-      </p>
-    </div>
-  </Card>
+    <SettingsRow
+      label="Node API key"
+      description={`Kept in memory and sessionStorage only for ${auth.activeEndpoint.label}; values are never rendered or logged once saved.`}
+    >
+      <Badge tone={auth.apiKey ? "ok" : "muted"}>
+        <ShieldAlert class="size-3" />
+        {auth.apiKey ? "Key in session" : "No key"}
+      </Badge>
+      {#if auth.apiKey}
+        <Button variant="outline" size="sm" onclick={clearKey}>Clear key</Button>
+      {/if}
+    </SettingsRow>
+  </SettingsSection>
 
-  <Card
+  <SettingsSection
     title="Security summary"
     description="Read-only snapshot from /v1/admin/status. No secrets are ever displayed."
-    icon={ShieldCheck}
   >
-    <div class="mb-3 flex flex-wrap items-center gap-2">
-      <Button variant="outline" size="sm" icon={RefreshCw} loading={loadingStatus} onclick={loadAdminStatus}>
-        Refresh security summary
+    {#snippet actions()}
+      <Button
+        variant="outline"
+        size="sm"
+        icon={RefreshCw}
+        loading={loadingStatus}
+        onclick={loadAdminStatus}
+      >
+        Refresh
       </Button>
-      {#if adminError}
-        <span class="text-[11px] text-muted">{adminError}</span>
-      {/if}
-    </div>
+    {/snippet}
+
     {#if checks.length > 0}
-      <div class="grid gap-2 sm:grid-cols-2">
-        {#each checks as check (check.label)}
-          <div class="flex items-start justify-between gap-3 rounded-[var(--radius-widget)] border border-line bg-surface px-3 py-2.5">
-            <span class="text-[11px] font-medium text-muted">{check.label}</span>
-            <span class="min-w-0 break-words text-right text-[11px] font-semibold text-fg">{check.value}</span>
-          </div>
-        {/each}
-      </div>
-      <div class="mt-3 flex flex-wrap gap-1.5">
-        {#each checks as check (check.label)}
-          <span class="badge {toneClass[check.tone]}">{check.label}</span>
-        {/each}
-      </div>
-    {:else if !loadingStatus}
-      <p class="text-xs text-muted-2">No admin status loaded yet. Connect a node endpoint to inspect readiness, auth mode, CORS and limits.</p>
+      {#each checks as check (check.label)}
+        <SettingsRow label={check.label}>
+          <span class="badge {toneClass[check.tone]}">{check.value}</span>
+        </SettingsRow>
+      {/each}
+    {:else if loadingStatus}
+      <SettingsRow label="Loading security summary…" description="Probing /v1/admin/status" />
+    {:else}
+      <SettingsRow
+        label="No admin status loaded"
+        description={adminError ||
+          "Connect a node endpoint to inspect readiness, auth mode, CORS and limits."}
+      />
     {/if}
-  </Card>
+  </SettingsSection>
 </div>

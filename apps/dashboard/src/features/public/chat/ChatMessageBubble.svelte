@@ -8,10 +8,14 @@
     FileText,
     Globe,
     Lock,
+    Pencil,
+    RotateCcw,
+    Trash2,
     User,
     Zap,
   } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
+  import Button from "$components/Button.svelte";
   import Markdown from "$components/Markdown.svelte";
   import type { ChatMessage } from "$lib/types";
   import { cn, copyText, formatBytes, formatNumber, formatSats } from "$lib/utils";
@@ -20,12 +24,22 @@
   let {
     message,
     streaming = false,
+    canAct = false,
+    onregenerate,
+    onedit,
+    ondelete,
   }: {
     message: ChatMessage;
     streaming?: boolean;
+    canAct?: boolean;
+    onregenerate?: () => void;
+    onedit?: (content: string) => void;
+    ondelete?: () => void;
   } = $props();
 
   let copied = $state(false);
+  let editing = $state(false);
+  let editDraft = $state("");
   let timer: ReturnType<typeof setTimeout> | null = null;
 
   const isUser = $derived(message.role === "user");
@@ -74,6 +88,23 @@
       copied = false;
     }, 1600);
   }
+
+  function startEdit(): void {
+    editDraft = message.content;
+    editing = true;
+  }
+
+  function cancelEdit(): void {
+    editing = false;
+    editDraft = "";
+  }
+
+  function submitEdit(): void {
+    const next = editDraft.trim();
+    if (!next) return;
+    editing = false;
+    onedit?.(next);
+  }
 </script>
 
 <div class={cn("group flex w-full gap-2.5", isUser ? "justify-end" : "justify-start")}>
@@ -83,8 +114,9 @@
         "mt-0.5 grid size-[30px] shrink-0 place-items-center rounded-[10px] border",
         isError
           ? "border-[var(--err-border)] bg-err-soft text-[var(--err)]"
-          : "border-line bg-[var(--brand-gradient)] text-accent",
+          : "border-line text-accent",
       )}
+      style={!isError ? "background: var(--brand-gradient);" : undefined}
       aria-hidden="true"
     >
       {#if isError}
@@ -161,7 +193,27 @@
             {/each}
           </div>
         {/if}
-        {#if showUserText}
+        {#if editing}
+          <div class="w-[min(560px,76vw)] space-y-2">
+            <textarea
+              class="input !h-auto min-h-[84px] w-full resize-y bg-panel py-2 text-[13px] leading-relaxed text-fg"
+              aria-label="Edit message"
+              bind:value={editDraft}
+              onkeydown={(e) => {
+                if (e.key === "Enter" && !e.shiftKey) {
+                  e.preventDefault();
+                  submitEdit();
+                } else if (e.key === "Escape") {
+                  cancelEdit();
+                }
+              }}
+            ></textarea>
+            <div class="flex items-center justify-end gap-1.5">
+              <Button variant="ghost" size="sm" onclick={cancelEdit}>Cancel</Button>
+              <Button variant="primary" size="sm" onclick={submitEdit}>Save &amp; resend</Button>
+            </div>
+          </div>
+        {:else if showUserText}
           {message.content}
         {/if}
       {:else if message.content}
@@ -238,6 +290,41 @@
               <Copy class="size-3" />
             {/if}
           </button>
+        {/if}
+        {#if canAct && !editing}
+          {#if isUser && onedit}
+            <button
+              type="button"
+              class="btn btn-ghost btn-icon btn-sm !size-6 opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 max-sm:opacity-100"
+              aria-label="Edit and resend"
+              title="Edit & resend"
+              onclick={startEdit}
+            >
+              <Pencil class="size-3" />
+            </button>
+          {/if}
+          {#if !isUser && onregenerate}
+            <button
+              type="button"
+              class="btn btn-ghost btn-icon btn-sm !size-6 opacity-0 transition group-hover:opacity-100 focus-visible:opacity-100 max-sm:opacity-100"
+              aria-label="Regenerate response"
+              title="Regenerate"
+              onclick={() => onregenerate?.()}
+            >
+              <RotateCcw class="size-3" />
+            </button>
+          {/if}
+          {#if ondelete}
+            <button
+              type="button"
+              class="btn btn-ghost btn-icon btn-sm !size-6 opacity-0 transition hover:text-[var(--err)] group-hover:opacity-100 focus-visible:opacity-100 max-sm:opacity-100"
+              aria-label="Delete message"
+              title="Delete message"
+              onclick={() => ondelete?.()}
+            >
+              <Trash2 class="size-3" />
+            </button>
+          {/if}
         {/if}
       </div>
     {/if}

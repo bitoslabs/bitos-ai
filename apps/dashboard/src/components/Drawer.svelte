@@ -20,13 +20,20 @@
     onClose?: () => void;
   } = $props();
 
+  function portal(node: HTMLElement): () => void {
+    document.body.appendChild(node);
+    return () => {
+      node.remove();
+    };
+  }
+
   function close(): void {
     open = false;
     onClose?.();
   }
 
   function onKeydown(event: KeyboardEvent): void {
-    if (event.key === "Escape") close();
+    if (open && event.key === "Escape") close();
   }
 </script>
 
@@ -34,7 +41,8 @@
 
 {#if open}
   <div
-    class="fixed inset-0 z-[60] flex justify-end bg-[var(--scrim)] backdrop-blur-sm animate-fade"
+    {@attach portal}
+    class="fixed inset-0 z-[60] flex justify-end bg-[var(--scrim)] backdrop-blur-md animate-fade"
     role="presentation"
     onclick={(e) => {
       if (e.target === e.currentTarget) close();
