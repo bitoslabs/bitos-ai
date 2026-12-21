@@ -35,6 +35,8 @@ pub const KIND_NIP98_HTTP_AUTH: u16 = 27235;
 pub const DASHBOARD_DEV_ORIGIN: &str = "http://localhost:5173";
 /// Maximum allowed clock skew (seconds) for NIP-98 `created_at`.
 const NIP98_MAX_AGE_SECS: u64 = 60;
+/// Maximum number of distinct client buckets retained by [`RateLimiter`].
+const RATE_LIMITER_MAX_BUCKETS: usize = 4_096;
 
 /// Scope granted to a named API key.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -226,8 +228,23 @@ impl RateLimiter {
         let window = Duration::from_secs(60);
 
         let Ok(mut guard) = self.buckets.lock() else {
-            return Ok(());
+            return Err(1);
         };
+        if !guard.contains_key(client_key) && guard.len() >= RATE_LIMITER_MAX_BUCKETS {
+            guard.retain(|_, queue| {
+                queue
+                    .back()
+                    .is_some_and(|latest| now.duration_since(*latest) < window)
+            });
+            if guard.len() >= RATE_LIMITER_MAX_BUCKETS
+                && let Some(oldest_key) = guard
+                    .iter()
+                    .min_by_key(|(_, queue)| queue.back().copied())
+                    .map(|(key, _)| key.clone())
+            {
+                guard.remove(&oldest_key);
+            }
+        }
         let queue = guard.entry(client_key.to_owned()).or_default();
         while let Some(&oldest) = queue.front() {
             if now.duration_since(oldest) >= window {
@@ -280,11 +297,37 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
     diff == 0
 }
 
-/// Decode standard Base64 (RFC 4648, with or without `=` padding) for NIP-98 headers.
+/// Decode standard or URL-safe Base64 (RFC 4648, with or without `=` padding)
+/// for NIP-98 headers, rejecting non-canonical trailing bits and misplaced padding.
 pub(crate) fn decode_base64(input: &str) -> ApiResult<Vec<u8>> {
     let clean: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
     if clean.is_empty() {
         return Err(ApiError::Unauthorized("empty NIP-98 base64 payload".into()));
+    }
+
+    let pad_count = clean.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad_count > 2 {
+        return Err(ApiError::Unauthorized("invalid base64 padding".into()));
+    }
+    let data_len = clean.len() - pad_count;
+    if data_len == 0 || data_len % 4 == 1 {
+        return Err(ApiError::Unauthorized(
+            "invalid base64 payload length".into(),
+        ));
+    }
+    if pad_count > 0 {
+        if !clean.len().is_multiple_of(4) {
+            return Err(ApiError::Unauthorized("invalid base64 padding".into()));
+        }
+        let expected_pad = (4 - data_len % 4) % 4;
+        if expected_pad != pad_count {
+            return Err(ApiError::Unauthorized("invalid base64 padding".into()));
+        }
+    }
+    if clean[..data_len].contains(&b'=') {
+        return Err(ApiError::Unauthorized(
+            "invalid base64 padding position".into(),
+        ));
     }
 
     let val = |b: u8| -> Option<u8> {
@@ -298,14 +341,11 @@ pub(crate) fn decode_base64(input: &str) -> ApiResult<Vec<u8>> {
         }
     };
 
-    let mut out = Vec::with_capacity((clean.len() * 3) / 4);
+    let mut out = Vec::with_capacity((data_len * 3) / 4);
     let mut buf = 0u32;
     let mut bits = 0u32;
 
-    for &b in &clean {
-        if b == b'=' {
-            break;
-        }
+    for &b in &clean[..data_len] {
         let v = val(b).ok_or_else(|| ApiError::Unauthorized("invalid base64 character".into()))?;
         buf = (buf << 6) | u32::from(v);
         bits += 6;
@@ -313,6 +353,11 @@ pub(crate) fn decode_base64(input: &str) -> ApiResult<Vec<u8>> {
             bits -= 8;
             out.push(((buf >> bits) & 0xFF) as u8);
         }
+    }
+    if bits > 0 && (buf & ((1u32 << bits) - 1)) != 0 {
+        return Err(ApiError::Unauthorized(
+            "non-canonical base64 trailing bits".into(),
+        ));
     }
 
     Ok(out)
@@ -933,6 +978,40 @@ mod tests {
         );
         assert_eq!(required_scope(&Method::GET, "/v1/node/status"), None);
         assert_eq!(required_scope(&Method::GET, "/health"), None);
+    }
+
+    #[test]
+    fn decode_base64_rejects_malformed_padding_and_trailing_bits() {
+        assert_eq!(decode_base64("YWJj").unwrap(), b"abc");
+        assert_eq!(decode_base64("YWI=").unwrap(), b"ab");
+        assert_eq!(decode_base64("YQ==").unwrap(), b"a");
+        assert_eq!(decode_base64("YQ").unwrap(), b"a");
+        for bad in ["A", "YQ=", "YQ===", "YWJj=abc", "YWJj=", "YR==", "A==="] {
+            assert!(decode_base64(bad).is_err(), "expected rejection for {bad}");
+        }
+    }
+
+    #[test]
+    fn rate_limiter_evicts_stale_or_oldest_buckets_at_cap() {
+        let limiter = RateLimiter::new();
+        let mut recorded = 0u32;
+        while limiter.buckets.lock().unwrap().len() < RATE_LIMITER_MAX_BUCKETS {
+            limiter
+                .check_and_record(&format!("client-{recorded}"), 10)
+                .unwrap();
+            recorded += 1;
+        }
+        assert_eq!(recorded as usize, RATE_LIMITER_MAX_BUCKETS);
+        limiter.check_and_record("overflow-client", 10).unwrap();
+        assert!(limiter.buckets.lock().unwrap().len() <= RATE_LIMITER_MAX_BUCKETS);
+        assert!(
+            limiter
+                .buckets
+                .lock()
+                .unwrap()
+                .contains_key("overflow-client")
+        );
+        assert!(!limiter.buckets.lock().unwrap().contains_key("client-0"));
     }
 
     #[test]
