@@ -26,6 +26,8 @@ pub const NIP44_VERSION: u8 = 2;
 pub const NIP44_MIN_PLAINTEXT: usize = 1;
 /// Maximum plaintext size in bytes allowed by NIP-44 v2.
 pub const NIP44_MAX_PLAINTEXT: usize = 65_535;
+/// Upper bound on Base64-encoded NIP-44 payload size accepted for decryption.
+const NIP44_MAX_BASE64_PAYLOAD: usize = 131_072;
 
 // ---------------------------------------------------------------------------
 // Curve25519 / X25519 (RFC 7748) — pure Rust, zero unsafe
@@ -441,10 +443,16 @@ fn unpad_plaintext(padded: &[u8]) -> NetResult<Vec<u8>> {
     }
     let unpadded_len = usize::from(u16::from_be_bytes([padded[0], padded[1]]));
     if unpadded_len == 0
+        || !(NIP44_MIN_PLAINTEXT..=NIP44_MAX_PLAINTEXT).contains(&unpadded_len)
         || padded.len() != 2 + calc_padded_len(unpadded_len)
         || 2 + unpadded_len > padded.len()
     {
         return Err(NetError::Nostr("invalid NIP-44 padding length".into()));
+    }
+    if padded[2 + unpadded_len..].iter().any(|&byte| byte != 0) {
+        return Err(NetError::Nostr(
+            "invalid NIP-44 padding bytes (expected zero padding)".into(),
+        ));
     }
     Ok(padded[2..2 + unpadded_len].to_vec())
 }
@@ -482,9 +490,35 @@ fn base64_encode(bytes: &[u8]) -> String {
 }
 
 fn base64_decode(input: &str) -> NetResult<Vec<u8>> {
+    if input.is_empty() || input.len() > NIP44_MAX_BASE64_PAYLOAD {
+        return Err(NetError::Nostr(
+            "invalid NIP-44 Base64 payload length".into(),
+        ));
+    }
     let bytes = input.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
-        return Err(NetError::Nostr("invalid base64 payload length".into()));
+    let pad_count = bytes.iter().rev().take_while(|&&b| b == b'=').count();
+    if pad_count > 2 {
+        return Err(NetError::Nostr("invalid NIP-44 Base64 padding".into()));
+    }
+    let data_len = bytes.len() - pad_count;
+    if data_len == 0 || data_len % 4 == 1 {
+        return Err(NetError::Nostr(
+            "invalid NIP-44 Base64 payload length".into(),
+        ));
+    }
+    if pad_count > 0 {
+        if !bytes.len().is_multiple_of(4) {
+            return Err(NetError::Nostr("invalid NIP-44 Base64 padding".into()));
+        }
+        let expected_pad = (4 - data_len % 4) % 4;
+        if expected_pad != pad_count {
+            return Err(NetError::Nostr("invalid NIP-44 Base64 padding".into()));
+        }
+    }
+    if bytes[..data_len].contains(&b'=') {
+        return Err(NetError::Nostr(
+            "invalid NIP-44 Base64 padding position".into(),
+        ));
     }
     let decode_val = |b: u8| -> Option<u32> {
         match b {
@@ -497,34 +531,23 @@ fn base64_decode(input: &str) -> NetResult<Vec<u8>> {
         }
     };
 
-    let mut out = Vec::with_capacity((bytes.len() / 4) * 3);
-    for chunk in bytes.as_chunks::<4>().0 {
-        let v0 = decode_val(chunk[0])
-            .ok_or_else(|| NetError::Nostr("invalid base64 character".into()))?;
-        let v1 = decode_val(chunk[1])
-            .ok_or_else(|| NetError::Nostr("invalid base64 character".into()))?;
-        let pad2 = chunk[2] == b'=';
-        let pad3 = chunk[3] == b'=';
-        let v2 = if pad2 {
-            0
-        } else {
-            decode_val(chunk[2])
-                .ok_or_else(|| NetError::Nostr("invalid base64 character".into()))?
-        };
-        let v3 = if pad3 {
-            0
-        } else {
-            decode_val(chunk[3])
-                .ok_or_else(|| NetError::Nostr("invalid base64 character".into()))?
-        };
-        let triple = (v0 << 18) | (v1 << 12) | (v2 << 6) | v3;
-        out.push(((triple >> 16) & 0xFF) as u8);
-        if !pad2 {
-            out.push(((triple >> 8) & 0xFF) as u8);
+    let mut out = Vec::with_capacity((data_len / 4) * 3);
+    let mut buf = 0u32;
+    let mut bits = 0u32;
+    for &b in &bytes[..data_len] {
+        let value =
+            decode_val(b).ok_or_else(|| NetError::Nostr("invalid base64 character".into()))?;
+        buf = (buf << 6) | value;
+        bits += 6;
+        if bits >= 8 {
+            bits -= 8;
+            out.push(((buf >> bits) & 0xFF) as u8);
         }
-        if !pad3 {
-            out.push((triple & 0xFF) as u8);
-        }
+    }
+    if bits > 0 && (buf & ((1u32 << bits) - 1)) != 0 {
+        return Err(NetError::Nostr(
+            "non-canonical NIP-44 Base64 trailing bits".into(),
+        ));
     }
     Ok(out)
 }
@@ -608,6 +631,12 @@ impl Nip44Cipher {
         if raw.len() < 1 + 32 + 34 + 32 {
             return Err(NetError::Nostr("NIP-44 payload too short".into()));
         }
+        let max_raw = 1 + 32 + 2 + calc_padded_len(NIP44_MAX_PLAINTEXT) + 32;
+        if raw.len() > max_raw {
+            return Err(NetError::Nostr(
+                "NIP-44 payload exceeds maximum size".into(),
+            ));
+        }
         if raw[0] != NIP44_VERSION {
             return Err(NetError::Nostr(format!(
                 "unsupported NIP-44 version {}",
@@ -662,5 +691,17 @@ mod tests {
         tampered[last] = if tampered[last] == b'A' { b'B' } else { b'A' };
         let tampered = String::from_utf8(tampered).unwrap();
         assert!(provider_cipher.decrypt(&tampered).is_err());
+
+        // Non-canonical Base64 (trailing bits/padding placement) is rejected.
+        assert!(base64_decode("YR==").is_err());
+        assert!(base64_decode("YQ=").is_err());
+        assert!(base64_decode("YWJj=AAAA").is_err());
+
+        // Non-zero padding bytes inside an authenticated plaintext are rejected.
+        let non_zero_padded = vec![
+            0u8, 2, b'o', b'k', 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0,
+        ];
+        assert!(unpad_plaintext(&non_zero_padded).is_err());
     }
 }

@@ -67,6 +67,14 @@ impl TensorFrame {
         }
 
         let dims = tensor.shape().dims();
+        let ndim = u16::try_from(dims.len())
+            .map_err(|_| NetError::P2p("tensor frame rank exceeds u16 limit".into()))?;
+        let mut encoded_dims = Vec::with_capacity(dims.len());
+        for &dim in dims {
+            encoded_dims.push(u32::try_from(dim).map_err(|_| {
+                NetError::P2p(format!("tensor frame dimension {dim} exceeds u32 limit"))
+            })?);
+        }
         let data = tensor.to_vec_f32()?;
         let (scale, payload) = match codec {
             ActivationCodec::F32 => {
@@ -96,17 +104,19 @@ impl TensorFrame {
             }
         };
 
+        let payload_len = u32::try_from(payload.len())
+            .map_err(|_| NetError::P2p("tensor frame payload exceeds u32 limit".into()))?;
         let header_len = 4 + 1 + 1 + 2 + dims.len() * 4 + 4 + 4;
         let mut frame = Vec::with_capacity(header_len + payload.len() + 4);
         frame.extend_from_slice(&FRAME_MAGIC);
         frame.push(FRAME_VERSION);
         frame.push(codec as u8);
-        frame.extend_from_slice(&(dims.len() as u16).to_le_bytes());
-        for &d in dims {
-            frame.extend_from_slice(&(d as u32).to_le_bytes());
+        frame.extend_from_slice(&ndim.to_le_bytes());
+        for d in encoded_dims {
+            frame.extend_from_slice(&d.to_le_bytes());
         }
         frame.extend_from_slice(&scale.to_le_bytes());
-        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(&payload_len.to_le_bytes());
         frame.extend_from_slice(&payload);
 
         let checksum = fnv1a_32(&frame);
@@ -115,6 +125,7 @@ impl TensorFrame {
     }
 
     /// Decode and checksum-verify a binary tensor frame back into an `F32` [`Tensor`].
+    #[allow(clippy::too_many_lines)]
     pub fn decode(bytes: &[u8]) -> NetResult<Tensor> {
         if bytes.len() < 20 {
             return Err(NetError::P2p("tensor frame too short".into()));
@@ -146,7 +157,14 @@ impl TensorFrame {
         let ndim = usize::from(u16::from_le_bytes([bytes[6], bytes[7]]));
 
         let mut cursor = 8usize;
-        if cursor + ndim * 4 + 8 > body_len {
+        let dims_bytes = ndim
+            .checked_mul(4)
+            .ok_or_else(|| NetError::P2p("tensor frame dimension table overflow".into()))?;
+        let header_end = cursor
+            .checked_add(dims_bytes)
+            .and_then(|v| v.checked_add(8))
+            .ok_or_else(|| NetError::P2p("tensor frame header length overflow".into()))?;
+        if header_end > body_len {
             return Err(NetError::P2p("truncated tensor frame header".into()));
         }
         let mut dims = Vec::with_capacity(ndim);
@@ -180,7 +198,10 @@ impl TensorFrame {
         ]) as usize;
         cursor += 4;
 
-        if cursor + payload_len != body_len {
+        let payload_end = cursor
+            .checked_add(payload_len)
+            .ok_or_else(|| NetError::P2p("tensor frame payload length overflow".into()))?;
+        if payload_end != body_len {
             return Err(NetError::P2p(
                 "tensor frame payload length does not match frame size".into(),
             ));
@@ -189,7 +210,10 @@ impl TensorFrame {
 
         let values = match codec {
             ActivationCodec::F32 => {
-                if payload.len() != expected_numel * 4 {
+                let expected_bytes = expected_numel
+                    .checked_mul(4)
+                    .ok_or_else(|| NetError::P2p("F32 tensor payload size overflow".into()))?;
+                if payload.len() != expected_bytes {
                     return Err(NetError::P2p("F32 tensor payload size mismatch".into()));
                 }
                 payload
@@ -200,7 +224,10 @@ impl TensorFrame {
                     .collect::<Vec<f32>>()
             }
             ActivationCodec::F16 => {
-                if payload.len() != expected_numel * 2 {
+                let expected_bytes = expected_numel
+                    .checked_mul(2)
+                    .ok_or_else(|| NetError::P2p("F16 tensor payload size overflow".into()))?;
+                if payload.len() != expected_bytes {
                     return Err(NetError::P2p("F16 tensor payload size mismatch".into()));
                 }
                 payload
@@ -211,6 +238,11 @@ impl TensorFrame {
                     .collect::<Vec<f32>>()
             }
             ActivationCodec::Int8 => {
+                if !scale.is_finite() || scale <= 0.0 {
+                    return Err(NetError::P2p(format!(
+                        "INT8 tensor frame has invalid scale {scale}"
+                    )));
+                }
                 if payload.len() != expected_numel {
                     return Err(NetError::P2p("INT8 tensor payload size mismatch".into()));
                 }
@@ -222,5 +254,66 @@ impl TensorFrame {
         };
 
         Ok(Tensor::from_slice(&values, Shape::new(dims))?)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn frame_with_parts(codec: u8, dims: &[u32], scale: f32, payload: &[u8]) -> Vec<u8> {
+        let mut frame = Vec::new();
+        frame.extend_from_slice(&FRAME_MAGIC);
+        frame.push(FRAME_VERSION);
+        frame.push(codec);
+        frame.extend_from_slice(&(dims.len() as u16).to_le_bytes());
+        for &dim in dims {
+            frame.extend_from_slice(&dim.to_le_bytes());
+        }
+        frame.extend_from_slice(&scale.to_le_bytes());
+        frame.extend_from_slice(&(payload.len() as u32).to_le_bytes());
+        frame.extend_from_slice(payload);
+        let crc = fnv1a_32(&frame);
+        frame.extend_from_slice(&crc.to_le_bytes());
+        frame
+    }
+
+    #[test]
+    fn decode_rejects_malformed_headers_scales_and_overflowing_shapes() {
+        // Dimension table claiming huge ndim in a tiny frame (would previously overflow/panic).
+        let mut huge_header = Vec::new();
+        huge_header.extend_from_slice(&FRAME_MAGIC);
+        huge_header.push(FRAME_VERSION);
+        huge_header.push(ActivationCodec::F32 as u8);
+        huge_header.extend_from_slice(&u16::MAX.to_le_bytes());
+        huge_header.extend_from_slice(&0u32.to_le_bytes());
+        let crc = fnv1a_32(&huge_header);
+        huge_header.extend_from_slice(&crc.to_le_bytes());
+        assert!(TensorFrame::decode(&huge_header).is_err());
+
+        // Shape product overflow.
+        let overflow = frame_with_parts(
+            ActivationCodec::F32 as u8,
+            &[u32::MAX, u32::MAX, u32::MAX],
+            1.0,
+            &[],
+        );
+        assert!(TensorFrame::decode(&overflow).is_err());
+
+        // INT8 scale must be finite and positive.
+        for bad_scale in [0.0f32, -1.0, f32::NAN, f32::INFINITY] {
+            let frame = frame_with_parts(ActivationCodec::Int8 as u8, &[1], bad_scale, &[7]);
+            assert!(TensorFrame::decode(&frame).is_err());
+        }
+
+        // Payload length mismatch in header.
+        let mut mismatch =
+            frame_with_parts(ActivationCodec::F32 as u8, &[1], 1.0, &0.0f32.to_le_bytes());
+        let len_offset = 4 + 1 + 1 + 2 + 4 + 4;
+        let body_len = mismatch.len() - 4;
+        mismatch[len_offset..len_offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+        let crc = fnv1a_32(&mismatch[..body_len]);
+        mismatch[body_len..].copy_from_slice(&crc.to_le_bytes());
+        assert!(TensorFrame::decode(&mismatch).is_err());
     }
 }
