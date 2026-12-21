@@ -68,6 +68,18 @@ cargo build -p bitos-ai-cli
 
 ## 4. Step-by-Step 3-Device E2E Execution
 
+### Seed Full E2E Fixtures & Live Relay Events
+```bash
+# Generate all fixtures into data/e2e_fixtures/ (6 providers, 5 jobs, 11 Nostr templates, split-sats)
+python3 scripts/seed_e2e_relay.py
+
+# Also publish live BIP-340 signed events using .env.e2e keys to ws://192.168.2.9:8080,8081
+python3 scripts/seed_e2e_relay.py --publish
+
+# Register all 6 WorkerProfiles into a running Hub API
+python3 scripts/seed_e2e_relay.py --register-hub http://192.168.2.8:8080
+```
+
 ### Step 0 — Probe Local Relays (`192.168.2.9:8080` & `:8081`)
 ```bash
 ./scripts/e2e_3device_relay.sh probe
