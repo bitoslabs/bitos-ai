@@ -81,4 +81,13 @@
     color: var(--fg);
     font-weight: 600;
   }
+  .markdown-body :global(img) {
+    display: block;
+    max-width: 100%;
+    max-height: 420px;
+    margin: 0.6rem 0;
+    border-radius: var(--radius-widget);
+    border: 1px solid var(--border);
+    object-fit: contain;
+  }
 </style>

@@ -299,9 +299,28 @@ export interface ModelInfo {
   [key: string]: unknown;
 }
 
+export interface ChatAttachment {
+  id: string;
+  name: string;
+  type: string;
+  size: number;
+  kind: "image" | "text";
+  /** Data URL for images, truncated content for text files. */
+  dataUrl?: string;
+  text?: string;
+}
+
+export interface ChatSource {
+  title: string;
+  url: string;
+  snippet: string;
+  source: "wikipedia" | "duckduckgo" | string;
+}
+
 export interface ChatMessage {
   role: "system" | "user" | "assistant" | "tool";
   content: string;
+  attachments?: ChatAttachment[];
   meta?: {
     model?: string;
     latencyMs?: number;
@@ -309,6 +328,8 @@ export interface ChatMessage {
     tokens?: number;
     e2ee?: boolean;
     error?: boolean;
+    sources?: ChatSource[];
+    webSearch?: boolean;
   };
 }
 

@@ -22,9 +22,8 @@
 
   const badgeFor = (path: string): string | number | null => {
     if (path === "/tasks") return jobs.openTasksCount || null;
-    if (path === "/relays") return relays.enabledUrls.length || null;
+    if (path === "/relays") return relays.connectedCount || null;
     if (path === "/chat") return "E2EE";
-    if (path === "/marketplace") return "31990";
     return null;
   };
 
@@ -89,7 +88,7 @@
             <span class="block truncate font-display text-[0.9rem] font-bold tracking-[-0.02em] text-fg">
               BitOS <span class="text-accent">Intelligence</span>
             </span>
-            <span class="block truncate text-[10px] text-muted-2">Local-First AI · Svelte 5</span>
+            <span class="block truncate text-[10px] text-muted-2">Local-First AI · Nostr</span>
           </span>
         </button>
         <button

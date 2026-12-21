@@ -1,5 +1,14 @@
 <script lang="ts">
-  import { Lock, Server, ShieldCheck, SlidersHorizontal, Zap } from "@lucide/svelte";
+  import {
+    Globe,
+    Lock,
+    Pencil,
+    Paperclip,
+    Server,
+    ShieldCheck,
+    SlidersHorizontal,
+    Zap,
+  } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
@@ -15,7 +24,11 @@
     topP,
     maxTokens,
     seed,
+    webSearch = false,
+    systemActive = false,
+    attachmentsCount = 0,
     onsampling,
+    onsystem,
   }: {
     target: ChatTarget | undefined;
     isDvm: boolean;
@@ -24,7 +37,11 @@
     topP: number;
     maxTokens: number;
     seed: string;
+    webSearch?: boolean;
+    systemActive?: boolean;
+    attachmentsCount?: number;
     onsampling: () => void;
+    onsystem?: () => void;
   } = $props();
 </script>
 
@@ -124,5 +141,44 @@
       <Zap class="mt-0.5 size-3 shrink-0 text-accent" />
       Sampling is sent on the next request with top_p, max_tokens, temperature and optional seed.
     </div>
+  </Card>
+
+  <Card title="Session tools" icon={Globe}>
+    <div class="space-y-2.5 text-xs">
+      <div class="flex items-center justify-between gap-3 border-b border-line pb-2.5">
+        <span class="inline-flex items-center gap-1.5 text-muted">
+          <Globe class="size-3.5" />
+          Web search
+        </span>
+        <span class="badge {webSearch ? 'badge-info' : 'badge-muted'}">
+          {webSearch ? "On · Wikipedia + DDG" : "Off"}
+        </span>
+      </div>
+      <div class="flex items-center justify-between gap-3 border-b border-line pb-2.5">
+        <span class="inline-flex items-center gap-1.5 text-muted">
+          <Pencil class="size-3.5" />
+          System prompt
+        </span>
+        <button
+          type="button"
+          class="badge {systemActive ? 'badge-accent' : 'badge-muted'}"
+          title="Edit system prompt"
+          onclick={() => onsystem?.()}
+        >
+          {systemActive ? "Active" : "None"}
+        </button>
+      </div>
+      <div class="flex items-center justify-between gap-3">
+        <span class="inline-flex items-center gap-1.5 text-muted">
+          <Paperclip class="size-3.5" />
+          Attachments
+        </span>
+        <span class="font-mono text-fg">{attachmentsCount}/4</span>
+      </div>
+    </div>
+    <p class="mt-3 text-[10.5px] leading-relaxed text-muted-2">
+      Attach images or text/code files from the composer (or drag &amp; drop). Images are sent as
+      multimodal content parts; text files become prompt context.
+    </p>
   </Card>
 </aside>

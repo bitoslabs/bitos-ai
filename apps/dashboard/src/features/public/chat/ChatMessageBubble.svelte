@@ -5,6 +5,8 @@
     CircleExclamationPoint,
     Clock,
     Copy,
+    FileText,
+    Globe,
     Lock,
     User,
     Zap,
@@ -12,7 +14,7 @@
   import Badge from "$components/Badge.svelte";
   import Markdown from "$components/Markdown.svelte";
   import type { ChatMessage } from "$lib/types";
-  import { cn, copyText, formatNumber, formatSats } from "$lib/utils";
+  import { cn, copyText, formatBytes, formatNumber, formatSats } from "$lib/utils";
   import { ui } from "$state/ui.svelte";
 
   let {
@@ -41,6 +43,13 @@
     ),
   );
   const showCopy = $derived(message.content.trim().length > 0 && !streaming);
+  const isPlaceholderText = $derived(
+    message.content === "See attached image." || message.content === "See attached file.",
+  );
+  const showUserText = $derived(
+    message.content.trim().length > 0 &&
+      (!isPlaceholderText || !(message.attachments && message.attachments.length > 0)),
+  );
   const tokensPerSecond = $derived.by(() => {
     if (!meta?.tokens || !meta?.latencyMs || meta.latencyMs <= 0) return null;
     return meta.tokens / (meta.latencyMs / 1000);
@@ -124,7 +133,37 @@
       )}
     >
       {#if isUser}
-        {message.content}
+        {#if message.attachments && message.attachments.length > 0}
+          <div class="mb-2 flex flex-wrap gap-2">
+            {#each message.attachments as att (att.id)}
+              {#if att.kind === "image" && att.dataUrl}
+                <a
+                  href={att.dataUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  title={att.name}
+                  class="block overflow-hidden rounded-[var(--radius-widget-sm)] border border-line"
+                >
+                  <img
+                    src={att.dataUrl}
+                    alt={att.name}
+                    class="max-h-48 max-w-full object-contain"
+                  />
+                </a>
+              {:else}
+                <span
+                  class="inline-flex items-center gap-1.5 rounded-lg border border-line bg-surface px-2 py-1 text-[10.5px] text-toned"
+                >
+                  <FileText class="size-3 shrink-0 text-accent" />
+                  {att.name} · {formatBytes(att.size)}
+                </span>
+              {/if}
+            {/each}
+          </div>
+        {/if}
+        {#if showUserText}
+          {message.content}
+        {/if}
       {:else if message.content}
         <Markdown source={message.content} />
         {#if streaming}
@@ -150,6 +189,12 @@
           <Badge tone="accent">
             <Lock class="size-3" />
             NIP-44
+          </Badge>
+        {/if}
+        {#if meta?.webSearch}
+          <Badge tone="info">
+            <Globe class="size-3" />
+            Web
           </Badge>
         {/if}
         {#if meta?.model}
@@ -194,6 +239,32 @@
             {/if}
           </button>
         {/if}
+      </div>
+    {/if}
+
+    {#if !isUser && meta?.sources && meta.sources.length > 0}
+      <div class="mt-2 w-full rounded-[var(--radius-widget)] border border-line bg-surface px-3 py-2">
+        <div class="mb-1 flex items-center gap-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-2">
+          <Globe class="size-3" />
+          Web sources ({meta.sources.length})
+        </div>
+        <ol class="space-y-1.5">
+          {#each meta.sources as source, index (source.url)}
+            {#if /^https?:\/\//i.test(source.url)}
+              <li class="text-[11px] leading-snug">
+                <a
+                  href={source.url}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  class="text-accent hover:underline"
+                >[{index + 1}] {source.title}</a>
+                {#if source.snippet}
+                  <span class="mt-0.5 block line-clamp-2 text-[10.5px] text-muted-2">{source.snippet}</span>
+                {/if}
+              </li>
+            {/if}
+          {/each}
+        </ol>
       </div>
     {/if}
   </div>

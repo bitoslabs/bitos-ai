@@ -310,7 +310,20 @@ export class BitosApiClient {
     const started = performance.now();
     const body: Record<string, unknown> = {
       model: options.model && options.model !== "" ? options.model : "default",
-      messages: messages.map(({ role, content }) => ({ role, content })),
+      messages: messages.map((message) => {
+        const images = (message.attachments ?? []).filter((a) => a.kind === "image" && a.dataUrl);
+        if (images.length === 0) return { role: message.role, content: message.content };
+        return {
+          role: message.role,
+          content: [
+            { type: "text", text: message.content },
+            ...images.map((image) => ({
+              type: "image_url",
+              image_url: { url: image.dataUrl },
+            })),
+          ],
+        };
+      }),
       stream: true,
     };
     if (options.maxTokens !== undefined) body.max_tokens = options.maxTokens;

@@ -209,8 +209,12 @@ export function renderMarkdown(source: string): string {
   let codeLines: string[] = [];
   let listOpen = false;
 
-  const inline = (line: string): string =>
-    line
+  const safeImageUrl = (url: string): boolean =>
+    /^https?:\/\//i.test(url) ||
+    /^data:image\/(png|jpe?g|webp|gif);base64,[a-z0-9+/=]+$/i.test(url);
+
+  const inline = (line: string): string => {
+    let out = line
       .replace(/`([^`]+)`/g, "<code>$1</code>")
       .replace(/\*\*([^*]+)\*\*/g, "<strong>$1</strong>")
       .replace(/(^|[^*])\*([^*\n]+)\*/g, "$1<em>$2</em>")
@@ -218,6 +222,13 @@ export function renderMarkdown(source: string): string {
         /\[([^\]]+)\]\((https?:\/\/[^\s)]+)\)/g,
         '<a href="$2" target="_blank" rel="noopener noreferrer">$1</a>',
       );
+    out = out.replace(/!\[([^\]]*)\]\(([^\s)]+)\)/g, (match, alt: string, url: string) =>
+      safeImageUrl(url)
+        ? `<img src="${url}" alt="${alt}" loading="lazy" class="chat-md-image" />`
+        : match,
+    );
+    return out;
+  };
 
   for (const line of lines) {
     if (line.trim().startsWith("```")) {

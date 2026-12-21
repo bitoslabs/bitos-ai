@@ -2,6 +2,7 @@
   import {
     CircleCheck,
     CircleExclamationPoint,
+    Image as ImageIcon,
     Lock,
     MessageSquare,
     PanelRight,
@@ -17,16 +18,18 @@
   import PageHeader from "$components/PageHeader.svelte";
   import StatusDot from "$components/StatusDot.svelte";
   import { router } from "$lib/router.svelte";
-  import type { ChatMessage, ChatOptions } from "$lib/types";
+  import type { ChatAttachment, ChatMessage, ChatOptions, ChatSource } from "$lib/types";
   import { auth } from "$state/auth.svelte";
   import { nodes } from "$state/nodes.svelte";
   import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
   import { ApiError } from "$services/api-client";
+  import { buildSearchContext, searchWeb } from "$services/web-search";
   import ChatComposer from "./ChatComposer.svelte";
   import ChatInspector from "./ChatInspector.svelte";
   import ChatMessages from "./ChatMessages.svelte";
   import ChatSamplingDrawer from "./ChatSamplingDrawer.svelte";
+  import ChatSystemDrawer from "./ChatSystemDrawer.svelte";
   import {
     buildChatTargets,
     clearStoredChatTarget,
@@ -47,6 +50,10 @@
   let endpointErrorHint = $state<string | null>(null);
   let samplingOpen = $state(false);
   let inspectorOpen = $state(false);
+  let systemOpen = $state(false);
+  let attachments = $state<ChatAttachment[]>([]);
+  let webSearch = $state(false);
+  let systemPrompt = $state("");
   let selectedTargetId = $state("local");
   let extraTarget = $state<ChatTarget | null>(null);
   let focusRequest = $state(0);
@@ -149,27 +156,52 @@
   function clearChat(): void {
     if (streaming) stop();
     messages = [];
+    attachments = [];
     clearErrors();
     ui.toast("Chat cleared", { tone: "info", dedupeKey: "chat-clear" });
   }
 
+  function openImageGenTask(): void {
+    try {
+      sessionStorage.setItem(
+        "bitos.tasks.prefill",
+        JSON.stringify({ service: "image-gen", node: selectedTarget?.nodeId ?? null }),
+      );
+    } catch {
+      // sessionStorage may be unavailable
+    }
+    router.navigate("/tasks");
+  }
+
   async function send(overrideText?: string): Promise<void> {
-    const text = (overrideText ?? input).trim();
-    if (!text || streaming) return;
+    const typed = (overrideText ?? input).trim();
+    const outgoing = [...attachments];
+    if ((!typed && outgoing.length === 0) || streaming) return;
     const target = selectedTarget;
     if (!target) return;
 
     clearErrors();
     input = "";
+    attachments = [];
+    const modelWasWeb = webSearch;
+    const promptText =
+      typed || (outgoing.some((item) => item.kind === "image") ? "See attached image." : "See attached file.");
 
-    messages = [...messages, { role: "user", content: text }];
+    messages = [
+      ...messages,
+      {
+        role: "user",
+        content: promptText,
+        attachments: outgoing.length > 0 ? outgoing : undefined,
+      },
+    ];
     const assistantIndex = messages.length;
     messages = [
       ...messages,
       {
         role: "assistant",
         content: "",
-        meta: { model: activeModel, e2ee: target.type === "dvm" },
+        meta: { model: activeModel, e2ee: target.type === "dvm", webSearch: modelWasWeb || undefined },
       },
     ];
 
@@ -178,6 +210,7 @@
     controller = ctrl;
     const started = performance.now();
     let tokenCount = 0;
+    let sources: ChatSource[] = [];
 
     const patchAssistant = (patch: Partial<ChatMessage>) => {
       messages = messages.map((msg, i) => (i === assistantIndex ? { ...msg, ...patch } : msg));
@@ -201,6 +234,8 @@
         latencyMs: Math.round(latencyMs ?? performance.now() - started),
         tokens: count,
         costSats: estimateCostSats(target, count),
+        sources: sources.length > 0 ? sources : undefined,
+        webSearch: modelWasWeb || undefined,
       });
     };
     const handleError = (error: Error) => {
@@ -224,6 +259,8 @@
                 e2ee: target.type === "dvm",
                 latencyMs: Math.round(performance.now() - started),
                 tokens: tokenCount,
+                sources: sources.length > 0 ? sources : undefined,
+                webSearch: modelWasWeb || undefined,
               },
             }
           : msg,
@@ -231,11 +268,56 @@
     };
 
     try {
+      let systemContext = systemPrompt.trim();
+
+      if (modelWasWeb && typed) {
+        const found = await searchWeb(typed, { signal: ctrl.signal, limit: 4 }).catch(() => [] as ChatSource[]);
+        if (ctrl.signal.aborted) return;
+        sources = found;
+        if (sources.length > 0) {
+          const context = buildSearchContext(sources);
+          systemContext = systemContext ? `${systemContext}\n\n${context}` : context;
+          ui.toast("Web context attached", {
+            tone: "info",
+            description: `${sources.length} source(s) found`,
+            dedupeKey: "web-search",
+          });
+        } else if (typed) {
+          ui.toast("Web search returned no results", {
+            tone: "warning",
+            description: "Continuing with model knowledge only.",
+            dedupeKey: "web-search-empty",
+          });
+        }
+      }
+
       if (target.type === "dvm") {
-        await simulateDvmStream(text, ctrl.signal, appendToken);
+        const dvmPrompt = systemContext ? `${systemContext}\n\n${typed || promptText}` : typed || promptText;
+        await simulateDvmStream(dvmPrompt, ctrl.signal, appendToken);
         if (!ctrl.signal.aborted) finalize("dvm-preview", tokenCount);
       } else {
-        const history = messages.slice(0, assistantIndex).map(({ role, content }) => ({ role, content }));
+        const history: ChatMessage[] = [];
+        if (systemContext) history.push({ role: "system", content: systemContext });
+        for (const msg of messages.slice(0, assistantIndex)) {
+          const textAttachments = (msg.attachments ?? []).filter((a) => a.kind === "text");
+          const imageAttachments = (msg.attachments ?? []).filter((a) => a.kind === "image");
+          if (msg.role === "user" && textAttachments.length > 0) {
+            const fileContext = textAttachments
+              .map((a) => `--- ${a.name} ---\n${a.text ?? ""}`)
+              .join("\n\n");
+            history.push({
+              role: "user",
+              content: `${msg.content}\n\nAttached file context:\n${fileContext}`,
+              attachments: imageAttachments.length > 0 ? imageAttachments : undefined,
+            });
+          } else {
+            history.push({
+              role: msg.role,
+              content: msg.content,
+              attachments: imageAttachments.length > 0 ? imageAttachments : undefined,
+            });
+          }
+        }
         const seedValue = Number.parseInt(seedInput, 10);
         const options: ChatOptions = {
           model: activeModel && activeModel !== "default" ? activeModel : undefined,
@@ -270,6 +352,8 @@
           latencyMs: Math.round(performance.now() - started),
           tokens: tokenCount,
           costSats: estimateCostSats(target, tokenCount),
+          sources: sources.length > 0 ? sources : undefined,
+          webSearch: modelWasWeb || undefined,
         });
         if (!messages[assistantIndex]?.content) {
           patchAssistant({ content: "_Generation stopped before any tokens arrived._" });
@@ -337,6 +421,12 @@
           {:else}
             <Badge tone="muted">{targetKindLabel}</Badge>
           {/if}
+          {#if webSearch}
+            <Badge tone="info">Web search</Badge>
+          {/if}
+          {#if systemPrompt.trim().length > 0}
+            <Badge tone="accent">System</Badge>
+          {/if}
         </div>
         <div class="flex items-center gap-2">
           <StatusDot state={connectionState} label={connectionLabel} />
@@ -351,6 +441,17 @@
           </Button>
         </div>
       </div>
+
+      {#if selectedTarget?.service === "image-gen"}
+        <div class="flex flex-wrap items-center gap-2 border-b border-line bg-info-soft px-3.5 py-2 text-[11px] leading-relaxed text-[var(--info)] sm:px-4">
+          <ImageIcon class="size-3.5 shrink-0" />
+          <span class="min-w-0 flex-1">
+            This target advertises <strong>image generation</strong>. Chat expects an LLM target — submit an
+            image-gen task instead.
+          </span>
+          <Button variant="outline" size="sm" onclick={openImageGenTask}>Open Tasks</Button>
+        </div>
+      {/if}
 
       <ChatMessages {messages} {streaming} {suggestions} onpick={useSuggestion} />
 
@@ -386,7 +487,10 @@
 
       <ChatComposer
         bind:input
+        bind:attachments
+        bind:webSearch
         {streaming}
+        systemActive={systemPrompt.trim().length > 0}
         placeholder={composerPlaceholder}
         modelLabel={activeModel}
         {temperature}
@@ -396,6 +500,7 @@
         onsend={() => void send()}
         onstop={stop}
         onsampling={() => (samplingOpen = true)}
+        onsystem={() => (systemOpen = true)}
       />
     </Card>
 
@@ -408,7 +513,11 @@
         {topP}
         {maxTokens}
         seed={seedInput}
+        {webSearch}
+        systemActive={systemPrompt.trim().length > 0}
+        attachmentsCount={attachments.length}
         onsampling={() => (samplingOpen = true)}
+        onsystem={() => (systemOpen = true)}
       />
     </div>
   </div>
@@ -423,4 +532,10 @@
   bind:seedInput
   effectiveModelLabel={effectiveModel(selectedTarget, "")}
   onreset={resetSampling}
+/>
+
+<ChatSystemDrawer
+  bind:open={systemOpen}
+  bind:systemPrompt
+  onreset={() => (systemPrompt = "")}
 />
