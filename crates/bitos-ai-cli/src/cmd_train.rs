@@ -973,6 +973,27 @@ fn train_pretrain(
         }
         _ => {}
     }
+    if let Some(resume) = args.resume.as_deref() {
+        let checkpoint_dir = if resume.is_dir() {
+            resume
+        } else {
+            resume
+                .parent()
+                .filter(|parent| !parent.as_os_str().is_empty())
+                .unwrap_or_else(|| Path::new("."))
+        };
+        if PretrainTrainer::has_checkpoint(checkpoint_dir) {
+            let completed_step = trainer
+                .load_checkpoint(model, checkpoint_dir)
+                .with_context(|| {
+                    format!(
+                        "failed to resume pre-training state from {}",
+                        checkpoint_dir.display()
+                    )
+                })?;
+            println!("Resumed pre-training from checkpoint step {completed_step}");
+        }
+    }
     trainer
         .train(model, train_tokens, val_tokens)
         .context("pre-training failed")

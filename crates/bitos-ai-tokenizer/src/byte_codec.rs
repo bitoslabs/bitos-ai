@@ -3,7 +3,7 @@
 //! Maps every raw UTF-8 byte `0..=255` directly to token IDs `0..=255`, guaranteeing
 //! 100% lossless round-tripping across English, Thai, Lao, code, and emoji with zero `<UNK>`.
 
-use crate::error::{TokenizerError, TokenizerResult};
+use crate::error::{TokenizerError, TokenizerResult, append_utf8_strict};
 use crate::pre_tokenizer::PreTokenizer;
 use crate::{SpecialTokens, Tokenizer};
 
@@ -84,7 +84,7 @@ impl Tokenizer for ByteLevelTokenizer {
                 byte_buf.push(id as u8);
             } else if idx < max_id {
                 if !byte_buf.is_empty() {
-                    out.push_str(&String::from_utf8_lossy(&byte_buf));
+                    append_utf8_strict(&mut out, &byte_buf)?;
                     byte_buf.clear();
                 }
                 out.push_str(&self.special_tokens[idx - BASE_BYTE_VOCAB_SIZE]);
@@ -94,7 +94,7 @@ impl Tokenizer for ByteLevelTokenizer {
         }
 
         if !byte_buf.is_empty() {
-            out.push_str(&String::from_utf8_lossy(&byte_buf));
+            append_utf8_strict(&mut out, &byte_buf)?;
         }
 
         Ok(out)
@@ -153,5 +153,26 @@ mod tests {
 
         let err = tok.decode(&[999_999]).unwrap_err();
         assert!(matches!(err, TokenizerError::UnknownTokenId(999_999)));
+    }
+
+    #[test]
+    fn malformed_utf8_decode_is_rejected_instead_of_lossy_replacement() {
+        let tok = ByteLevelTokenizer::new();
+        // Lone continuation byte and truncated 2-byte sequence before a special token.
+        let lone = tok.decode(&[0x80]).unwrap_err();
+        assert!(matches!(lone, TokenizerError::InvalidUtf8 { offset: 0 }));
+        let bos = tok.special_token_id(SpecialTokens::BOS).unwrap();
+        let truncated = tok.decode(&[0xC3, bos]).unwrap_err();
+        assert!(matches!(
+            truncated,
+            TokenizerError::InvalidUtf8 { offset: 0 }
+        ));
+        let after_valid = tok
+            .decode(&[u32::from(b'o'), u32::from(b'k'), 0xFF])
+            .unwrap_err();
+        assert!(matches!(
+            after_valid,
+            TokenizerError::InvalidUtf8 { offset: 2 }
+        ));
     }
 }

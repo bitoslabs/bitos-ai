@@ -599,7 +599,12 @@ mod tests {
     #[test]
     fn saved_model_with_empty_metadata_uses_inferred_config() {
         let dir = temp_dir("inferred");
-        let config = tiny_config();
+        // head_dim=2 with kv_dim=2 is the only valid candidate, so shape inference is unambiguous.
+        let config = ModelConfig {
+            n_heads: 16,
+            n_kv_heads: 1,
+            ..tiny_config()
+        };
         let model = TransformerLM::new(config.clone(), 7).unwrap();
         let path = dir.join("inferred.safetensors");
         model.save_safetensors(&path, &BTreeMap::new()).unwrap();
@@ -608,6 +613,8 @@ mod tests {
         assert_eq!(loaded.tokenizer.kind(), "byte");
         assert_eq!(loaded.config.vocab_size, loaded.tokenizer.vocab_size());
         assert_eq!(loaded.config.vocab_size, config.vocab_size);
+        assert_eq!(loaded.config.n_heads, 16);
+        assert_eq!(loaded.config.n_kv_heads, 1);
 
         let logits = probe_logits(&loaded.model);
         assert!(logits.iter().all(|value| value.is_finite()));

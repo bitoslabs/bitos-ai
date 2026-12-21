@@ -11,7 +11,7 @@ use std::collections::HashMap;
 use rayon::prelude::*;
 
 use crate::byte_codec::BASE_BYTE_VOCAB_SIZE;
-use crate::error::{TokenizerError, TokenizerResult};
+use crate::error::{TokenizerError, TokenizerResult, append_utf8_strict};
 use crate::pre_tokenizer::PreTokenizer;
 use crate::{SpecialTokens, Tokenizer};
 
@@ -232,7 +232,7 @@ impl Tokenizer for BpeTokenizer {
                 byte_buf.extend_from_slice(&self.vocab[idx]);
             } else if idx < total_len {
                 if !byte_buf.is_empty() {
-                    out.push_str(&String::from_utf8_lossy(&byte_buf));
+                    append_utf8_strict(&mut out, &byte_buf)?;
                     byte_buf.clear();
                 }
                 out.push_str(&self.special_tokens[idx - regular_len]);
@@ -242,7 +242,7 @@ impl Tokenizer for BpeTokenizer {
         }
 
         if !byte_buf.is_empty() {
-            out.push_str(&String::from_utf8_lossy(&byte_buf));
+            append_utf8_strict(&mut out, &byte_buf)?;
         }
 
         Ok(out)

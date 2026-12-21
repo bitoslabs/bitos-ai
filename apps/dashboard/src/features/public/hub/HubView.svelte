@@ -9,7 +9,7 @@
   import { cn, formatBytes, formatNumber } from "$lib/utils";
   import HubDetailDrawer from "./HubDetailDrawer.svelte";
   import HubItemCard from "./HubItemCard.svelte";
-  import StatTile from "./StatTile.svelte";
+  import StatTile from "$components/StatTile.svelte";
   import {
     filterHubItems,
     HUB_PROVENANCE_NOTE,
@@ -118,13 +118,15 @@
     {/each}
   </div>
 
-  <div class="flex items-start gap-2.5 rounded-[var(--radius-widget)] border border-line bg-surface px-3.5 py-2.5 text-[11px] leading-relaxed text-muted">
-    <Scale class="mt-0.5 size-3.5 shrink-0 text-accent-2" />
-    <span>
-      <span class="font-semibold text-toned">Provenance &amp; licensing.</span>
-      {HUB_PROVENANCE_NOTE}
-    </span>
-  </div>
+  <details class="group rounded-[var(--radius-widget)] border border-line bg-surface px-3.5 py-2 text-[11px] leading-relaxed text-muted">
+    <summary class="flex cursor-pointer list-none items-center gap-2 font-semibold text-toned select-none">
+      <Scale class="size-3.5 shrink-0 text-accent-2" />
+      <span>Provenance &amp; licensing</span>
+      <span class="ml-auto text-[10px] font-medium text-muted-2 group-open:hidden">Show</span>
+      <span class="ml-auto hidden text-[10px] font-medium text-muted-2 group-open:inline">Hide</span>
+    </summary>
+    <p class="mt-2 border-t border-line pt-2">{HUB_PROVENANCE_NOTE}</p>
+  </details>
 
   <div class="app-card space-y-3 p-3 sm:p-4">
     <div class="flex flex-col gap-2 md:flex-row md:items-center">

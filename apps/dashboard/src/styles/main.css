@@ -423,6 +423,32 @@ body {
   .fade-up {
     animation: fade-up 0.24s cubic-bezier(0.16, 1, 0.3, 1) backwards;
   }
+
+  .skeleton {
+    position: relative;
+    overflow: hidden;
+    border-radius: var(--radius-widget-sm);
+    background: var(--surface-2);
+  }
+  .skeleton::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    transform: translateX(-100%);
+    background: linear-gradient(
+      90deg,
+      transparent 0%,
+      color-mix(in srgb, var(--panel) 55%, transparent) 50%,
+      transparent 100%
+    );
+    animation: skeleton-shimmer 1.35s ease-in-out infinite;
+  }
+}
+
+@keyframes skeleton-shimmer {
+  100% {
+    transform: translateX(100%);
+  }
 }
 
 @keyframes pulse-ring {

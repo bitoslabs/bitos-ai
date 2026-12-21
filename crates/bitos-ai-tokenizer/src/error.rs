@@ -27,7 +27,24 @@ pub enum TokenizerError {
     #[error("tokenizer serialization error: {0}")]
     Serialization(String),
 
+    /// Token bytes do not form valid UTF-8 text.
+    #[error("invalid UTF-8 byte sequence in token bytes at offset {offset}")]
+    InvalidUtf8 { offset: usize },
+
     /// Underlying I/O error.
     #[error("tokenizer I/O error: {0}")]
     Io(#[from] std::io::Error),
+}
+
+/// Append `bytes` to `out`, rejecting malformed UTF-8 instead of emitting replacement characters.
+pub(crate) fn append_utf8_strict(out: &mut String, bytes: &[u8]) -> TokenizerResult<()> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => {
+            out.push_str(text);
+            Ok(())
+        }
+        Err(err) => Err(TokenizerError::InvalidUtf8 {
+            offset: err.valid_up_to(),
+        }),
+    }
 }

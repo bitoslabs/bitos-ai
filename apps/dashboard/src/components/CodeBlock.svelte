@@ -17,6 +17,7 @@
   } = $props();
 
   let copied = $state(false);
+  const resolvedMaxHeight = $derived(/^\d+$/.test(maxHeight.trim()) ? `${maxHeight.trim()}px` : maxHeight);
 
   async function copy(): Promise<void> {
     const ok = await copyText(code);
@@ -51,5 +52,5 @@
       {/if}
     </div>
   {/if}
-  <pre class="overflow-auto p-3.5 font-mono text-[11.5px] leading-relaxed text-[var(--code-text)]" style:max-height={maxHeight}><code>{code}</code></pre>
+  <pre class="overflow-auto p-3.5 font-mono text-[11.5px] leading-relaxed text-[var(--code-text)]" style:max-height={resolvedMaxHeight}><code>{code}</code></pre>
 </div>

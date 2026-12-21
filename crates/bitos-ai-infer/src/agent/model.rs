@@ -116,6 +116,14 @@ mod tests {
         fn vocab_size(&self) -> usize {
             self.0.vocab_size()
         }
+
+        fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
+            self.0.token_raw_bytes(id)
+        }
+
+        fn special_token_id(&self, token: &str) -> Option<u32> {
+            self.0.special_token_id(token)
+        }
     }
 
     impl SpecialTokenLookup for WrappedTokenizer {

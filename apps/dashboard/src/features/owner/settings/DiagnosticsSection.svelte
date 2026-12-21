@@ -134,7 +134,7 @@
       code={preview}
       language="json"
       filename="bitos-dashboard-diagnostics.json"
-      maxHeight="360"
+      maxHeight="360px"
     />
   </div>
 </SettingsSection>

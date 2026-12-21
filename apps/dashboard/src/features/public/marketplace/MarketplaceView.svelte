@@ -14,7 +14,6 @@
   import Button from "$components/Button.svelte";
   import EmptyState from "$components/EmptyState.svelte";
   import PageHeader from "$components/PageHeader.svelte";
-  import StatusDot from "$components/StatusDot.svelte";
   import Toggle from "$components/Toggle.svelte";
   import type { NodeListing } from "$lib/types";
   import { cn, formatBps, formatNumber } from "$lib/utils";
@@ -22,7 +21,7 @@
   import { ui } from "$state/ui.svelte";
   import NodeCard from "./NodeCard.svelte";
   import NodeDrawer from "./NodeDrawer.svelte";
-  import StatTile from "./StatTile.svelte";
+  import StatTile from "$components/StatTile.svelte";
   import {
     computeNodeStats,
     filterAndSortNodes,
@@ -181,12 +180,6 @@
     </div>
   {/if}
 
-  {#if nodes.loading}
-    <div class="flex items-center gap-2 rounded-[var(--radius-widget)] border border-[var(--info-border)] bg-info-soft px-3.5 py-2.5 text-[11.5px] text-[var(--info)]">
-      <StatusDot state="connecting" label="Fetching /v1/marketplace/workers…" />
-    </div>
-  {/if}
-
   <div class="app-card space-y-3 p-3 sm:p-4">
     <div class="flex flex-col gap-2 md:flex-row md:items-center">
       <div class="relative min-w-0 flex-1">
@@ -286,7 +279,8 @@
           min="0"
           max="10000"
           step="100"
-          class="mt-2 w-full accent-[var(--accent)]"
+          style="--pct: {(minReliability / 100).toFixed(1)}%;"
+          class="bd-range mt-3"
           aria-label="Minimum reliability in basis points"
           bind:value={minReliability}
         />
@@ -304,7 +298,26 @@
     {/if}
   </div>
 
-  {#if filtered.length === 0}
+  {#if nodes.loading && filtered.length === 0}
+    <div class="grid gap-4 sm:grid-cols-2 xl:grid-cols-3" aria-busy="true" aria-label="Loading nodes">
+      {#each [1, 2, 3, 4, 5, 6] as key (key)}
+        <div class="app-card space-y-3 p-4">
+          <div class="flex items-center gap-3">
+            <div class="skeleton size-9 shrink-0 rounded-xl"></div>
+            <div class="min-w-0 flex-1 space-y-1.5">
+              <div class="skeleton h-3.5 w-2/3"></div>
+              <div class="skeleton h-2.5 w-1/2"></div>
+            </div>
+          </div>
+          <div class="skeleton h-2.5 w-full"></div>
+          <div class="flex gap-2">
+            <div class="skeleton h-5 w-16 rounded-full"></div>
+            <div class="skeleton h-5 w-20 rounded-full"></div>
+          </div>
+        </div>
+      {/each}
+    </div>
+  {:else if filtered.length === 0}
     <EmptyState
       title="No nodes match your filters"
       description="Try widening the price, latency or reliability bounds, switching hardware, or resetting all filters."

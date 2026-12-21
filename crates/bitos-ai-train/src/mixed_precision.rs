@@ -8,6 +8,7 @@
 use bitos_ai_core::dtype::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits};
 use bitos_ai_core::{Shape, Tensor, TensorStorage, Var};
 use bitos_ai_model::ModelConfig;
+use serde::{Deserialize, Serialize};
 
 use crate::error::{TrainError, TrainResult};
 use crate::optimizer::AdamW;
@@ -135,7 +136,7 @@ impl CompactTensor {
 }
 
 /// Configuration for dynamic loss scaling ([`GradScaler`]).
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct GradScalerConfig {
     /// Initial loss scale factor (standard `FP16` default: `65_536.0`).
     pub init_scale: f32,
@@ -232,6 +233,15 @@ pub struct ScaledStepOutcome {
     pub loss_scale: f32,
 }
 
+/// Serializable dynamic-loss-scaler state for exact training resume.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct GradScalerState {
+    pub config: GradScalerConfig,
+    pub scale: f32,
+    pub growth_tracker: usize,
+    pub skipped_steps: u64,
+}
+
 /// Dynamic Loss Scaler preventing `FP16` gradient underflow and `NaN`/`Inf` weight corruption.
 #[derive(Debug, Clone)]
 pub struct GradScaler {
@@ -278,6 +288,44 @@ impl GradScaler {
             growth_tracker: 0,
             skipped_steps: 0,
         }
+    }
+
+    /// Snapshot the full scaler state for checkpoint serialization.
+    #[must_use]
+    pub const fn state(&self) -> GradScalerState {
+        GradScalerState {
+            config: self.config,
+            scale: self.scale,
+            growth_tracker: self.growth_tracker,
+            skipped_steps: self.skipped_steps,
+        }
+    }
+
+    /// Restore scaler state from a checkpoint after validating configuration and scale.
+    pub fn load_state(&mut self, state: GradScalerState) -> TrainResult<()> {
+        state.config.validate()?;
+        if !state.scale.is_finite() || state.scale <= 0.0 {
+            return Err(TrainError::InvalidConfig(format!(
+                "GradScaler checkpoint scale must be finite and > 0, got {}",
+                state.scale
+            )));
+        }
+        let scale = if state.config.enabled {
+            if state.scale < state.config.min_scale || state.scale > state.config.max_scale {
+                return Err(TrainError::InvalidConfig(format!(
+                    "GradScaler checkpoint scale {} outside [{} , {}]",
+                    state.scale, state.config.min_scale, state.config.max_scale
+                )));
+            }
+            state.scale
+        } else {
+            1.0
+        };
+        self.config = state.config;
+        self.scale = scale;
+        self.growth_tracker = state.growth_tracker;
+        self.skipped_steps = state.skipped_steps;
+        Ok(())
     }
 
     /// Current active loss scale factor (`1.0` when disabled).

@@ -78,15 +78,6 @@
           </p>
         </div>
       </div>
-      <Button
-        variant="outline"
-        size="sm"
-        icon={RefreshCw}
-        loading={refreshingLedger}
-        onclick={() => void refreshLedger()}
-      >
-        Refresh
-      </Button>
     </div>
   {/if}
 

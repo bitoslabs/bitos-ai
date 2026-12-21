@@ -3,17 +3,70 @@
 //! Supports gradient accumulation, AdamW + Cosine LR schedule, validation perplexity,
 //! and automatic optimizer state checkpointing.
 
-use std::path::PathBuf;
+use std::collections::BTreeMap;
+use std::path::{Path, PathBuf};
 
 use bitos_ai_core::nn::CrossEntropyLoss;
 use bitos_ai_core::{DType, Device, Tensor};
 use bitos_ai_model::TransformerLM;
+use serde::{Deserialize, Serialize};
 
 use crate::checkpoint::checkpointed_forward_backward;
 use crate::error::{TrainError, TrainResult};
-use crate::mixed_precision::{GradScaler, PrecisionMode};
-use crate::optimizer::{AdamW, AdamWConfig};
+use crate::mixed_precision::{GradScaler, GradScalerState, PrecisionMode};
+use crate::optimizer::{AdamW, AdamWConfig, AdamWState};
 use crate::scheduler::{LrSchedule, LrScheduler};
+
+const TRAINER_CHECKPOINT_VERSION: u32 = 1;
+
+#[derive(Debug, Serialize, Deserialize)]
+struct TrainerCheckpointMeta {
+    version: u32,
+    completed_step: usize,
+    precision: String,
+    activation_checkpointing: bool,
+}
+
+fn precision_label(precision: PrecisionMode) -> &'static str {
+    match precision {
+        PrecisionMode::Fp32 => "fp32",
+        PrecisionMode::Bf16 => "bf16",
+        PrecisionMode::Fp16 => "fp16",
+    }
+}
+
+fn parse_precision(label: &str, path: &Path) -> TrainResult<PrecisionMode> {
+    match label {
+        "fp32" => Ok(PrecisionMode::Fp32),
+        "bf16" => Ok(PrecisionMode::Bf16),
+        "fp16" => Ok(PrecisionMode::Fp16),
+        other => Err(TrainError::Checkpoint {
+            path: path.display().to_string(),
+            reason: format!("unknown precision `{other}` in trainer checkpoint manifest"),
+        }),
+    }
+}
+
+fn checkpoint_err(path: &Path, reason: impl Into<String>) -> TrainError {
+    TrainError::Checkpoint {
+        path: path.display().to_string(),
+        reason: reason.into(),
+    }
+}
+
+fn write_file_atomic(path: &Path, bytes: &[u8]) -> TrainResult<()> {
+    let file_name = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("checkpoint");
+    let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+    std::fs::write(&tmp, bytes).map_err(|err| checkpoint_err(path, err.to_string()))?;
+    if let Err(err) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(checkpoint_err(path, err.to_string()));
+    }
+    Ok(())
+}
 
 /// Configuration for Stage 1 Pre-Training.
 #[derive(Debug, Clone)]
@@ -143,6 +196,7 @@ pub struct PretrainTrainer {
     precision: PrecisionMode,
     activation_checkpointing: bool,
     scaler: GradScaler,
+    start_step: usize,
 }
 
 impl PretrainTrainer {
@@ -170,6 +224,7 @@ impl PretrainTrainer {
             precision: PrecisionMode::Fp32,
             activation_checkpointing: false,
             scaler: GradScaler::for_precision(PrecisionMode::Fp32),
+            start_step: 0,
         })
     }
 
@@ -196,6 +251,148 @@ impl PretrainTrainer {
     #[must_use]
     pub const fn optimizer(&self) -> &AdamW {
         &self.optimizer
+    }
+
+    /// Return the highest completed step with a trainer checkpoint manifest in `dir`.
+    pub fn latest_checkpoint_step(dir: &Path) -> TrainResult<Option<usize>> {
+        let entries = std::fs::read_dir(dir).map_err(|err| checkpoint_err(dir, err.to_string()))?;
+        let mut latest: Option<usize> = None;
+        for entry in entries {
+            let entry = entry.map_err(|err| checkpoint_err(dir, err.to_string()))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                continue;
+            };
+            let Some(raw) = name
+                .strip_prefix("trainer_step_")
+                .and_then(|rest| rest.strip_suffix(".json"))
+            else {
+                continue;
+            };
+            let Ok(step) = raw.parse::<usize>() else {
+                continue;
+            };
+            if latest.is_none_or(|current| step > current) {
+                latest = Some(step);
+            }
+        }
+        Ok(latest)
+    }
+
+    /// Returns `true` when `dir` contains at least one complete trainer checkpoint manifest.
+    #[must_use]
+    pub fn has_checkpoint(dir: &Path) -> bool {
+        Self::latest_checkpoint_step(dir).ok().flatten().is_some()
+    }
+
+    /// Save a complete pre-training checkpoint (model weights + AdamW state + GradScaler
+    /// state + trainer metadata) for `completed_step`. The manifest is written last so a
+    /// partially written checkpoint directory never appears complete.
+    pub fn save_checkpoint(
+        &self,
+        model: &TransformerLM,
+        dir: &Path,
+        completed_step: usize,
+    ) -> TrainResult<()> {
+        if completed_step == 0 {
+            return Err(TrainError::InvalidConfig(
+                "checkpoint completed_step must be greater than 0".into(),
+            ));
+        }
+        std::fs::create_dir_all(dir).map_err(|err| checkpoint_err(dir, err.to_string()))?;
+
+        let model_path = dir.join(format!("model_step_{completed_step:08}.safetensors"));
+        let model_tmp = dir.join(format!(
+            ".model_step_{completed_step:08}.safetensors.tmp.{}",
+            std::process::id()
+        ));
+        let mut metadata = BTreeMap::new();
+        model.config().insert_safetensors_metadata(&mut metadata)?;
+        model
+            .save_safetensors(&model_tmp, &metadata)
+            .map_err(|err| checkpoint_err(&model_path, err.to_string()))?;
+        if let Err(err) = std::fs::rename(&model_tmp, &model_path) {
+            let _ = std::fs::remove_file(&model_tmp);
+            return Err(checkpoint_err(&model_path, err.to_string()));
+        }
+
+        let optimizer_path = dir.join(format!("adamw_step_{completed_step}.bin"));
+        self.optimizer.state().save_to_file(&optimizer_path)?;
+
+        let scaler_path = dir.join(format!("scaler_step_{completed_step:08}.json"));
+        let scaler_bytes = serde_json::to_vec_pretty(&self.scaler.state())
+            .map_err(|err| checkpoint_err(&scaler_path, err.to_string()))?;
+        write_file_atomic(&scaler_path, &scaler_bytes)?;
+
+        let meta = TrainerCheckpointMeta {
+            version: TRAINER_CHECKPOINT_VERSION,
+            completed_step,
+            precision: precision_label(self.precision).to_owned(),
+            activation_checkpointing: self.activation_checkpointing,
+        };
+        let manifest_path = dir.join(format!("trainer_step_{completed_step:08}.json"));
+        let manifest_bytes = serde_json::to_vec_pretty(&meta)
+            .map_err(|err| checkpoint_err(&manifest_path, err.to_string()))?;
+        write_file_atomic(&manifest_path, &manifest_bytes)?;
+        Ok(())
+    }
+
+    /// Load a trainer checkpoint at an explicit completed `step` into `model` and `self`.
+    pub fn load_checkpoint_step(
+        &mut self,
+        model: &mut TransformerLM,
+        dir: &Path,
+        completed_step: usize,
+    ) -> TrainResult<()> {
+        let manifest_path = dir.join(format!("trainer_step_{completed_step:08}.json"));
+        let manifest_text = std::fs::read_to_string(&manifest_path)
+            .map_err(|err| checkpoint_err(&manifest_path, err.to_string()))?;
+        let meta: TrainerCheckpointMeta = serde_json::from_str(&manifest_text)
+            .map_err(|err| checkpoint_err(&manifest_path, err.to_string()))?;
+        if meta.version != TRAINER_CHECKPOINT_VERSION {
+            return Err(checkpoint_err(
+                &manifest_path,
+                format!("unsupported trainer checkpoint version {}", meta.version),
+            ));
+        }
+        if meta.completed_step != completed_step {
+            return Err(checkpoint_err(
+                &manifest_path,
+                format!(
+                    "manifest step {} does not match requested step {completed_step}",
+                    meta.completed_step
+                ),
+            ));
+        }
+        let precision = parse_precision(&meta.precision, &manifest_path)?;
+
+        let model_path = dir.join(format!("model_step_{completed_step:08}.safetensors"));
+        let loaded_model = TransformerLM::load_safetensors(model.config(), &model_path)?;
+        let optimizer_path = dir.join(format!("adamw_step_{completed_step}.bin"));
+        let optimizer_state = AdamWState::load_from_file(&optimizer_path)?;
+        self.optimizer.load_state(optimizer_state)?;
+
+        let scaler_path = dir.join(format!("scaler_step_{completed_step:08}.json"));
+        let scaler_text = std::fs::read_to_string(&scaler_path)
+            .map_err(|err| checkpoint_err(&scaler_path, err.to_string()))?;
+        let scaler_state: GradScalerState = serde_json::from_str(&scaler_text)
+            .map_err(|err| checkpoint_err(&scaler_path, err.to_string()))?;
+        self.scaler.load_state(scaler_state)?;
+
+        *model = loaded_model;
+        self.precision = precision;
+        self.activation_checkpointing = meta.activation_checkpointing;
+        self.start_step = completed_step;
+        Ok(())
+    }
+
+    /// Load the latest complete trainer checkpoint from `dir`.
+    /// Returns the completed optimizer step that subsequent [`Self::train`] calls resume from.
+    pub fn load_checkpoint(&mut self, model: &mut TransformerLM, dir: &Path) -> TrainResult<usize> {
+        let latest = Self::latest_checkpoint_step(dir)?
+            .ok_or_else(|| checkpoint_err(dir, "no trainer checkpoint manifest (*.json) found"))?;
+        self.load_checkpoint_step(model, dir, latest)?;
+        Ok(latest)
     }
 
     fn micro_batch_forward_backward(
@@ -244,13 +441,32 @@ impl PretrainTrainer {
         train_tokens: &[usize],
         val_tokens: Option<&[usize]>,
     ) -> TrainResult<Vec<StepMetrics>> {
+        self.train_for_steps(model, train_tokens, val_tokens, self.config.max_steps)
+    }
+
+    /// Run Stage 1 pre-training up to `limit_steps` (capped at `config.max_steps`).
+    ///
+    /// Useful for graceful pause/checkpoint/resume without changing the cosine LR
+    /// schedule's configured horizon.
+    pub fn train_for_steps(
+        &mut self,
+        model: &mut TransformerLM,
+        train_tokens: &[usize],
+        val_tokens: Option<&[usize]>,
+        limit_steps: usize,
+    ) -> TrainResult<Vec<StepMetrics>> {
         let loss_fn = CrossEntropyLoss::new();
         let accum = self.config.grad_accum_steps;
         let inv_accum = 1.0 / (accum as f32);
-        let mut history = Vec::with_capacity(self.config.max_steps);
-        let mut cursor = 0usize;
+        let end_step = limit_steps.min(self.config.max_steps);
+        let start_step = self.start_step.min(end_step);
+        let mut history = Vec::with_capacity(end_step - start_step);
+        let mut cursor = start_step
+            .saturating_mul(accum)
+            .saturating_mul(self.config.batch_size)
+            .saturating_mul(self.config.seq_len);
 
-        for step in 0..self.config.max_steps {
+        for step in start_step..end_step {
             let mut accum_grads: Option<Vec<Tensor>> = None;
             let mut step_loss = 0.0f32;
 
@@ -314,11 +530,10 @@ impl PretrainTrainer {
             if let Some(dir) = &self.config.checkpoint_dir
                 && self.config.save_every_steps > 0
                 && ((step + 1).is_multiple_of(self.config.save_every_steps)
+                    || step + 1 == end_step
                     || step + 1 == self.config.max_steps)
             {
-                std::fs::create_dir_all(dir)?;
-                let ckpt_path = dir.join(format!("adamw_step_{}.bin", step + 1));
-                self.optimizer.state().save_to_file(&ckpt_path)?;
+                self.save_checkpoint(model, dir, step + 1)?;
             }
 
             history.push(StepMetrics {
@@ -420,5 +635,124 @@ mod tests {
         }
 
         assert_eq!(&generated[..5], &[1, 5, 9, 13, 17]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn full_checkpoint_resume_with_fp16_scaler_matches_uninterrupted_training() {
+        let cfg = ModelConfig {
+            vocab_size: 32,
+            d_model: 16,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 32,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let pattern = [1usize, 5, 9, 13, 17, 21, 25, 29];
+        let tokens: Vec<usize> = pattern.iter().copied().cycle().take(96).collect();
+        let base_cfg = PretrainConfig {
+            seq_len: 4,
+            batch_size: 2,
+            grad_accum_steps: 1,
+            max_steps: 4,
+            warmup_steps: 1,
+            min_lr: 1e-3,
+            eval_every_steps: 0,
+            save_every_steps: 2,
+            checkpoint_dir: None,
+            adamw: AdamWConfig {
+                lr: 1e-2,
+                weight_decay: 0.01,
+                grad_clip: Some(1.0),
+                ..AdamWConfig::default()
+            },
+        };
+
+        let mut continuous_model = TransformerLM::new(cfg.clone(), 13).unwrap();
+        let mut continuous_trainer = PretrainTrainer::new(&continuous_model, base_cfg.clone())
+            .unwrap()
+            .with_mixed_precision(PrecisionMode::Fp16, false);
+        let continuous = continuous_trainer
+            .train(&mut continuous_model, &tokens, None)
+            .unwrap();
+        assert_eq!(continuous.len(), 4);
+
+        let dir =
+            std::env::temp_dir().join(format!("bitos_ai_pretrain_resume_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let mut interrupted_cfg = base_cfg.clone();
+        interrupted_cfg.checkpoint_dir = Some(dir.clone());
+        let mut partial_model = TransformerLM::new(cfg.clone(), 13).unwrap();
+        let mut partial_trainer = PretrainTrainer::new(&partial_model, interrupted_cfg.clone())
+            .unwrap()
+            .with_mixed_precision(PrecisionMode::Fp16, false);
+        let partial = partial_trainer
+            .train_for_steps(&mut partial_model, &tokens, None, 2)
+            .unwrap();
+        assert_eq!(partial.len(), 2);
+        assert_eq!(
+            PretrainTrainer::latest_checkpoint_step(&dir).unwrap(),
+            Some(2)
+        );
+
+        let mut resumed_model = TransformerLM::new(cfg, 999).unwrap();
+        let mut resumed_trainer = PretrainTrainer::new(&resumed_model, interrupted_cfg)
+            .unwrap()
+            .with_mixed_precision(PrecisionMode::Fp32, false);
+        let resumed_step = resumed_trainer
+            .load_checkpoint(&mut resumed_model, &dir)
+            .unwrap();
+        assert_eq!(resumed_step, 2);
+        assert_eq!(
+            resumed_trainer.scaler().scale(),
+            partial_trainer.scaler().scale()
+        );
+        let resumed = resumed_trainer
+            .train(&mut resumed_model, &tokens, None)
+            .unwrap();
+        assert_eq!(resumed.len(), 2);
+
+        for (a, b) in continuous.iter().zip(partial.iter().chain(resumed.iter())) {
+            assert_eq!(a.step, b.step);
+            assert!(
+                (a.train_loss - b.train_loss).abs() < 1e-5,
+                "loss mismatch at step {}: {} vs {}",
+                a.step,
+                a.train_loss,
+                b.train_loss
+            );
+            assert!(
+                (a.grad_norm - b.grad_norm).abs() < 1e-4,
+                "grad norm mismatch at step {}: {} vs {}",
+                a.step,
+                a.grad_norm,
+                b.grad_norm
+            );
+        }
+
+        let continuous_params = continuous_model.parameters();
+        let resumed_params = resumed_model.parameters();
+        assert_eq!(continuous_params.len(), resumed_params.len());
+        for (idx, (a, b)) in continuous_params
+            .iter()
+            .zip(resumed_params.iter())
+            .enumerate()
+        {
+            let av = a.data().to_vec_f32().unwrap();
+            let bv = b.data().to_vec_f32().unwrap();
+            assert_eq!(av.len(), bv.len());
+            for (i, (&x, &y)) in av.iter().zip(bv.iter()).enumerate() {
+                assert!(
+                    (x - y).abs() < 1e-5,
+                    "param {idx} element {i} mismatch after resume: {x} vs {y}"
+                );
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

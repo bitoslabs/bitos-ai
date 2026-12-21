@@ -100,9 +100,35 @@
 
     <div class="flex items-center justify-between gap-2 xl:block xl:text-right">
       <span class="text-[10px] uppercase tracking-wider text-muted-2 xl:hidden">RTT</span>
-      <span class="tabular text-xs text-toned">
-        {status.rttMs !== null ? `${status.rttMs} ms` : "—"}
-      </span>
+      {#if status.rttMs !== null}
+        <span
+          class={cn(
+            "tabular inline-flex items-center justify-end gap-1.5 text-xs font-medium",
+            status.rttMs < 150
+              ? "text-[var(--ok)]"
+              : status.rttMs < 400
+                ? "text-[var(--warn)]"
+                : "text-[var(--err)]",
+          )}
+        >
+          {status.rttMs} ms
+        </span>
+        <div class="mt-1 hidden h-1 w-full overflow-hidden rounded-full bg-surface-2 xl:block" aria-hidden="true">
+          <div
+            class={cn(
+              "h-full rounded-full transition-all",
+              status.rttMs < 150
+                ? "bg-[var(--ok)]"
+                : status.rttMs < 400
+                  ? "bg-[var(--warn)]"
+                  : "bg-[var(--err)]",
+            )}
+            style:width={`${Math.min(100, Math.max(8, (status.rttMs / 600) * 100))}%`}
+          ></div>
+        </div>
+      {:else}
+        <span class="tabular text-xs text-muted-2">—</span>
+      {/if}
     </div>
 
     <div class="flex items-center justify-between gap-2 xl:block xl:text-right">

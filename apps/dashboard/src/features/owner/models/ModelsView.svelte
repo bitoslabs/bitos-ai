@@ -7,7 +7,6 @@
     Download,
     Gauge,
     Layers,
-    LoaderCircle,
     Lock,
     PowerOff,
     RefreshCw,
@@ -22,6 +21,7 @@
   import Modal from "$components/Modal.svelte";
   import PageHeader from "$components/PageHeader.svelte";
   import StatusDot from "$components/StatusDot.svelte";
+  import Tabs from "$components/Tabs.svelte";
   import { router } from "$lib/router.svelte";
   import type { AdminStatus, ModelInfo } from "$lib/types";
   import { auth } from "$state/auth.svelte";
@@ -44,6 +44,7 @@
   } from "./models-helpers";
 
   type AdminState = "loading" | "ready" | "locked" | "offline" | "error";
+  type ModelTab = "overview" | "runtime" | "manage";
 
   interface ModelColumn {
     key: string;
@@ -55,6 +56,7 @@
   }
 
   let adminState = $state<AdminState>("loading");
+  let activeTab = $state<ModelTab>("overview");
   let adminError = $state("");
   let initialLoading = $state(true);
   let refreshing = $state(false);
@@ -86,6 +88,11 @@
   const authMode = $derived(authModeLabel(adminStatus, Boolean(auth.apiKey)));
   const authTone = $derived(authModeTone(adminStatus, Boolean(auth.apiKey)));
   const queueRows = $derived(queueSummary(adminStatus));
+  const modelTabs = $derived([
+    { id: "overview", label: "Overview" },
+    { id: "runtime", label: "Runtime models", badge: rows.length || undefined },
+    ...(actionsAvailable ? [{ id: "manage", label: "Load & LoRA" }] : []),
+  ]);
 
   const columns = $derived.by((): ModelColumn[] => {
     const base: ModelColumn[] = [
@@ -461,107 +468,127 @@
   {/if}
 
   {#if initialLoading && adminState === "loading" && !snapshot}
-    <Card padded={true}>
-      <div class="flex items-center gap-2 py-2 text-xs text-muted">
-        <LoaderCircle class="size-4 animate-spin text-accent" />
-        Loading runtime state…
-      </div>
-    </Card>
+    <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4" aria-busy="true" aria-label="Loading runtime state">
+      {#each [1, 2, 3, 4] as key (key)}
+        <div class="app-card space-y-2.5 p-4">
+          <div class="skeleton h-2.5 w-20"></div>
+          <div class="skeleton h-5 w-28"></div>
+          <div class="skeleton h-2.5 w-32"></div>
+        </div>
+      {/each}
+    </div>
   {:else}
-    {#if isOwner}
-      <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
-        <div class="app-card min-w-0 p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="dash-eyebrow">Readiness</span>
-            <Gauge class="size-3.5 text-muted-2" />
+    <Tabs
+      tabs={modelTabs}
+      active={activeTab}
+      onchange={(id) => (activeTab = id as ModelTab)}
+    />
+
+    {#if activeTab === "overview"}
+      {#if isOwner}
+        <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
+          <div class="app-card min-w-0 p-4">
+            <div class="flex items-center justify-between gap-2">
+              <span class="dash-eyebrow">Readiness</span>
+              <Gauge class="size-3.5 text-muted-2" />
+            </div>
+            <div class="mt-2 flex flex-wrap items-center gap-2">
+              <StatusDot state={readinessDot(readinessTone(readinessValue))} />
+              <span class="font-display text-base font-semibold text-fg">{readinessValue ?? "—"}</span>
+              <Badge tone={readinessTone(readinessValue)}>{readinessTone(readinessValue)}</Badge>
+            </div>
+            <div class="mt-1 truncate text-[10.5px] text-muted-2">
+              {typeof adminStatus?.service === "string" ? adminStatus.service : "bitos-ai"} · v{typeof adminStatus?.version === "string" ? adminStatus.version : "—"}
+            </div>
           </div>
-          <div class="mt-2 flex flex-wrap items-center gap-2">
-            <StatusDot state={readinessDot(readinessTone(readinessValue))} />
-            <span class="font-display text-base font-semibold text-fg">{readinessValue ?? "—"}</span>
-            <Badge tone={readinessTone(readinessValue)}>{readinessTone(readinessValue)}</Badge>
+
+          <div class="app-card min-w-0 p-4">
+            <div class="flex items-center justify-between gap-2">
+              <span class="dash-eyebrow">LRU capacity</span>
+              <Cpu class="size-3.5 text-muted-2" />
+            </div>
+            <div class="mt-2 font-display text-base font-semibold tabular text-fg">
+              {loadedCount} / {maxLoaded ?? "—"} loaded
+            </div>
+            <div class="mt-1 truncate text-[10.5px] text-muted-2">
+              LRU eviction by last use · keep-alive {snapshot?.keepAliveSecs ? formatRuntimeSecs(snapshot.keepAliveSecs) : "off"}
+            </div>
+            <div class="mt-1 truncate text-[10px] text-muted-2" title={rows.filter((row) => row.loaded).map((row) => row.id).join(", ")}>
+              Entries: {rows.filter((row) => row.loaded).map((row) => row.id).join(", ") || "none"}
+            </div>
           </div>
-          <div class="mt-1 truncate text-[10.5px] text-muted-2">
-            {typeof adminStatus?.service === "string" ? adminStatus.service : "bitos-ai"} · v{typeof adminStatus?.version === "string" ? adminStatus.version : "—"}
+
+          <div class="app-card min-w-0 p-4">
+            <div class="flex items-center justify-between gap-2">
+              <span class="dash-eyebrow">Auth mode</span>
+              <Lock class="size-3.5 text-muted-2" />
+            </div>
+            <div class="mt-2 flex flex-wrap items-center gap-2">
+              <span class="font-display text-base font-semibold text-fg">{authMode}</span>
+              <Badge tone={authTone}>{isOwner ? "owner" : "locked"}</Badge>
+            </div>
+            <div class="mt-1 truncate text-[10.5px] text-muted-2">
+              Role {auth.permissions.role} · key {auth.apiKey ? "in session" : "not set"}
+            </div>
+          </div>
+
+          <div class="app-card min-w-0 p-4">
+            <div class="flex items-center justify-between gap-2">
+              <span class="dash-eyebrow">Queue & limits</span>
+              <Clock class="size-3.5 text-muted-2" />
+            </div>
+            {#if queueRows.length === 0}
+              <div class="mt-2 font-display text-base font-semibold text-muted">—</div>
+              <div class="mt-1 text-[10.5px] text-muted-2">Not reported by this node</div>
+            {:else}
+              <div class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5">
+                {#each queueRows.slice(0, 4) as item (item.label)}
+                  <div class="min-w-0">
+                    <div class="truncate text-[10px] text-muted-2">{item.label}</div>
+                    <div class="truncate text-[11px] font-medium tabular text-fg">{item.value}</div>
+                  </div>
+                {/each}
+              </div>
+            {/if}
           </div>
         </div>
+      {/if}
 
-        <div class="app-card min-w-0 p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="dash-eyebrow">LRU capacity</span>
-            <Cpu class="size-3.5 text-muted-2" />
-          </div>
-          <div class="mt-2 font-display text-base font-semibold tabular text-fg">
-            {loadedCount} / {maxLoaded ?? "—"} loaded
-          </div>
-          <div class="mt-1 truncate text-[10.5px] text-muted-2">
-            LRU eviction by last use · keep-alive {snapshot?.keepAliveSecs ? formatRuntimeSecs(snapshot.keepAliveSecs) : "off"}
-          </div>
-          <div class="mt-1 truncate text-[10px] text-muted-2" title={rows.filter((row) => row.loaded).map((row) => row.id).join(", ")}>
-            Entries: {rows.filter((row) => row.loaded).map((row) => row.id).join(", ") || "none"}
-          </div>
-        </div>
-
-        <div class="app-card min-w-0 p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="dash-eyebrow">Auth mode</span>
-            <Lock class="size-3.5 text-muted-2" />
-          </div>
-          <div class="mt-2 flex flex-wrap items-center gap-2">
-            <span class="font-display text-base font-semibold text-fg">{authMode}</span>
-            <Badge tone={authTone}>{isOwner ? "owner" : "locked"}</Badge>
-          </div>
-          <div class="mt-1 truncate text-[10.5px] text-muted-2">
-            Role {auth.permissions.role} · key {auth.apiKey ? "in session" : "not set"}
-          </div>
-        </div>
-
-        <div class="app-card min-w-0 p-4">
-          <div class="flex items-center justify-between gap-2">
-            <span class="dash-eyebrow">Queue & limits</span>
-            <Clock class="size-3.5 text-muted-2" />
-          </div>
-          {#if queueRows.length === 0}
-            <div class="mt-2 font-display text-base font-semibold text-muted">—</div>
-            <div class="mt-1 text-[10.5px] text-muted-2">Not reported by this node</div>
-          {:else}
-            <div class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5">
-              {#each queueRows.slice(0, 4) as item (item.label)}
-                <div class="min-w-0">
-                  <div class="truncate text-[10px] text-muted-2">{item.label}</div>
-                  <div class="truncate text-[11px] font-medium tabular text-fg">{item.value}</div>
-                </div>
+      {#if publicModels.length > 0 || (publicUnavailable && !isOwner)}
+        <Card
+          title="Public model catalog"
+          description="GET /v1/models from the connected node — visible without owner scope."
+          icon={Cpu}
+        >
+          {#if publicModels.length > 0}
+            <div class="flex flex-wrap gap-1.5">
+              {#each publicModels as model (model.id)}
+                <Badge tone="muted" class="font-mono">{model.id}</Badge>
               {/each}
             </div>
+          {:else}
+            <p class="text-xs text-muted">Public /v1/models is unreachable or empty on this endpoint.</p>
           {/if}
-        </div>
-      </div>
-    {/if}
+        </Card>
+      {/if}
 
-    {#if publicModels.length > 0 || (publicUnavailable && !isOwner)}
+      <div class="flex items-center justify-between rounded-[var(--radius-widget)] border border-line bg-surface px-4 py-3 text-xs">
+        <span class="text-muted">
+          <strong class="font-semibold text-fg tabular">{loadedCount}</strong> resident of
+          <strong class="font-semibold text-fg tabular">{rows.length}</strong> cataloged models
+        </span>
+        <Button variant="outline" size="sm" onclick={() => (activeTab = "runtime")}>
+          Manage runtime models
+        </Button>
+      </div>
+    {:else if activeTab === "runtime"}
       <Card
-        title="Public model catalog"
-        description="GET /v1/models from the connected node — visible without owner scope."
+        title="Runtime models"
+        description={snapshot?.sample
+          ? "No live runtime — sample state. Actions attempt real admin calls."
+          : "Loaded models, LRU state, and lifecycle actions."}
         icon={Cpu}
       >
-        {#if publicModels.length > 0}
-          <div class="flex flex-wrap gap-1.5">
-            {#each publicModels as model (model.id)}
-              <Badge tone="muted" class="font-mono">{model.id}</Badge>
-            {/each}
-          </div>
-        {:else}
-          <p class="text-xs text-muted">Public /v1/models is unreachable or empty on this endpoint.</p>
-        {/if}
-      </Card>
-    {/if}
-
-    <Card
-      title="Runtime models"
-      description={snapshot?.sample
-        ? "No live runtime — sample state. Actions attempt real admin calls."
-        : "Loaded models, LRU state, and lifecycle actions."}
-      icon={Cpu}
-    >
       {#snippet actions()}
         {#if snapshot?.sample}
           <Badge tone="warn">Sample state</Badge>
@@ -669,8 +696,8 @@
       {/if}
     </Card>
 
-    {#if actionsAvailable}
-      <div class="grid gap-5 lg:grid-cols-2">
+    {:else if activeTab === "manage" && actionsAvailable}
+      <div class="mx-auto grid w-full max-w-3xl gap-5">
         <Card
           title="Load model by ID"
           description="POST /v1/admin/models/load · lazily loads a registered model."

@@ -7,6 +7,7 @@
 use bitos_ai_core::{Shape, Tensor, TensorStorage};
 
 use crate::error::{ModelError, ModelResult};
+use crate::kv_cache::LayerKvCache;
 
 /// Tiling and masking configuration for [`flash_attention_forward`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -149,6 +150,65 @@ fn accumulate_kv_tile(
     }
 }
 
+/// Compute tiled attention for one query head against contiguous KV rows `[T_k, D]`.
+#[allow(clippy::too_many_arguments)]
+fn compute_head_attention(
+    q_head: &[f32],
+    k_head: &[f32],
+    v_head: &[f32],
+    q_len: usize,
+    k_len: usize,
+    head_dim: usize,
+    cfg: FlashAttentionConfig,
+    scratch: &mut TileScratch,
+    out_head: &mut [f32],
+) {
+    let scale = 1.0f32 / (head_dim as f32).sqrt();
+    let mut q_start = 0;
+    while q_start < q_len {
+        let q_end = (q_start + cfg.block_q).min(q_len);
+        let bq = q_end - q_start;
+        scratch.row_max[..bq].fill(f32::NEG_INFINITY);
+        scratch.row_sum[..bq].fill(0.0);
+        scratch.tile_out[..bq * head_dim].fill(0.0);
+
+        let max_k = if cfg.causal {
+            (cfg.pos_offset + q_end).min(k_len)
+        } else {
+            k_len
+        };
+
+        let mut k_start = 0;
+        while k_start < max_k {
+            let k_end = (k_start + cfg.block_kv).min(max_k);
+            let win = TileWindow {
+                q_start,
+                bq,
+                k_start,
+                bk: k_end - k_start,
+                head_dim,
+                scale,
+            };
+            accumulate_kv_tile(q_head, k_head, v_head, win, cfg, scratch);
+            k_start = k_end;
+        }
+
+        for qi in 0..bq {
+            let inv_l = if scratch.row_sum[qi] > 0.0 {
+                1.0 / scratch.row_sum[qi]
+            } else {
+                0.0
+            };
+            let src = &scratch.tile_out[qi * head_dim..(qi + 1) * head_dim];
+            let dst = &mut out_head[(q_start + qi) * head_dim..][..head_dim];
+            for d in 0..head_dim {
+                dst[d] = src[d] * inv_l;
+            }
+        }
+        q_start = q_end;
+    }
+}
+
 /// Exact tiled FlashAttention-2 forward pass with online softmax and native GQA support.
 ///
 /// Expects:
@@ -201,62 +261,114 @@ pub fn flash_attention_forward(
     let v_data = v_c.as_f32_slice()?;
 
     let gqa_group = n_heads / n_kv_heads;
-    let scale = 1.0f32 / (head_dim as f32).sqrt();
     let mut out = vec![0.0f32; batch * n_heads * q_len * head_dim];
     let mut scratch = TileScratch::new(cfg, head_dim);
+    let q_head_len = q_len * head_dim;
+    let kv_head_len = k_len * head_dim;
 
     for b in 0..batch {
         for h in 0..n_heads {
             let kv_h = h / gqa_group;
-            let q_head_base = (b * n_heads + h) * q_len * head_dim;
-            let kv_head_base = (b * n_kv_heads + kv_h) * k_len * head_dim;
-            let q_slice = &q_data[q_head_base..q_head_base + q_len * head_dim];
-            let k_slice = &k_data[kv_head_base..kv_head_base + k_len * head_dim];
-            let v_slice = &v_data[kv_head_base..kv_head_base + k_len * head_dim];
+            let q_head_base = (b * n_heads + h) * q_head_len;
+            let kv_head_base = (b * n_kv_heads + kv_h) * kv_head_len;
+            let q_head = &q_data[q_head_base..q_head_base + q_head_len];
+            let k_head = &k_data[kv_head_base..kv_head_base + kv_head_len];
+            let v_head = &v_data[kv_head_base..kv_head_base + kv_head_len];
+            let out_head = &mut out[q_head_base..q_head_base + q_head_len];
+            compute_head_attention(
+                q_head,
+                k_head,
+                v_head,
+                q_len,
+                k_len,
+                head_dim,
+                cfg,
+                &mut scratch,
+                out_head,
+            );
+        }
+    }
 
-            let mut q_start = 0;
-            while q_start < q_len {
-                let q_end = (q_start + cfg.block_q).min(q_len);
-                let bq = q_end - q_start;
-                scratch.row_max[..bq].fill(f32::NEG_INFINITY);
-                scratch.row_sum[..bq].fill(0.0);
-                scratch.tile_out[..bq * head_dim].fill(0.0);
+    Ok(Tensor::from_storage(
+        Shape::from([batch, n_heads, q_len, head_dim]),
+        TensorStorage::from_f32_vec(out),
+    )?)
+}
 
-                let max_k = if cfg.causal {
-                    (cfg.pos_offset + q_end).min(k_len)
-                } else {
-                    k_len
-                };
+/// Tiled FlashAttention-2 forward pass against a capacity-padded [`LayerKvCache`].
+///
+/// Avoids materializing a contiguous copy of the cached K/V rows. `k_len` is taken
+/// from the cache (which must already include the current `q_len` tokens), and causal
+/// position alignment requires `cache.seq_len() == cfg.pos_offset + q_len`.
+pub fn flash_attention_forward_cached(
+    q: &Tensor,
+    cache: &LayerKvCache,
+    cfg: FlashAttentionConfig,
+) -> ModelResult<Tensor> {
+    if cfg.block_q == 0 || cfg.block_kv == 0 {
+        return Err(ModelError::InvalidConfig(
+            "FlashAttentionConfig block_q and block_kv must be > 0".into(),
+        ));
+    }
+    if q.rank() != 4 {
+        return Err(ModelError::InvalidConfig(format!(
+            "flash_attention_forward_cached expects 4-D [B, H, T, D] q, got {:?}",
+            q.dims()
+        )));
+    }
+    let qd = q.dims();
+    let (batch, n_heads, q_len, head_dim) = (qd[0], qd[1], qd[2], qd[3]);
+    let (cache_batch, n_kv_heads, k_len, cache_dim) = cache.dims();
+    if batch != cache_batch || head_dim != cache_dim {
+        return Err(ModelError::InvalidConfig(format!(
+            "flash_attention_forward_cached shape mismatch: q={qd:?}, cache=({cache_batch}, {n_kv_heads}, {k_len}, {cache_dim})"
+        )));
+    }
+    if n_kv_heads == 0 || !n_heads.is_multiple_of(n_kv_heads) {
+        return Err(ModelError::InvalidConfig(format!(
+            "n_heads ({n_heads}) must be a multiple of n_kv_heads ({n_kv_heads})"
+        )));
+    }
+    if q_len == 0 || k_len == 0 || head_dim == 0 {
+        return Err(ModelError::InvalidConfig(
+            "flash_attention_forward_cached requires positive q_len, k_len, and head_dim".into(),
+        ));
+    }
+    let expected_k_len = cfg.pos_offset.checked_add(q_len).ok_or_else(|| {
+        ModelError::InvalidConfig("FlashAttention position offset overflows usize".into())
+    })?;
+    if cfg.causal && k_len != expected_k_len {
+        return Err(ModelError::InvalidConfig(format!(
+            "KV-Cache position mismatch: cache has {k_len} tokens but pos_offset {pos_offset} + q_len {q_len} = {expected_k_len}",
+            pos_offset = cfg.pos_offset
+        )));
+    }
 
-                let mut k_start = 0;
-                while k_start < max_k {
-                    let k_end = (k_start + cfg.block_kv).min(max_k);
-                    let win = TileWindow {
-                        q_start,
-                        bq,
-                        k_start,
-                        bk: k_end - k_start,
-                        head_dim,
-                        scale,
-                    };
-                    accumulate_kv_tile(q_slice, k_slice, v_slice, win, cfg, &mut scratch);
-                    k_start = k_end;
-                }
+    let q_c = q.contiguous()?;
+    let q_data = q_c.as_f32_slice()?;
+    let gqa_group = n_heads / n_kv_heads;
+    let mut out = vec![0.0f32; batch * n_heads * q_len * head_dim];
+    let mut scratch = TileScratch::new(cfg, head_dim);
+    let q_head_len = q_len * head_dim;
 
-                for qi in 0..bq {
-                    let inv_l = if scratch.row_sum[qi] > 0.0 {
-                        1.0 / scratch.row_sum[qi]
-                    } else {
-                        0.0
-                    };
-                    let src = &scratch.tile_out[qi * head_dim..(qi + 1) * head_dim];
-                    let dst = &mut out[q_head_base + (q_start + qi) * head_dim..][..head_dim];
-                    for d in 0..head_dim {
-                        dst[d] = src[d] * inv_l;
-                    }
-                }
-                q_start = q_end;
-            }
+    for b in 0..batch {
+        for h in 0..n_heads {
+            let kv_h = h / gqa_group;
+            let (k_head, v_head) = cache.head_slices(b, kv_h)?;
+            let q_head_base = (b * n_heads + h) * q_head_len;
+            let q_head = &q_data[q_head_base..q_head_base + q_head_len];
+            let out_head = &mut out[q_head_base..q_head_base + q_head_len];
+            compute_head_attention(
+                q_head,
+                k_head,
+                v_head,
+                q_len,
+                k_len,
+                head_dim,
+                cfg,
+                &mut scratch,
+                out_head,
+            );
         }
     }
 

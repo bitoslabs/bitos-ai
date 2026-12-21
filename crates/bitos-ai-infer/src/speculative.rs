@@ -360,8 +360,8 @@ impl<'a> SpeculativeDecoder<'a> {
         let piece = if let Some(bytes) = self.tokenizer.token_raw_bytes(token) {
             utf8.push_bytes(&bytes)
         } else {
-            // Match `Tokenizer::decode`: flush pending regular-token bytes lossily
-            // before emitting a special token's textual form.
+            // Match non-streaming generation decoding: flush pending regular-token
+            // bytes before emitting a special token's textual form.
             let mut piece = utf8.flush();
             piece.push_str(&self.tokenizer.decode(&[token])?);
             piece
@@ -647,7 +647,7 @@ mod tests {
             assert_eq!(from_ids.text, from_prompt.text);
             assert_eq!(
                 from_ids.text,
-                tok.decode(&from_ids.generated_tokens).unwrap()
+                crate::engine::decode_generated_tokens(&tok, &from_ids.generated_tokens).unwrap()
             );
             assert_eq!(
                 from_ids.metrics.total_tokens,
@@ -698,7 +698,10 @@ mod tests {
         assert_ne!(chunks.len(), 0);
         assert!(chunks.iter().all(|chunk| !chunk.is_empty()));
         assert_eq!(chunks.concat(), output.text);
-        assert_eq!(output.text, tok.decode(&output.generated_tokens).unwrap());
+        assert_eq!(
+            output.text,
+            crate::engine::decode_generated_tokens(&tok, &output.generated_tokens).unwrap()
+        );
 
         let err = decoder
             .generate_from_ids_stream(&prompt_ids, config, &mut |_| Err(InferError::Cancelled))

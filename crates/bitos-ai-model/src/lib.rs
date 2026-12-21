@@ -24,8 +24,8 @@ pub use error::{ModelError, ModelResult};
 pub use external::{ExternalArch, GgufReader, GgufTensorInfo, GgufValue};
 pub use ffn::{SwiGluFfn, default_swiglu_hidden_dim};
 pub use flash_attention::{
-    FlashAttentionConfig, flash_attention_forward, flash_attention_scratch_bytes,
-    standard_attention_score_bytes,
+    FlashAttentionConfig, flash_attention_forward, flash_attention_forward_cached,
+    flash_attention_scratch_bytes, standard_attention_score_bytes,
 };
 pub use kv_cache::{LayerKvCache, ModelKvCache};
 pub use lora::{LoraConfig, LoraLinear};

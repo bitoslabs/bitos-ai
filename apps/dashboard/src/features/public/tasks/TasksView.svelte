@@ -6,6 +6,7 @@
     Clock,
     Layers,
     ListChecks,
+    Plus,
     RefreshCw,
   } from "@lucide/svelte";
   import type { Component } from "svelte";
@@ -13,6 +14,7 @@
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
   import DataTable from "$components/DataTable.svelte";
+  import Drawer from "$components/Drawer.svelte";
   import PageHeader from "$components/PageHeader.svelte";
   import StatusDot from "$components/StatusDot.svelte";
   import Tabs from "$components/Tabs.svelte";
@@ -22,7 +24,7 @@
   import { ui } from "$state/ui.svelte";
   import JobDetailDrawer from "./JobDetailDrawer.svelte";
   import JobSubmitForm from "./JobSubmitForm.svelte";
-  import StatTile from "./StatTile.svelte";
+  import StatTile from "$components/StatTile.svelte";
   import {
     computeJobStats,
     filterJobs,
@@ -37,6 +39,7 @@
 
   let selectedId = $state<string | null>(null);
   let drawerOpen = $state(false);
+  let submitOpen = $state(false);
 
   const stats = $derived(computeJobStats(jobs.jobs));
   const selectedJob = $derived(jobs.jobs.find((job) => job.id === selectedId) ?? null);
@@ -165,6 +168,7 @@
         {eventsLabel}
       </Badge>
       <Button variant="outline" size="sm" icon={RefreshCw} onclick={reconnectEvents}>Reconnect SSE</Button>
+      <Button variant="primary" size="sm" icon={Plus} onclick={() => (submitOpen = true)}>Submit task</Button>
     {/snippet}
   </PageHeader>
 
@@ -174,14 +178,11 @@
     {/each}
   </div>
 
-  <div class="grid items-start gap-5 xl:grid-cols-[minmax(0,390px)_minmax(0,1fr)]">
-    <JobSubmitForm onsubmitted={onSubmitted} />
-
-    <Card
-      title="Live job tracker"
-      description="Requests (kind:5000 / 5050), streaming feedback (kind:7000) and results (kind:6050). Click any row for timeline, chunks and receipt."
-      icon={ListChecks}
-    >
+  <Card
+    title="Live job tracker"
+    description="Requests (kind:5000 / 5050), streaming feedback (kind:7000) and results (kind:6050). Click any row for timeline, chunks and receipt."
+    icon={ListChecks}
+  >
       {#snippet actions()}
         <Badge tone="muted">{filteredJobs.length} shown</Badge>
       {/snippet}
@@ -261,7 +262,20 @@
         {/snippet}
       </DataTable>
     </Card>
-  </div>
 </div>
+
+<Drawer
+  bind:open={submitOpen}
+  title="Submit task"
+  description="Dispatch a general-compute, IoT or AI batch job with a sat bid (0 = free)."
+  width="max-w-lg"
+>
+  <JobSubmitForm
+    onsubmitted={(job) => {
+      submitOpen = false;
+      onSubmitted(job);
+    }}
+  />
+</Drawer>
 
 <JobDetailDrawer bind:open={drawerOpen} job={selectedJob} />

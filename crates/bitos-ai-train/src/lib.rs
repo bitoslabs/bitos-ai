@@ -20,7 +20,7 @@ pub use eval::{
     PerplexityMetrics,
 };
 pub use mixed_precision::{
-    CompactTensor, GradScaler, GradScalerConfig, PrecisionMode, ScaledStepOutcome,
+    CompactTensor, GradScaler, GradScalerConfig, GradScalerState, PrecisionMode, ScaledStepOutcome,
     TrainingMemoryEstimate,
 };
 pub use optimizer::{AdamW, AdamWConfig, AdamWState, clip_global_grad_norm};

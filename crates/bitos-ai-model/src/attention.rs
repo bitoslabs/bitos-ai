@@ -4,6 +4,7 @@ use bitos_ai_core::nn::Linear;
 use bitos_ai_core::{Shape, Tensor, TensorStorage, Var};
 
 use crate::error::{ModelError, ModelResult};
+use crate::flash_attention::{FlashAttentionConfig, flash_attention_forward_cached};
 use crate::kv_cache::LayerKvCache;
 use crate::rope::RotaryEmbedding;
 
@@ -195,21 +196,27 @@ impl CausalSelfAttention {
         let q = rope.apply(&q, pos_offset)?;
         let k = rope.apply(&k, pos_offset)?;
 
-        // Append to KV-Cache if provided (inference mode). Require the caller's
-        // position offset to equal the current cache length so RoPE and causal
-        // masking cannot silently use future or misaligned cached positions.
-        let (k, v) = if let Some(kv_cache) = cache {
+        // Cached inference path: append rows in place (amortized growth, no full
+        // concat copies) and run tiled FlashAttention directly over the cache.
+        if let Some(kv_cache) = cache {
             if kv_cache.seq_len() != pos_offset {
                 return Err(ModelError::InvalidConfig(format!(
                     "KV-Cache position mismatch: cache has {} tokens but pos_offset is {pos_offset}",
                     kv_cache.seq_len()
                 )));
             }
-            let (k_all, v_all) = kv_cache.append(k.data(), v.data())?;
-            (Var::constant(k_all), Var::constant(v_all))
-        } else {
-            (k, v)
-        };
+            kv_cache.append_tokens(k.data(), v.data())?;
+            let cfg = FlashAttentionConfig {
+                causal: true,
+                pos_offset,
+                ..FlashAttentionConfig::default()
+            };
+            let context = flash_attention_forward_cached(q.data(), kv_cache, cfg)?;
+            let context = Var::constant(context)
+                .transpose(1, 2)?
+                .reshape([batch, seq_len, expected_d])?;
+            return Ok(self.o_proj.forward(&context)?);
+        }
         let total_k = k.dims()[2];
 
         // Expand KV heads for GQA (`n_heads / n_kv_heads` repeats; zero-copy when MHA).

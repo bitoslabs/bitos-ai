@@ -12,8 +12,8 @@ use bitos_ai_core::dtype::f16_bits_to_f32;
 use bitos_ai_core::nn::silu;
 use bitos_ai_core::{DType, Device, Tensor};
 use bitos_ai_model::{
-    LayerKvCache, ModelConfig, ModelError, ModelKvCache, RopeScaling, RotaryEmbedding,
-    TransformerLM,
+    FlashAttentionConfig, LayerKvCache, ModelConfig, ModelError, ModelKvCache, RopeScaling,
+    RotaryEmbedding, TransformerLM, flash_attention_forward_cached,
 };
 use bitos_ai_quant::{Q4_0_BLOCK_SIZE, Q4_K_BLOCK_SIZE, Q8_0_BLOCK_SIZE, QuantizedTensor};
 
@@ -350,28 +350,18 @@ impl QuantizedTransformer {
             ))
             .into());
         }
-        let (k_all, v_all) = cache_layer.append(k.data(), v.data())?;
-        let k = Var::constant(k_all);
-        let v = Var::constant(v_all);
-        let total_k = k.dims()[2];
-
-        let repeat_factor = config.n_heads / config.n_kv_heads;
-        let k = k.repeat_interleave(1, repeat_factor)?;
-        let v = v.repeat_interleave(1, repeat_factor)?;
-
-        let scale = 1.0 / (head_dim as f32).sqrt();
-        let kt = k.transpose(2, 3)?;
-        let mut scores = q.matmul(&kt)?.mul_scalar(scale)?;
-        if seq_len > 1 {
-            let mask = causal_mask(seq_len, total_k, pos_offset)?;
-            scores = scores.add(&Var::constant(mask))?;
-        }
-        let weights = scores.softmax(3)?;
-        let context =
-            weights
-                .matmul(&v)?
-                .transpose(1, 2)?
-                .reshape([batch_size, seq_len, config.d_model])?;
+        cache_layer.append_tokens(k.data(), v.data())?;
+        let cfg = FlashAttentionConfig {
+            causal: true,
+            pos_offset,
+            ..FlashAttentionConfig::default()
+        };
+        let context = flash_attention_forward_cached(q.data(), cache_layer, cfg)?;
+        let context = Var::constant(context).transpose(1, 2)?.reshape([
+            batch_size,
+            seq_len,
+            config.d_model,
+        ])?;
         quant_matmul(&layer.o_proj, &context)
     }
 
@@ -554,20 +544,6 @@ fn rms_norm(x: &Var, weight: &Tensor, eps: f32) -> InferResult<Var> {
     let ms = x.mul(x)?.mean(last_axis, true)?;
     let rsqrt = ms.add_scalar(eps)?.sqrt()?;
     Ok(x.div(&rsqrt)?.mul(&Var::constant(weight.clone()))?)
-}
-
-/// Additive causal attention mask of shape `[1, 1, q_len, k_len]` respecting `pos_offset`.
-fn causal_mask(q_len: usize, k_len: usize, pos_offset: usize) -> InferResult<Tensor> {
-    let mut data = vec![0.0f32; q_len * k_len];
-    for (q_pos, row) in data.chunks_exact_mut(k_len).enumerate() {
-        let q_abs = pos_offset + q_pos;
-        for (k_pos, entry) in row.iter_mut().enumerate() {
-            if k_pos > q_abs {
-                *entry = f32::NEG_INFINITY;
-            }
-        }
-    }
-    Ok(Tensor::from_slice(&data, [1, 1, q_len, k_len])?)
 }
 
 /// Number of quantization blocks per embedding row with alignment validation.

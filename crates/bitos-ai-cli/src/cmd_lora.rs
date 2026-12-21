@@ -1344,9 +1344,11 @@ mod tests {
 
         // Base model shape/module validation.
         let cfg = tiny_model_config();
-        let base = TransformerLM::new(cfg, 42).unwrap();
+        let base = TransformerLM::new(cfg.clone(), 42).unwrap();
         let base_path = dir.join("base.safetensors");
-        base.save_safetensors(&base_path, &BTreeMap::new()).unwrap();
+        let mut base_meta = BTreeMap::new();
+        cfg.insert_safetensors_metadata(&mut base_meta).unwrap();
+        base.save_safetensors(&base_path, &base_meta).unwrap();
 
         let wrong_shape = dir.join("wrong_shape.btla");
         write_adapter(

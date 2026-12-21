@@ -552,14 +552,27 @@ fn infer_config_from_store(st: &MmapSafetensors) -> ModelResult<ModelConfig> {
         &[d_model],
     )?;
 
-    let head_dim = HEAD_DIM_CANDIDATES
+    let candidates: Vec<usize> = HEAD_DIM_CANDIDATES
         .into_iter()
-        .find(|&hd| d_model.is_multiple_of(hd) && kv_dim.is_multiple_of(hd))
-        .ok_or_else(|| {
-            ModelError::InvalidConfig(format!(
+        .filter(|&hd| {
+            d_model.is_multiple_of(hd)
+                && kv_dim.is_multiple_of(hd)
+                && (d_model / hd).is_multiple_of(kv_dim / hd)
+        })
+        .collect();
+    let head_dim = match candidates.as_slice() {
+        [] => {
+            return Err(ModelError::InvalidConfig(format!(
                 "cannot infer an even head_dim dividing d_model ({d_model}) and kv_dim ({kv_dim})"
-            ))
-        })?;
+            )));
+        }
+        [only] => *only,
+        many => {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "ambiguous attention head_dim for d_model={d_model}, kv_dim={kv_dim}: candidates {many:?}; embed ModelConfig metadata (`{MODEL_CONFIG_METADATA_KEY}`) in the safetensors file to disambiguate"
+            )));
+        }
+    };
     let n_heads = d_model / head_dim;
     let n_kv_heads = kv_dim / head_dim;
 
@@ -959,7 +972,7 @@ mod tests {
             vocab_size: 32,
             d_model: 16,
             n_layers: 2,
-            n_heads: 2,
+            n_heads: 8,
             n_kv_heads: 1,
             ffn_dim: 32,
             max_seq_len: 16,
@@ -983,8 +996,8 @@ mod tests {
         assert!((inferred.rope_theta - 10_000.0).abs() < f32::EPSILON);
         assert!((inferred.rms_norm_eps - 1e-5).abs() < 1e-9);
         assert!(inferred.tie_embeddings);
-        assert!(inferred.n_heads >= 1);
-        assert!(inferred.n_kv_heads >= 1);
+        assert_eq!(inferred.n_heads, 8);
+        assert_eq!(inferred.n_kv_heads, 1);
         assert!(inferred.n_heads.is_multiple_of(inferred.n_kv_heads));
         inferred.validate().unwrap();
 
@@ -1035,6 +1048,44 @@ mod tests {
         let _ = std::fs::remove_file(&tied_path);
         let _ = std::fs::remove_file(&untied_path);
         let _ = std::fs::remove_file(&corrupt_path);
+    }
+
+    #[test]
+    fn ambiguous_head_dim_without_metadata_requires_explicit_config() {
+        let cfg = ModelConfig {
+            vocab_size: 32,
+            d_model: 16,
+            n_layers: 1,
+            n_heads: 2,
+            n_kv_heads: 1,
+            ffn_dim: 32,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let path = temp_path("ambiguous_head_dim");
+        let model = TransformerLM::new(cfg.clone(), 9).unwrap();
+        model.save_safetensors(&path, &BTreeMap::new()).unwrap();
+        let err = infer_model_config(&path).unwrap_err();
+        assert!(
+            err.to_string().contains("ambiguous attention head_dim"),
+            "unexpected error: {err}"
+        );
+
+        let mut metadata = BTreeMap::new();
+        cfg.insert_safetensors_metadata(&mut metadata).unwrap();
+        model.save_safetensors(&path, &metadata).unwrap();
+        let (loaded_cfg, loaded) = load_safetensors_auto(&path).unwrap();
+        assert_eq!(loaded_cfg, cfg);
+        let tokens = [1usize, 2, 3];
+        let before = model.forward(&tokens, 1, tokens.len()).unwrap();
+        let after = loaded.forward(&tokens, 1, tokens.len()).unwrap();
+        assert_eq!(
+            before.data().as_f32_slice().unwrap(),
+            after.data().as_f32_slice().unwrap()
+        );
+        let _ = std::fs::remove_file(&path);
     }
 
     #[test]

@@ -85,39 +85,43 @@
       <Search class="size-4" />
     </button>
 
-    <button
-      type="button"
-      class="hidden h-9 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-muted transition hover:bg-surface-2 hover:text-fg lg:inline-flex"
-      onclick={() => router.navigate("/relays")}
-      title="Connected relays"
-      aria-label="Connected relays"
+    <div
+      class="hidden h-9 items-center divide-x divide-line rounded-full border border-line bg-surface/80 backdrop-blur-sm lg:inline-flex"
     >
-      <Radio class="size-3.5 text-accent" />
-      <span class="tabular">{relays.connectedCount}/{relays.enabledUrls.length}</span>
-      <span>relays</span>
-    </button>
+      <button
+        type="button"
+        class="inline-flex h-full items-center gap-1.5 rounded-l-full px-3 text-xs font-medium text-muted transition hover:bg-surface-2 hover:text-fg"
+        onclick={() => router.navigate("/relays")}
+        title="Connected relays"
+        aria-label="Connected relays"
+      >
+        <Radio class="size-3.5 text-accent" />
+        <span class="tabular">{relays.connectedCount}/{relays.enabledUrls.length}</span>
+        <span>relays</span>
+      </button>
 
-    <button
-      type="button"
-      class="hidden h-9 items-center gap-1.5 rounded-full px-2.5 text-xs font-medium text-muted transition hover:bg-surface-2 hover:text-fg xl:inline-flex"
-      onclick={() => router.navigate("/settings")}
-      title="Node health"
-      aria-label="Node health"
-    >
-      <span
-        class={cn(
-          "inline-block size-2 rounded-full",
-          auth.nodeHealth === "online"
-            ? "bg-[var(--ok)]"
-            : auth.nodeHealth === "offline"
-              ? "bg-[var(--err)]"
-              : "bg-[var(--muted-2)]",
-        )}
-      ></span>
-      <span class="font-mono text-[11px]">
-        {shortKey(auth.activeEndpoint?.baseUrl?.replace(/^https?:\/\//, ""), 9)}
-      </span>
-    </button>
+      <button
+        type="button"
+        class="hidden h-full items-center gap-1.5 rounded-r-full px-3 text-xs font-medium text-muted transition hover:bg-surface-2 hover:text-fg xl:inline-flex"
+        onclick={() => router.navigate("/settings")}
+        title="Node health"
+        aria-label="Node health"
+      >
+        <span
+          class={cn(
+            "inline-block size-2 rounded-full",
+            auth.nodeHealth === "online"
+              ? "bg-[var(--ok)]"
+              : auth.nodeHealth === "offline"
+                ? "bg-[var(--err)]"
+                : "bg-[var(--muted-2)]",
+          )}
+        ></span>
+        <span class="font-mono text-[11px]">
+          {shortKey(auth.activeEndpoint?.baseUrl?.replace(/^https?:\/\//, ""), 9)}
+        </span>
+      </button>
+    </div>
 
     <button
       type="button"

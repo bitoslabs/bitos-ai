@@ -5,6 +5,7 @@ use bitos_ai_tokenizer::{SpecialTokenLookup, SpecialTokens, Tokenizer};
 use crate::error::{InferError, InferResult};
 use crate::inference_model::InferenceModel;
 use crate::sampler::{Sampler, SamplingConfig, StandardSampler};
+use crate::stream::Utf8StreamDecoder;
 
 /// Reason autoregressive token generation terminated.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -114,7 +115,7 @@ where
             if cache.seq_len() >= max_seq_len {
                 stop_reason = StopReason::ContextLimit;
                 if config.stop_sequences.is_empty() {
-                    final_text = self.tokenizer.decode(&generated_ids)?;
+                    final_text = decode_generated_tokens(self.tokenizer, &generated_ids)?;
                 }
                 break;
             }
@@ -122,7 +123,7 @@ where
 
             if eos_id == Some(next_tok) {
                 stop_reason = StopReason::EosToken;
-                final_text = self.tokenizer.decode(&generated_ids)?;
+                final_text = decode_generated_tokens(self.tokenizer, &generated_ids)?;
                 break;
             }
 
@@ -131,7 +132,7 @@ where
 
             // Check custom stop sequences if configured.
             if !config.stop_sequences.is_empty() {
-                let decoded = self.tokenizer.decode(&generated_ids)?;
+                let decoded = decode_generated_tokens(self.tokenizer, &generated_ids)?;
                 if let Some((pos, matched_seq)) =
                     find_earliest_stop(&decoded, &config.stop_sequences)
                 {
@@ -144,7 +145,7 @@ where
 
             if generated_ids.len() >= config.max_new_tokens {
                 if config.stop_sequences.is_empty() {
-                    final_text = self.tokenizer.decode(&generated_ids)?;
+                    final_text = decode_generated_tokens(self.tokenizer, &generated_ids)?;
                 }
                 stop_reason = StopReason::MaxNewTokens;
                 break;
@@ -154,7 +155,7 @@ where
             // max_seq_len there is no context room to decode further tokens.
             if cache.seq_len() + 1 >= max_seq_len {
                 if config.stop_sequences.is_empty() {
-                    final_text = self.tokenizer.decode(&generated_ids)?;
+                    final_text = decode_generated_tokens(self.tokenizer, &generated_ids)?;
                 }
                 stop_reason = StopReason::ContextLimit;
                 break;
@@ -174,6 +175,27 @@ where
             stop_reason,
         })
     }
+}
+
+/// Decode generated token IDs with the same UTF-8 boundary handling as the streaming
+/// path: regular token bytes feed a [`Utf8StreamDecoder`] (replacement char only for
+/// genuinely malformed byte sequences) while special tokens emit their textual form.
+pub(crate) fn decode_generated_tokens<T: Tokenizer + ?Sized>(
+    tokenizer: &T,
+    tokens: &[u32],
+) -> InferResult<String> {
+    let mut utf8 = Utf8StreamDecoder::new();
+    let mut out = String::new();
+    for &id in tokens {
+        if let Some(bytes) = tokenizer.token_raw_bytes(id) {
+            out.push_str(&utf8.push_bytes(&bytes));
+        } else {
+            out.push_str(&utf8.flush());
+            out.push_str(&tokenizer.decode(&[id])?);
+        }
+    }
+    out.push_str(&utf8.flush());
+    Ok(out)
 }
 
 pub(crate) fn find_earliest_stop(text: &str, stops: &[String]) -> Option<(usize, String)> {
@@ -310,5 +332,18 @@ mod tests {
             _ => {}
         }
         assert!(calls <= 1 + cfg.max_new_tokens);
+    }
+
+    #[test]
+    fn generated_token_decode_matches_streaming_utf8_behavior() {
+        let tok = ByteLevelTokenizer::new();
+        let decoded =
+            decode_generated_tokens(&tok, &[u32::from(b'o'), u32::from(b'k'), 0x80]).unwrap();
+        assert_eq!(decoded, "ok\u{FFFD}");
+        let bos = tok.special_token_id(SpecialTokens::BOS).unwrap();
+        assert_eq!(
+            decode_generated_tokens(&tok, &[bos, u32::from(b'A')]).unwrap(),
+            "<|bos|>A"
+        );
     }
 }
