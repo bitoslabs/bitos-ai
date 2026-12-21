@@ -416,7 +416,12 @@ impl PretrainTrainer {
         }
 
         let vocab = model.config().vocab_size;
-        let logits = model.forward(inputs, self.config.batch_size, self.config.seq_len)?;
+        let logits = model.forward_with_precision(
+            inputs,
+            self.config.batch_size,
+            self.config.seq_len,
+            self.precision.compute_dtype(),
+        )?;
         let flat = logits.reshape([self.config.batch_size * self.config.seq_len, vocab])?;
         let loss = loss_fn.forward(&flat, targets)?;
         let raw_loss = loss.data().sum_all()?;
@@ -635,6 +640,68 @@ mod tests {
         }
 
         assert_eq!(&generated[..5], &[1, 5, 9, 13, 17]);
+    }
+
+    #[test]
+    fn non_checkpointed_bf16_uses_reduced_precision_compute() {
+        let cfg = ModelConfig {
+            vocab_size: 32,
+            d_model: 16,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 32,
+            max_seq_len: 16,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let pattern = [1usize, 5, 9, 13, 17, 21, 25, 29];
+        let tokens: Vec<usize> = pattern.iter().copied().cycle().take(96).collect();
+        let config = PretrainConfig {
+            seq_len: 4,
+            batch_size: 2,
+            grad_accum_steps: 1,
+            max_steps: 2,
+            warmup_steps: 1,
+            min_lr: 1e-3,
+            eval_every_steps: 0,
+            save_every_steps: 0,
+            checkpoint_dir: None,
+            adamw: AdamWConfig {
+                lr: 1e-2,
+                weight_decay: 0.01,
+                grad_clip: Some(1.0),
+                ..AdamWConfig::default()
+            },
+        };
+
+        let mut fp32_model = TransformerLM::new(cfg.clone(), 17).unwrap();
+        let mut fp32_trainer = PretrainTrainer::new(&fp32_model, config.clone())
+            .unwrap()
+            .with_mixed_precision(PrecisionMode::Fp32, false);
+        let fp32_history = fp32_trainer.train(&mut fp32_model, &tokens, None).unwrap();
+
+        let mut bf16_model = TransformerLM::new(cfg, 17).unwrap();
+        let mut bf16_trainer = PretrainTrainer::new(&bf16_model, config)
+            .unwrap()
+            .with_mixed_precision(PrecisionMode::Bf16, false);
+        let bf16_history = bf16_trainer.train(&mut bf16_model, &tokens, None).unwrap();
+
+        assert_eq!(fp32_history.len(), bf16_history.len());
+        assert!(
+            fp32_history
+                .iter()
+                .zip(bf16_history.iter())
+                .all(|(a, b)| a.train_loss.is_finite() && b.train_loss.is_finite())
+        );
+        assert!(
+            fp32_history
+                .iter()
+                .zip(bf16_history.iter())
+                .any(|(a, b)| (a.train_loss - b.train_loss).abs() > 1e-5),
+            "non-checkpointed BF16 training must use reduced-precision forward values"
+        );
     }
 
     #[test]

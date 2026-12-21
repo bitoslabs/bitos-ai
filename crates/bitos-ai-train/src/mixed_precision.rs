@@ -1,12 +1,13 @@
 //! Mixed Precision (`BF16`/`FP16`) storage & dynamic loss scaling (`GradScaler`) (T-06.6).
 //!
 //! Keeps master weights and optimizer moments in `FP32` for numerical stability while
-//! packing activations and checkpoint boundaries into compact 16-bit (`BF16` or `FP16`)
-//! buffers (~50% memory reduction) and protecting `FP16` gradients from underflow/overflow
-//! with automatic dynamic loss scaling.
+//! rounding forward activations/weights to `BF16`/`FP16` representable values in
+//! non-checkpointed execution, packing activation checkpoint boundaries into compact
+//! 16-bit buffers (~50% memory reduction), and protecting `FP16` gradients from
+//! underflow/overflow with automatic dynamic loss scaling.
 
 use bitos_ai_core::dtype::{bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits};
-use bitos_ai_core::{Shape, Tensor, TensorStorage, Var};
+use bitos_ai_core::{DType, Shape, Tensor, TensorStorage, Var};
 use bitos_ai_model::ModelConfig;
 use serde::{Deserialize, Serialize};
 
@@ -32,6 +33,16 @@ impl PrecisionMode {
         match self {
             Self::Fp32 => 4,
             Self::Bf16 | Self::Fp16 => 2,
+        }
+    }
+
+    /// Compute dtype used to round activations and weights during forward execution.
+    #[must_use]
+    pub const fn compute_dtype(self) -> DType {
+        match self {
+            Self::Fp32 => DType::F32,
+            Self::Bf16 => DType::BF16,
+            Self::Fp16 => DType::F16,
         }
     }
 

@@ -1,12 +1,13 @@
 //! Pre-Norm Decoder Transformer Block (`RMSNorm` + GQA + Residual + `RMSNorm` + SwiGLU + Residual) (T-04.3).
 
-use bitos_ai_core::Var;
 use bitos_ai_core::nn::RmsNorm;
+use bitos_ai_core::{DType, Var};
 
 use crate::attention::CausalSelfAttention;
 use crate::error::ModelResult;
 use crate::ffn::SwiGluFfn;
 use crate::kv_cache::LayerKvCache;
+use crate::precision;
 use crate::rope::RotaryEmbedding;
 
 /// Single Pre-Norm Decoder-Only Transformer Block.
@@ -64,6 +65,30 @@ impl TransformerBlock {
         let normed_ffn = self.ffn_norm.forward(&h)?;
         let ffn_out = self.ffn.forward(&normed_ffn)?;
         Ok(h.add(&ffn_out)?)
+    }
+
+    /// Forward pass using reduced-precision (`FP16`/`BF16`-rounded) compute values.
+    pub fn forward_with_dtype(
+        &self,
+        x: &Var,
+        rope: &RotaryEmbedding,
+        pos_offset: usize,
+        dtype: DType,
+    ) -> ModelResult<Var> {
+        precision::validate_compute_dtype(dtype)?;
+        if dtype == DType::F32 {
+            return self.forward(x, rope, pos_offset, None);
+        }
+        let x = precision::cast_var(x, dtype)?;
+        let normed_attn = precision::rms_norm_forward(&self.attn_norm, &x, dtype)?;
+        let attn_out = self
+            .attn
+            .forward_with_dtype(&normed_attn, rope, pos_offset, dtype)?;
+        let h = x.add(&attn_out)?;
+        let normed_ffn = precision::rms_norm_forward(&self.ffn_norm, &h, dtype)?;
+        let ffn_out = self.ffn.forward_with_dtype(&normed_ffn, dtype)?;
+        let out = h.add(&ffn_out)?;
+        precision::cast_var(&out, dtype)
     }
 
     /// Borrow all learnable parameters in this block.

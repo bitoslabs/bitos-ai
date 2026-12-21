@@ -13,6 +13,7 @@ pub mod flash_attention;
 pub mod kv_cache;
 pub mod lora;
 pub mod paged_kv;
+mod precision;
 pub mod registry;
 pub mod rope;
 pub mod safetensors;

@@ -11,6 +11,7 @@ use crate::block::TransformerBlock;
 use crate::error::{ModelError, ModelResult};
 use crate::ffn::SwiGluFfn;
 use crate::kv_cache::ModelKvCache;
+use crate::precision;
 use crate::rope::{RopeScaling, RotaryEmbedding};
 
 /// Decoder-only Transformer Language Model.
@@ -359,6 +360,44 @@ impl TransformerLM {
         seq_len: usize,
     ) -> ModelResult<Var> {
         self.forward_internal(token_ids, batch_size, seq_len, None)
+    }
+
+    /// Uncached forward pass emulating reduced precision (`DType::F16`/`BF16`) compute,
+    /// keeping master parameters in `FP32` with straight-through gradients.
+    ///
+    /// `DType::F32` delegates to [`Self::forward`].
+    pub fn forward_with_precision(
+        &self,
+        token_ids: &[usize],
+        batch_size: usize,
+        seq_len: usize,
+        dtype: DType,
+    ) -> ModelResult<Var> {
+        precision::validate_compute_dtype(dtype)?;
+        if dtype == DType::F32 {
+            return self.forward(token_ids, batch_size, seq_len);
+        }
+        if seq_len > self.config.max_seq_len {
+            return Err(ModelError::ContextLengthExceeded {
+                seq_len,
+                max_seq_len: self.config.max_seq_len,
+            });
+        }
+        let emb_weight = precision::cast_var(&self.tok_embeddings.weight, dtype)?;
+        let mut h = Var::embedding_lookup(&emb_weight, token_ids, [batch_size, seq_len])?;
+        h = precision::cast_var(&h, dtype)?;
+        for layer in &self.layers {
+            h = layer.forward_with_dtype(&h, &self.rope, 0, dtype)?;
+        }
+        let normed = precision::rms_norm_forward(&self.final_norm, &h, dtype)?;
+        let logits = if let Some(head) = &self.lm_head {
+            precision::linear_forward(head, &normed, dtype)?
+        } else {
+            let weight = precision::cast_var(&self.tok_embeddings.weight, dtype)?;
+            let wt = weight.transpose(0, 1)?;
+            normed.matmul(&wt)?
+        };
+        Ok(logits)
     }
 
     /// Cached forward pass for fast prefill & autoregressive token-by-token decoding.
@@ -716,6 +755,60 @@ mod tests {
         );
         let rebuilt = TransformerLM::from_tensors(tied_cfg, &with_lm_head).unwrap();
         assert!(rebuilt.lm_head.is_none());
+    }
+
+    #[test]
+    fn forward_with_precision_rounds_compute_values_and_backpropagates_to_master_weights() {
+        let cfg = tiny_config(true);
+        let model = TransformerLM::new(cfg, 321).unwrap();
+        let tokens = [3usize, 14, 15, 9];
+        let fp32 = model
+            .forward(&tokens, 1, tokens.len())
+            .unwrap()
+            .data()
+            .to_vec_f32()
+            .unwrap();
+        let bf16 = model
+            .forward_with_precision(&tokens, 1, tokens.len(), DType::BF16)
+            .unwrap();
+        let bf16_vals = bf16.data().to_vec_f32().unwrap();
+        let fp16_vals = model
+            .forward_with_precision(&tokens, 1, tokens.len(), DType::F16)
+            .unwrap()
+            .data()
+            .to_vec_f32()
+            .unwrap();
+        assert_eq!(bf16_vals.len(), fp32.len());
+        assert!(bf16_vals.iter().all(|v| v.is_finite()));
+        assert!(fp16_vals.iter().all(|v| v.is_finite()));
+        assert!(
+            fp32.iter()
+                .zip(bf16_vals.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-6),
+            "BF16 execution must differ from FP32"
+        );
+        assert!(
+            fp32.iter()
+                .zip(fp16_vals.iter())
+                .any(|(a, b)| (a - b).abs() > 1e-6),
+            "FP16 execution must differ from FP32"
+        );
+
+        let loss = bf16.sum_all().unwrap();
+        let _ = loss.backward().unwrap();
+        for (idx, param) in model.parameters().iter().enumerate() {
+            let grad = param
+                .grad()
+                .unwrap()
+                .unwrap_or_else(|| panic!("missing gradient for param {idx}"));
+            assert_eq!(grad.dims(), param.dims());
+            assert!(grad.as_f32_slice().unwrap().iter().all(|v| v.is_finite()));
+        }
+
+        let err = model
+            .forward_with_precision(&tokens, 1, tokens.len(), DType::I8)
+            .unwrap_err();
+        assert!(err.to_string().contains("unsupported mixed-precision"));
     }
 
     #[test]

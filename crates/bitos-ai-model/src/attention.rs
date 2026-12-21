@@ -1,11 +1,12 @@
 //! Causal Multi-Head Attention & Grouped-Query Attention (GQA) with RoPE (T-04.2).
 
 use bitos_ai_core::nn::Linear;
-use bitos_ai_core::{Shape, Tensor, TensorStorage, Var};
+use bitos_ai_core::{DType, Shape, Tensor, TensorStorage, Var};
 
 use crate::error::{ModelError, ModelResult};
 use crate::flash_attention::{FlashAttentionConfig, flash_attention_forward_cached};
 use crate::kv_cache::LayerKvCache;
+use crate::precision;
 use crate::rope::RotaryEmbedding;
 
 /// Build an additive causal attention mask of shape `[1, 1, q_len, k_len]`.
@@ -149,6 +150,70 @@ impl CausalSelfAttention {
     /// Forward pass for input `x` of shape `[B, T, d_model]` with RoPE and strict causal masking.
     pub fn forward(&self, x: &Var, rope: &RotaryEmbedding, pos_offset: usize) -> ModelResult<Var> {
         self.forward_with_cache(x, rope, pos_offset, None)
+    }
+
+    /// Uncached forward pass using reduced-precision (`FP16`/`BF16`-rounded) compute values.
+    pub fn forward_with_dtype(
+        &self,
+        x: &Var,
+        rope: &RotaryEmbedding,
+        pos_offset: usize,
+        dtype: DType,
+    ) -> ModelResult<Var> {
+        precision::validate_compute_dtype(dtype)?;
+        if dtype == DType::F32 {
+            return self.forward(x, rope, pos_offset);
+        }
+        if x.data().rank() != 3 {
+            return Err(ModelError::InvalidConfig(format!(
+                "CausalSelfAttention expects 3-D input [B, T, D], got {:?}",
+                x.dims()
+            )));
+        }
+        let batch = x.dims()[0];
+        let seq_len = x.dims()[1];
+        let d_model = x.dims()[2];
+        let expected_d = self.n_heads * self.head_dim;
+        if d_model != expected_d {
+            return Err(ModelError::InvalidConfig(format!(
+                "CausalSelfAttention input dim mismatch: expected {expected_d}, got {d_model}"
+            )));
+        }
+        let x = precision::cast_var(x, dtype)?;
+        let q = precision::linear_forward(&self.q_proj, &x, dtype)?
+            .reshape([batch, seq_len, self.n_heads, self.head_dim])?
+            .transpose(1, 2)?;
+        let k = precision::linear_forward(&self.k_proj, &x, dtype)?
+            .reshape([batch, seq_len, self.n_kv_heads, self.head_dim])?
+            .transpose(1, 2)?;
+        let v = precision::linear_forward(&self.v_proj, &x, dtype)?
+            .reshape([batch, seq_len, self.n_kv_heads, self.head_dim])?
+            .transpose(1, 2)?;
+
+        let q = precision::cast_var(&rope.apply(&q, pos_offset)?, dtype)?;
+        let k = precision::cast_var(&rope.apply(&k, pos_offset)?, dtype)?;
+        let v = precision::cast_var(&v, dtype)?;
+
+        let repeat_factor = self.n_heads / self.n_kv_heads;
+        let k = precision::cast_var(&k.repeat_interleave(1, repeat_factor)?, dtype)?;
+        let v = precision::cast_var(&v.repeat_interleave(1, repeat_factor)?, dtype)?;
+
+        let scale = 1.0 / (self.head_dim as f32).sqrt();
+        let kt = k.transpose(2, 3)?;
+        let mut scores = precision::cast_var(&q.matmul(&kt)?.mul_scalar(scale)?, dtype)?;
+        if seq_len > 1 {
+            let mask = causal_mask(seq_len, seq_len, pos_offset)?;
+            scores = precision::cast_var(&scores.add(&Var::constant(mask))?, dtype)?;
+        }
+        let weights = precision::cast_var(&scores.softmax(3)?, dtype)?;
+        let context = precision::cast_var(
+            &weights
+                .matmul(&v)?
+                .transpose(1, 2)?
+                .reshape([batch, seq_len, expected_d])?,
+            dtype,
+        )?;
+        precision::linear_forward(&self.o_proj, &context, dtype)
     }
 
     /// Forward pass with optional per-layer [`LayerKvCache`] for fast autoregressive decoding.

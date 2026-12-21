@@ -96,6 +96,10 @@ where
 
 #[cfg(test)]
 mod tests {
+    use crate::dtype::{
+        DType, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits,
+    };
+
     use super::*;
 
     #[test]
@@ -337,6 +341,36 @@ mod tests {
                 .sum_all()
         })
         .unwrap();
+    }
+
+    #[test]
+    fn round_to_dtype_emulates_precision_with_straight_through_gradient() {
+        let x = Var::param(Tensor::from_slice(&[1.000_1, -3.125, 65_520.0, 0.0], [2, 2]).unwrap());
+        let w = Tensor::from_slice(&[0.25, -0.5, 1.5, 2.0], [2, 2]).unwrap();
+
+        let y_bf16 = x
+            .round_to_dtype(DType::BF16)
+            .unwrap()
+            .mul(&Var::constant(w.clone()))
+            .unwrap()
+            .sum_all()
+            .unwrap();
+        let _ = y_bf16.backward().unwrap();
+        let g = x.grad().unwrap().unwrap();
+        assert_eq!(g.as_f32_slice().unwrap(), w.as_f32_slice().unwrap());
+        x.zero_grad().unwrap();
+
+        let rounded = x.round_to_dtype(DType::BF16).unwrap();
+        let vals = rounded.data().as_f32_slice().unwrap();
+        assert_eq!(vals[0], bf16_bits_to_f32(f32_to_bf16_bits(1.000_1)));
+        assert_ne!(vals[0], 1.000_1);
+
+        let rounded_f16 = x.round_to_dtype(DType::F16).unwrap();
+        let vals_f16 = rounded_f16.data().as_f32_slice().unwrap();
+        assert_eq!(vals_f16[2], f16_bits_to_f32(f32_to_f16_bits(65_520.0)));
+
+        let err = x.round_to_dtype(DType::I8).unwrap_err();
+        assert!(matches!(err, crate::CoreError::UnsupportedDType { .. }));
     }
 
     #[test]

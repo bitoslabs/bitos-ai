@@ -1,9 +1,10 @@
 //! SwiGLU Feed-Forward Network (`down(silu(gate(x)) * up(x))`) (T-04.3).
 
-use bitos_ai_core::Var;
 use bitos_ai_core::nn::{Linear, silu};
+use bitos_ai_core::{DType, Var};
 
 use crate::error::{ModelError, ModelResult};
+use crate::precision;
 
 /// Compute the standard Llama-style SwiGLU hidden dimension (`~8/3 * d_model`, aligned to `multiple_of`).
 #[must_use]
@@ -46,6 +47,20 @@ impl SwiGluFfn {
         let gate = silu(&self.gate_proj.forward(x)?)?;
         let up = self.up_proj.forward(x)?;
         Ok(self.down_proj.forward(&gate.mul(&up)?)?)
+    }
+
+    /// Forward pass using reduced-precision (`FP16`/`BF16`-rounded) activations and weights.
+    pub fn forward_with_dtype(&self, x: &Var, dtype: DType) -> ModelResult<Var> {
+        precision::validate_compute_dtype(dtype)?;
+        if dtype == DType::F32 {
+            return self.forward(x);
+        }
+        let x = precision::cast_var(x, dtype)?;
+        let gate = silu(&precision::linear_forward(&self.gate_proj, &x, dtype)?)?;
+        let gate = precision::cast_var(&gate, dtype)?;
+        let up = precision::linear_forward(&self.up_proj, &x, dtype)?;
+        let prod = precision::cast_var(&gate.mul(&up)?, dtype)?;
+        precision::linear_forward(&self.down_proj, &prod, dtype)
     }
 
     /// Borrow all learnable projection parameters.

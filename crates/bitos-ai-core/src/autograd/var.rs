@@ -4,7 +4,9 @@ use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
-use crate::dtype::{DType, Device};
+use crate::dtype::{
+    DType, Device, bf16_bits_to_f32, f16_bits_to_f32, f32_to_bf16_bits, f32_to_f16_bits,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::shape::Shape;
 use crate::storage::TensorStorage;
@@ -120,6 +122,9 @@ enum Op {
         axis: usize,
         repeats: usize,
     },
+    RoundToDtype {
+        input: Var,
+    },
 }
 
 impl Op {
@@ -152,7 +157,8 @@ impl Op {
             | Self::LogSoftmax { input, .. }
             | Self::EmbeddingLookup { weight: input, .. }
             | Self::Rope { input, .. }
-            | Self::RepeatInterleave { input, .. } => SmallParents::One(input.clone()),
+            | Self::RepeatInterleave { input, .. }
+            | Self::RoundToDtype { input, .. } => SmallParents::One(input.clone()),
         }
     }
 }
@@ -629,6 +635,46 @@ impl Var {
         ))
     }
 
+    /// Round values to the nearest representable `F16`/`BF16` value while keeping `F32`
+    /// storage and a straight-through gradient, emulating reduced-precision compute.
+    ///
+    /// `DType::F32` is an identity (returns `self` without adding a graph node).
+    pub fn round_to_dtype(&self, dtype: DType) -> CoreResult<Self> {
+        match dtype {
+            DType::F32 => return Ok(self.clone()),
+            DType::F16 | DType::BF16 => {}
+            DType::I8 => {
+                return Err(CoreError::UnsupportedDType {
+                    op: "round_to_dtype",
+                    dtype: DType::I8,
+                });
+            }
+        }
+        let values = self.inner.data.to_vec_f32()?;
+        let rounded: Vec<f32> = if dtype == DType::F16 {
+            values
+                .into_iter()
+                .map(|v| f16_bits_to_f32(f32_to_f16_bits(v)))
+                .collect()
+        } else {
+            values
+                .into_iter()
+                .map(|v| bf16_bits_to_f32(f32_to_bf16_bits(v)))
+                .collect()
+        };
+        let out = Tensor::from_storage(
+            self.inner.data.shape().clone(),
+            TensorStorage::from_f32_vec(rounded),
+        )?;
+        Ok(Self::from_op(
+            out,
+            self.requires_grad(),
+            Op::RoundToDtype {
+                input: self.clone(),
+            },
+        ))
+    }
+
     /// Differentiable reshape.
     pub fn reshape(&self, new_shape: impl Into<Shape>) -> CoreResult<Self> {
         let out = self.inner.data.reshape(new_shape)?;
@@ -905,6 +951,13 @@ fn propagate_node(node: &Var, g: &Tensor, store: &mut GradStore) -> CoreResult<(
         Op::MulScalar { input, val } => {
             if input.requires_grad() {
                 store.accumulate(input.id(), g.mul_scalar(*val)?)?;
+            }
+            Ok(())
+        }
+        Op::RoundToDtype { input } => {
+            if input.requires_grad() {
+                // Straight-through estimator: gradients bypass the rounding cast.
+                store.accumulate(input.id(), g.clone())?;
             }
             Ok(())
         }
