@@ -1,6 +1,6 @@
 # Full System Epics & Developer Task Backlog — BitOS Intelligence
 
-Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-12`). Every task has a unique ID, priority (`P0`/`P1`/`P2`), target crate, and concrete **Definition of Done (DoD)**.
+Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-14`). Every task has a unique ID, priority (`P0`/`P1`/`P2`), target crate, and concrete **Definition of Done (DoD)**.
 
 - **Priority:** `P0` = Core MVP | `P1` = Production / real-world usage | `P2` = Advanced / scale-out / ecosystem
 - **Status:** `[ ]` Todo | `[/]` In Progress | `[x]` Done
@@ -23,6 +23,8 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-12`)
 | **EPIC-10** | Multi-Device Edge (Raspberry Pi), Idle Workers & Distributed Compute | `bitos-ai-net`, `bitos-ai-infer`, `bitos-ai-train` | M4–M6 |
 | **EPIC-11** | Ecosystem: Model/Dataset Hubs, Compute Marketplace, Agents & SDK | `bitos-ai-api`, `bitos-ai-net`, `bitos-ai-cli` | M7 |
 | **EPIC-12** | Production System Support (model store, doctor, probes, observability, packaging) | `bitos-ai-store`, `bitos-ai-model`, `bitos-ai-api`, `bitos-ai-cli` | M8 |
+| **EPIC-13** | True Zero-Copy Runtime & Multi-Node Compute CLI/E2E | `bitos-ai-core`, `bitos-ai-model`, `bitos-ai-quant`, `bitos-ai-net`, `bitos-ai-cli` | M9 |
+| **EPIC-14** | Decentralized General Compute, IoT & Split-Sats Marketplace | `bitos-ai-net`, `bitos-ai-api`, `bitos-ai-cli`, `sdks` | M10 |
 
 ---
 
@@ -283,3 +285,60 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-12`)
   - *DoD:* CI produces verified artifacts; Docker image runs non-root with healthcheck; `bitos-ai completion <shell>` works for bash/zsh/fish/powershell.
 - [ ] **T-12.12 [P2]** Compatibility policy & support bundle: artifact/registry version migration tests, `doctor --bundle` redacted diagnostics archive, update `FEATURES_AND_OPTIONS.md` and `RUN_AND_TEST.md`.
   - *DoD:* Registry/artifact compatibility matrix documented and tested; support bundle contains no secrets or model weights.
+
+---
+
+## EPIC-13: True Zero-Copy Runtime & Multi-Node Compute CLI/E2E
+
+**Goal:** Eliminate remaining heap copies during `mmap` model loading, wire distributed inference/training protocols into the `bitos-ai` CLI, and establish reproducible multi-process and multi-device E2E verification.
+
+- [ ] **T-13.1 [P0]** **True Zero-Copy `Mmap` Tensor Backing for `.safetensors` Inference** (`bitos-ai-core`, `bitos-ai-model`):
+  - *Context:* `MmapSafetensors::load_tensor_f32()` in `crates/bitos-ai-model/src/safetensors.rs` currently maps the file with `memmap2` but allocates a new `Vec<f32>` per weight tensor when constructing `TransformerLM`.
+  - Introduce a read-only zero-copy external byte-buffer storage variant in `bitos-ai-core` (e.g., `TensorStorage::MappedF32` / shared `Arc<dyn AsRef<[u8]> + Send + Sync>` with explicit byte offset, length, alignment, and endianness checks) so `bitos-ai-core` stays free of `memmap2` and workspace dependencies.
+  - Add `MmapSafetensors::load_tensor_zero_copy()` and `TransformerLM::load_mmap_inference()` so aligned little-endian `F32` (and native `F16`/`BF16` where supported) weights stay resident in OS page cache with zero heap copy; automatically fall back to owned `Vec<f32>` (`copy-on-write`) when mutable training (`requires_grad = true`) or unaligned files are used.
+  - *DoD:* Unit test verifies loaded `F32` tensor data pointer lies within the `Mmap` address range (zero heap copy); inference output matches owned loading within `0.0` (bit-exact); `bitos-ai-core` keeps zero workspace deps; all training/autograd tests remain green.
+- [ ] **T-13.2 [P1]** **Zero-Copy `GGUF` & Quantized `.btq` Weight Execution** (`bitos-ai-model`, `bitos-ai-quant`, `bitos-ai-infer`):
+  - Extend zero-copy `Mmap` backing to `GGUF` (`crates/bitos-ai-model/src/external.rs`) and native quantized `.btq` (`Q8_0`, `Q4_0`, `Q4_K`) weight blocks so Raspberry Pi and low-RAM edge devices execute quantized matmul directly over mapped pages without duplicating weight buffers in RAM.
+  - *DoD:* Quantized inference reads block tensors directly from mapped slices; peak RSS during quantized `Nano`/`Small` inference stays within `~1.15x` of checkpoint size plus KV-Cache.
+- [ ] **T-13.3 [P1]** **Wire Distributed Pipeline Parallelism into `bitos-ai worker` & `serve`** (`bitos-ai-cli`, `bitos-ai-net`, `bitos-ai-infer`):
+  - Connect `bitos-ai-net::p2p::pipeline` and `quic_transport` into CLI commands (`bitos-ai worker --role inference --layers <start..end>` and `bitos-ai serve --cluster-peers ...`) so layer-split inference runs across real OS processes and LAN/Internet peers.
+  - *DoD:* 2 real `bitos-ai` processes (loopback or LAN) split `Nano` layers over QUIC and produce greedy tokens identical to single-node inference.
+- [ ] **T-13.4 [P1]** **Wire DiLoCo Distributed Training into `bitos-ai train` & `worker --role trainer`** (`bitos-ai-cli`, `bitos-ai-net`, `bitos-ai-train`):
+  - Connect `bitos-ai-net::p2p::diloco` and Blossom/QUIC pseudo-gradient exchange into `bitos-ai train --distributed diloco --sync-every <H> --peers ...` so multi-device training moves from independent runs to synchronized collaborative training.
+  - *DoD:* 2 real processes train `Nano` on disjoint shard offsets, exchange compressed pseudo-gradients every $H$ steps over QUIC/Blossom, and converge cleanly with deterministic checkpointing.
+- [ ] **T-13.5 [P1]** **Automated Multi-Process E2E Integration Test Suite** (`crates/bitos-ai-cli/tests/`):
+  - Add `crates/bitos-ai-cli/tests/multi_process_e2e.rs` spawning real `bitos-ai` child processes on ephemeral loopback ports covering: (1) `serve` + `blossom` + remote `chat` + `marketplace` lifecycle, (2) `worker` + `p2p keygen/signal` + `doctor`/`ps` verification, (3) graceful `SIGTERM` drain and `/health/ready` `503 -> 200` transitions.
+  - *DoD:* `cargo test -p bitos-ai-cli --test multi_process_e2e` runs deterministically offline in CI with zero orphan child processes.
+- [ ] **T-13.6 [P1]** **Real Multi-Device LAN E2E Harness & Agent Verification Workflow** (`scripts/`, `docs/E2E_MULTI_DEVICE.md`):
+  - Maintain step-by-step multi-device E2E runbooks and verification scripts aligned with `device.md` (Mac mini M1, Mac M1, Windows 11 i3, Raspberry Pi) covering API+Marketplace, Nostr DVM+NIP-44, LAN mDNS/QUIC workers, and LoRA Swarm merge.
+  - *DoD:* Any developer or AI agent can execute `docs/E2E_MULTI_DEVICE.md` end-to-end and output a structured pass/fail telemetry report.
+
+---
+
+## EPIC-14: Decentralized General Compute, IoT & Split-Sats Marketplace
+
+**Goal:** Generalize BitOS Intelligence's Nostr + Lightning/Cashu infrastructure into an open **4-role Decentralized Compute & IoT Marketplace** (Provider, Consumer, Contributor/Free, Pool/Swarm) spanning ESP32 microcontrollers, Raspberry Pi edge nodes, and PC/GPU servers.
+
+- [ ] **T-14.1 [P1]** **Generalized Nostr Service & Hardware Capability Schema (`kind: 31990`)** (`bitos-ai-net`, `bitos-ai-api`):
+  - Extend `NodeCapability` (`crates/bitos-ai-net/src/nostr/discovery.rs`) and `WorkerProfile` (`crates/bitos-ai-net/src/marketplace/types.rs`) beyond LLM-only fields while staying backward-compatible:
+    - `service_types`: e.g. `llm-inference`, `image-gen`, `iot-sensor`, `data-relay`, `general-compute`
+    - `mode`: `paid` | `free` | `pool`
+    - `pricing`: `(amount_msats, unit)` where `unit` is `per_1k_tokens` | `per_request` | `per_sec` | `free` (`amount = 0`)
+    - `hardware_class`: e.g. `esp32`, `rpi5-8gb`, `cpu-x86`, `apple-m1`, `gpu-cuda`
+  - *DoD:* AI nodes, free community contributors (`price: 0`), and IoT sensor nodes advertise, parse, filter, and register seamlessly via Nostr `kind: 31990` and `/v1/marketplace/workers`.
+- [ ] **T-14.2 [P1]** **Generalized NIP-90 Job Request / Result / Invoice Envelope (`kind: 5000` / `6000` / `7000`)** (`bitos-ai-net`):
+  - Extend `DvmKinds` and job request/result structs (`crates/bitos-ai-net/src/nostr/dvm.rs`) to carry `service`, `bid` (sats/msats, `0` for free), arbitrary `param` key-value tags, `split: true|false`, and optional BOLT11 Lightning invoice / Cashu payment challenge in feedback/result events.
+  - *DoD:* Unit tests verify round-trip signing, parsing, and NIP-44 E2EE for paid, free (`bid: 0`), IoT sensor, and splittable general-compute jobs.
+- [ ] **T-14.3 [P1]** **Collaborative Swarm: Chunk Split, Claim, Verify & Aggregate** (`bitos-ai-net`, `bitos-ai-api`):
+  - Add `SwarmJob` (`ParentJob` -> `Vec<JobChunk>`) in `crates/bitos-ai-net/src/marketplace/`: Coordinator splits large jobs into chunks, heterogeneous workers (both paid and free contributors) claim chunks proportionally to compute score, Coordinator verifies chunk outputs (checksum / quorum / spot-check) and aggregates the final result.
+  - *DoD:* Integration test splits 1 parent job into 4 chunks across 3 workers (including 1 free contributor and 1 simulated worker timeout/reassignment) and produces a verified aggregated output.
+- [ ] **T-14.4 [P1]** **Multi-Recipient Split Sats Settlement & Live Payment Adapters (LNbits / NWC NIP-47)** (`bitos-ai-net`, `bitos-ai-cli`):
+  - Extend `EscrowLedger` (`crates/bitos-ai-net/src/marketplace/escrow.rs`) to support `SplitSettlement` (proportional Sats payout across `N` workers per completed chunk, `0`-sat handling for free nodes, optional Zap tips, deterministic remainder policy).
+  - Define a narrow `PaymentSettlementAdapter` trait (`create_invoice`, `pay_invoice`, `split_payout`, `verify_payment`) with feature-gated (`nostr-payments`) **NWC (NIP-47)** and **LNbits Split Payments** adapters plus a deterministic mock adapter for offline tests.
+  - *DoD:* Multi-worker split settlements balance to the exact millisatoshi; NWC/LNbits adapters pass mock HTTP/WS contract tests with zero credential/secret logging.
+- [ ] **T-14.5 [P2]** **Heterogeneous Pool Reputation & Anti-Abuse Scoring** (`bitos-ai-net`):
+  - Extend `reliability_bps` and NIP-32 reputation labeling to score chunk completion rate, verification accuracy, latency SLA, and voluntary community contributions (`mode: free`), with automatic quarantine on repeated invalid outputs.
+  - *DoD:* Misbehaving or chronically slow workers drop in scheduler priority and are automatically excluded after configurable failures; free contributors accumulate verifiable NIP-32 reputation labels.
+- [ ] **T-14.6 [P2]** **ESP32 / Microcontroller IoT Gateway Bridge & Lightweight Client Spec** (`bitos-ai-cli`, `bitos-ai-net`, `docs/`):
+  - Publish a minimal JSON-over-Nostr wire spec (`kind: 31990` / `5000` / `6000`) usable by constrained MCUs (ESP32 C++/MicroPython/Rust `no_std`) and add a lightweight bridge mode in `bitos-ai worker` (e.g., Raspberry Pi bridging local Serial/MQTT/HTTP IoT devices onto the Nostr Marketplace).
+  - *DoD:* Reference spec + bridge test demonstrates a simulated ESP32 sensor advertising `service: iot-sensor`, answering a `kind: 5000` request, and completing free or Lightning-paid settlement.

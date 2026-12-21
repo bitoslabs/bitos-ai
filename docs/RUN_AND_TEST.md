@@ -216,6 +216,8 @@ Known e2e test names inside the CLI crate:
 - `lora_swarm_publish_list_pull_fetch_and_merge_e2e` (`cmd_lora.rs`)
 - `parquet_e2e` and `run_train_accepts_parquet_data_for_pretrain_sft_and_dpo` (`cmd_train.rs`)
 
+> **Multi-Process & Multi-Device LAN/Nostr E2E:** See [`docs/E2E_MULTI_DEVICE.md`](./E2E_MULTI_DEVICE.md) and [`device.md`](../device.md) for full step-by-step multi-process and multi-node test setups (Mac mini M1, Mac M1, Windows 11 i3).
+
 ### 3.3 CLI smoke tests
 
 ```bash

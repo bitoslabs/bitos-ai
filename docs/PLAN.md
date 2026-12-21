@@ -40,6 +40,8 @@ bitos-ai/
     ├── EPICS_AND_TASKS.md
     ├── FEATURES_AND_OPTIONS.md
     ├── NOSTR_INTERNET_AI.md
+    ├── RUN_AND_TEST.md
+    ├── E2E_MULTI_DEVICE.md
     ├── adr/ADR.md
     └── ...
 ```
@@ -59,7 +61,7 @@ bitos-ai/
 
 ---
 
-## 3. Delivery Milestones (`M0`–`M7`)
+## 3. Delivery Milestones (`M0`–`M10`)
 
 Following **ADR-008**, Local AI Runtime and Distributed Inference are delivered *before* Distributed Training and Marketplace/Agent layers:
 
@@ -73,3 +75,6 @@ Following **ADR-008**, Local AI Runtime and Distributed Inference are delivered 
 | **M5: Distributed Inference** | QUIC P2P (`quinn`, TLS 1.3), LAN `mDNS` + Internet Pipeline Parallelism, Edge+Cloud Speculative Decoding | EPIC-10 (inference) |
 | **M6: Distributed Training** | WAN-resilient DiLoCo training and community LoRA Swarm merging over QUIC + Nostr + Blossom | EPIC-10 (training) |
 | **M7: AI Ecosystem & Agents** | Model Hub, Dataset Hub, Compute Marketplace scheduler/billing, AI Agent Runtime (tools/memory), Developer SDK | EPIC-11 |
+| **M8: Production System Support** | Local model store (`bitos-ai-store`), `doctor`/`ps`/`bench`, probes, Prometheus `/metrics`, HTTP hardening, multi-model LRU, packaging | EPIC-12 |
+| **M9: True Zero-Copy Runtime & Multi-Node CLI/E2E** | True zero-copy `mmap` weight backing (`safetensors`/GGUF/quantized) without `Vec<f32>` copy on inference, CLI wiring for Pipeline Parallelism & DiLoCo, automated multi-process & real multi-device E2E test harness | EPIC-13 |
+| **M10: Decentralized General Compute, IoT & Split-Sats Marketplace** | 4-role open compute/IoT marketplace (Provider, Consumer, Contributor/Free, Pool/Swarm), generalized Nostr `31990`/`5000`/`6000` schema, chunked split/aggregate jobs, automated multi-recipient Split Sats (LNbits / NWC NIP-47), and ESP32/edge gateway bridge | EPIC-14 |

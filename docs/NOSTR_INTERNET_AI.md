@@ -90,3 +90,71 @@ Other users can safely share unused CPU or GPU cycles without slowing down their
   - **Local LAN (`mDNS`):** Plug in multiple Raspberry Pis or laptops on the same Wi-Fi/Ethernet and they auto-discover each other with zero configuration.
   - **Open Internet (`Nostr + QUIC iroh`):** Any user worldwide can join a public or invite-only compute swarm using a cluster `npub`.
 
+---
+
+## 6. Generalized Decentralized Compute & IoT Marketplace (`EPIC-14`)
+
+Beyond LLM-only inference and training, `bitos-ai-net` generalizes the same **Nostr Control Plane + Bitcoin Sats (Lightning / Cashu)** stack into an open **Decentralized Compute & IoT Marketplace** where any hardware tier—from **ESP32 microcontrollers** and **Raspberry Pi** gateways to **PC/GPU servers**—shares one Nostr keypair identity and participates in any role.
+
+### A. Four Roles in One Network
+
+| Role | Responsibility | Incentive / Settlement |
+| :--- | :--- | :--- |
+| **1. Provider (Seller / Host)** | Exposes CPU, GPU, Raspberry Pi, ESP32 sensor/actuator, or local API capacity | Earns **Sats** (per 1k tokens, per request, or per second) |
+| **2. Consumer (Buyer / Client)** | Submits AI, general compute, scraping, file transform, or IoT sensor/control jobs | Pays **Sats** via Lightning BOLT11 / L402 / NWC (NIP-47) / Cashu |
+| **3. Contributor (Free / Community)** | Shares idle compute, models, datasets, or open IoT telemetry (`price: 0`) | Builds verifiable **NIP-32 Reputation** and optional **Lightning Zaps (tips)** |
+| **4. Pool / Swarm (Collaborative)** | Multiple heterogeneous nodes split and execute one large job in parallel chunks | **Automated Split Sats** proportional to verified completed chunks |
+
+### B. Unified Nostr Event Schema (NIP-89 / NIP-90 Compatible)
+
+1. **Service Advertisement (`kind: 31990`)** — extends `NodeCapability` (`T-14.1`):
+   ```json
+   {
+     "kind": 31990,
+     "tags": [
+       ["d", "bitos-ai-node"],
+       ["service", "llm-inference"],
+       ["mode", "paid"],
+       ["price", "10", "sat/request"],
+       ["hardware", "rpi5-8gb"]
+     ],
+     "content": "{\"description\":\"Fast local AI & sensor gateway\"}"
+   }
+   ```
+   Supported `service` values include `llm-inference`, `image-gen`, `iot-sensor`, `data-relay`, and `general-compute`; `mode` is `paid | free | pool` (`price = 0` for community/free nodes).
+
+2. **Job Request (`kind: 5000` general / `kind: 5050` LLM)** — extends NIP-90 (`T-14.2`):
+   ```json
+   {
+     "kind": 5000,
+     "tags": [
+       ["service", "general-compute"],
+       ["bid", "50", "sat"],
+       ["param", "task", "summarize"],
+       ["param", "split", "true"]
+     ],
+     "content": "Payload or job specification (optionally NIP-44 encrypted)"
+   }
+   ```
+
+3. **Job Feedback (`kind: 7000`) & Result (`kind: 6000` / `kind: 6050`)**:
+   - Returns streaming status/previews, optional BOLT11 Lightning invoice / Cashu payment challenge, and the verified final payload (or Blossom SHA-256 hash for large outputs).
+
+### C. Collaborative Swarm & Automated Split Sats (`T-14.3`, `T-14.4`)
+
+When a job exceeds a single edge node's capacity (`split: true`):
+1. **Split:** Coordinator divides the parent job into independent `JobChunk` units.
+2. **Claim & Execute:** Available paid and free workers claim chunks proportional to their advertised benchmark score.
+3. **Verify, Aggregate & Split Sats:** Coordinator validates chunk outputs (checksum / quorum / spot-check), merges the final result, and settles Sats across all contributing workers via **LNbits Split Payments** or **NWC (NIP-47)** (`0`-sat contributors receive NIP-32 reputation credit and optional Zaps).
+
+### D. Microcontroller / ESP32 Integration & 3-Phase Rollout (`T-14.6`)
+
+Because `bitos-ai` targets `std` Rust (Mac/Linux/Windows/Raspberry Pi), ultra-constrained MCUs such as **ESP32** join the same marketplace in two ways:
+- **Direct Minimal Client:** Firmware (C++/MicroPython/Rust `no_std`) speaks only the JSON Nostr events (`kind: 31990` / `5000` / `6000`) to a shared relay.
+- **Edge Gateway Bridge:** A Raspberry Pi running `bitos-ai worker` bridges local Serial/MQTT/HTTP ESP32 sensors onto Nostr + Lightning settlement.
+
+**Incremental Rollout Phases:**
+- **Phase 1 (Single Hub & Marketplace):** Nostr relay + `bitos-ai serve` Marketplace coordinator + `free`/`paid` node listing + LNbits/NWC settlement (`T-14.1`, `T-14.2`, `T-14.4`).
+- **Phase 2 (Multi-Device Nodes):** Connect Raspberry Pi / PC compute nodes and ESP32 IoT sensor bridges onto the same relay (`T-14.6`).
+- **Phase 3 (Pool, Swarm & Trust):** Enable chunked `SwarmJob` execution, automated Split Sats, and NIP-32 reputation/quarantine scoring (`T-14.3`, `T-14.5`).
+
