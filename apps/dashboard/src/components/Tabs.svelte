@@ -25,6 +25,9 @@
     event.preventDefault();
     const next = event.key === "ArrowRight" ? (index + 1) % tabs.length : (index - 1 + tabs.length) % tabs.length;
     select(tabs[next].id);
+    const parent = (event.currentTarget as HTMLElement | null)?.parentElement;
+    const buttons = parent?.querySelectorAll<HTMLButtonElement>('[role="tab"]');
+    buttons?.[next]?.focus();
   }
 </script>
 

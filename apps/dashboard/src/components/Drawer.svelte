@@ -1,5 +1,6 @@
 <script lang="ts">
   import { X } from "@lucide/svelte";
+  import { focusTrap } from "$lib/focus-trap";
   import { cn } from "$lib/utils";
 
   let {
@@ -49,6 +50,7 @@
     }}
   >
     <div
+      {@attach focusTrap}
       class={cn(
         "animate-drawer flex h-full w-full flex-col border-l border-line bg-panel shadow-2xl",
         width,

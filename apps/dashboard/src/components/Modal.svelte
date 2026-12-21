@@ -1,5 +1,6 @@
 <script lang="ts">
   import { X } from "@lucide/svelte";
+  import { focusTrap } from "$lib/focus-trap";
   import { cn } from "$lib/utils";
 
   let {
@@ -55,6 +56,7 @@
     }}
   >
     <div
+      {@attach focusTrap}
       class={cn("app-card my-auto w-full p-5 shadow-2xl animate-fade", sizeClass[size])}
       role="dialog"
       aria-modal="true"
