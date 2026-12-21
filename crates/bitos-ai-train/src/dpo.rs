@@ -145,8 +145,14 @@ impl DpoTrainer {
             let rejected_reward = rejected_delta.mul_scalar(self.config.beta)?;
             let margin = chosen_reward.sub(&rejected_reward)?;
 
-            // DPO loss = -log(sigmoid(margin) + eps).
-            let loss = margin.sigmoid()?.add_scalar(1e-7)?.log()?.neg()?;
+            // DPO loss = -log(sigmoid(margin)) = softplus(-margin), evaluated in a
+            // numerically stable branch form without adding an epsilon bias.
+            let margin_scalar = margin.data().sum_all()?;
+            let loss = if margin_scalar >= 0.0 {
+                margin.neg()?.exp()?.add_scalar(1.0)?.log()?
+            } else {
+                margin.neg()?.add(&margin.exp()?.add_scalar(1.0)?.log()?)?
+            };
 
             let loss_val = loss.data().sum_all()?;
             let cw_val = chosen_reward.data().sum_all()?;

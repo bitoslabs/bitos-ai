@@ -47,6 +47,7 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync"]
 axum = "0.8"
 futures-util = "0.3"
 clap = { version = "4", features = ["derive", "env"] }
+clap_complete = "4"
 memmap2 = "0.9"
 sha2 = "0.10"
 tracing = "0.1"

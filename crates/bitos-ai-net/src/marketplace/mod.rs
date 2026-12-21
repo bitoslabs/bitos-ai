@@ -3,18 +3,47 @@
 
 pub mod coordinator;
 pub mod escrow;
+pub mod iot_bridge;
 pub mod protocol;
 pub mod registry;
+pub mod reputation;
 pub mod scheduler;
+pub mod settlement;
+pub mod swarm;
 pub mod types;
 
 pub use coordinator::{JobReceipt, MarketplaceCoordinator};
-pub use escrow::EscrowLedger;
+pub use escrow::{
+    EscrowLedger, SPLIT_REMAINDER_POLICY, SplitParticipant, SplitSettlement, SplitShare,
+};
+#[cfg(feature = "nostr")]
+pub use iot_bridge::IotBridgeOutcome;
+pub use iot_bridge::{
+    IotBridge, IotBridgeDevice, IotBridgeResponse, IotReading, IotSensorSource, IotSettlement,
+    SimulatedEsp32Sensor,
+};
 pub use registry::WorkerRegistry;
+#[cfg(feature = "nostr")]
+pub use reputation::build_reputation_label_event;
+pub use reputation::{ReputationMetrics, ReputationPolicy};
 pub use scheduler::{JobAssignment, MarketplaceScheduler, SchedulingWeights, WorkerQuote};
+#[cfg(feature = "nostr-payments")]
+pub use settlement::{
+    HttpRequest, HttpResponse, LnbitsAdapter, NwcAdapter, NwcRelayTransport, PaymentHttpTransport,
+};
+pub use settlement::{
+    MockPaymentAdapter, PaymentInvoice, PaymentReceipt, PaymentSettlementAdapter,
+    PayoutInstruction, PayoutResult, RedactedCredential,
+};
+pub use swarm::{
+    ChunkAssignment, ChunkStatus, ChunkSubmission, ChunkVerification, JobChunk, ParentJob,
+    SwarmJob, SwarmProgress, SwarmStatus, swarm_checksum,
+};
 pub use types::{
-    EscrowEntry, EscrowState, JobRequirements, MarketplaceJobRequest, PaymentRail,
-    SettlementRecord, TokenEstimate, WorkerProfile, WorkerStatus,
+    EscrowEntry, EscrowState, JobRequirements, MarketplaceJobRequest, PaymentRail, PricingUnit,
+    SERVICE_DATA_RELAY, SERVICE_GENERAL_COMPUTE, SERVICE_IMAGE_GEN, SERVICE_IOT_SENSOR,
+    SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing, SettlementRecord, TokenEstimate,
+    WorkerProfile, WorkerStatus,
 };
 
 #[cfg(feature = "nostr")]
@@ -55,6 +84,10 @@ mod tests {
             status: WorkerStatus::Available,
             updated_at_ms: 0,
             reliability_bps: 9_000,
+            service_types: vec![SERVICE_LLM_INFERENCE.to_owned()],
+            mode: ServiceMode::Paid,
+            pricing: ServicePricing::per_1k_tokens(100),
+            hardware_class: "cpu-x86".to_owned(),
         };
 
         let publisher_pool = RelayPool::new(relays.clone(), bus.clone()).unwrap();

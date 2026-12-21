@@ -50,3 +50,46 @@ jobs:
 
       - name: Compile Criterion Benchmarks
         run: cargo bench --no-run
+
+  packaging:
+    name: Packaging & Docker
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo registry & target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release --locked -p bitos-ai-cli --features simd
+
+      - name: Package and verify release artifact
+        env:
+          TARGET: x86_64-unknown-linux-gnu
+          BIN: target/release/bitos-ai
+          OUT_DIR: dist
+        run: |
+          scripts/package-release.sh
+          test -s dist/bitos-ai-$TARGET.tar.gz
+          tar -tzf dist/bitos-ai-$TARGET.tar.gz | grep -q "bitos-ai-$TARGET/bitos-ai"
+          tar -tzf dist/bitos-ai-$TARGET.tar.gz | grep -q "bitos-ai-$TARGET/completions/bitos-ai.bash"
+          tar -tzf dist/bitos-ai-$TARGET.tar.gz | grep -q "bitos-ai-$TARGET/man/bitos-ai.1"
+          tar -tzf dist/bitos-ai-$TARGET.tar.gz | grep -q "bitos-ai-$TARGET/systemd/bitos-ai.service"
+          grep -q "bitos-ai-$TARGET.tar.gz" dist/SHA256SUMS
+          ./target/release/bitos-ai --version | grep -q "features:"
+          for shell in bash zsh fish powershell; do
+            ./target/release/bitos-ai completion "$shell" | grep -q "bitos-ai"
+          done
+
+      - name: Build Docker image
+        run: docker build -t bitos-ai:ci .
+
+      - name: Verify Docker non-root user and healthcheck
+        run: |
+          test "$(docker image inspect -f '{{.Config.User}}' bitos-ai:ci)" = "10001:10001"
+          docker image inspect -f '{{json .Config.Healthcheck}}' bitos-ai:ci | grep -q "curl"
+          docker image inspect -f '{{json .Config.ExposedPorts}}' bitos-ai:ci | grep -q "8080"

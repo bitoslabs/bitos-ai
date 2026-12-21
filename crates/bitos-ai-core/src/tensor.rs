@@ -357,6 +357,9 @@ impl Tensor {
 
         let storage = match self.storage.as_ref() {
             TensorStorage::CpuF32(src) => TensorStorage::CpuF32(self.gather_contiguous(src, len)?),
+            TensorStorage::MappedF32(src) => {
+                TensorStorage::CpuF32(self.gather_contiguous(src.as_f32_slice(), len)?)
+            }
             TensorStorage::CpuF16(src) => TensorStorage::CpuF16(self.gather_contiguous(src, len)?),
             TensorStorage::CpuBF16(src) => {
                 TensorStorage::CpuBF16(self.gather_contiguous(src, len)?)

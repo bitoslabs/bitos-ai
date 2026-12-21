@@ -23,6 +23,6 @@ pub use dtype::{DType, Device};
 pub use error::{BackendError, BackendResult, CoreError, CoreResult};
 pub use rng::SeededRng;
 pub use shape::{Shape, Strides};
-pub use storage::{OpaqueDeviceStorage, TensorStorage};
+pub use storage::{MappedF32Storage, OpaqueDeviceStorage, TensorStorage};
 pub use tensor::Tensor;
 pub use types::{LayerIdx, NodeId, TokenId};

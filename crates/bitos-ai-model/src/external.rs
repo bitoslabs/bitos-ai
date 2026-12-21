@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 use std::fs::File;
 use std::path::Path;
+use std::sync::Arc;
 
+use bitos_ai_core::{Shape, Tensor, TensorStorage};
 use memmap2::Mmap;
 
 use crate::error::{ModelError, ModelResult};
@@ -80,6 +82,9 @@ pub enum GgufValue {
     ArrayLen(usize),
 }
 
+/// Shared read-only bytes backing a zero-copy mapped tensor view.
+pub type SharedTensorBytes = Arc<dyn AsRef<[u8]> + Send + Sync>;
+
 /// Tensor descriptor parsed from a GGUF file header.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GgufTensorInfo {
@@ -89,12 +94,35 @@ pub struct GgufTensorInfo {
     pub offset: u64,
 }
 
+struct GgufBacking {
+    mmap: Mmap,
+}
+
+impl AsRef<[u8]> for GgufBacking {
+    fn as_ref(&self) -> &[u8] {
+        &self.mmap
+    }
+}
+
 /// Zero-copy `mmap`-backed GGUF v2/v3 header & tensor-index reader.
 pub struct GgufReader {
-    _mmap: Mmap,
+    backing: Arc<GgufBacking>,
+    data_offset: usize,
     pub version: u32,
     pub metadata: BTreeMap<String, GgufValue>,
     pub tensors: BTreeMap<String, GgufTensorInfo>,
+}
+
+/// Element count and serialized byte length of one GGML quantized storage block.
+fn ggml_type_layout(ggml_type: u32) -> Option<(usize, usize)> {
+    match ggml_type {
+        0 => Some((1, 4)),      // F32
+        1 => Some((1, 2)),      // F16
+        2 => Some((32, 18)),    // Q4_0
+        8 => Some((32, 34)),    // Q8_0
+        12 => Some((256, 144)), // Q4_K
+        _ => None,
+    }
 }
 
 struct Cursor<'a> {
@@ -144,7 +172,8 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_string(&mut self) -> ModelResult<String> {
-        let len = self.read_u64()? as usize;
+        let len = usize::try_from(self.read_u64()?)
+            .map_err(|_| ModelError::UnsupportedFormat("GGUF string length overflow".into()))?;
         let bytes = self.take(len)?;
         std::str::from_utf8(bytes)
             .map(str::to_owned)
@@ -152,6 +181,11 @@ impl<'a> Cursor<'a> {
     }
 
     fn read_value(&mut self, value_type: u32) -> ModelResult<GgufValue> {
+        self.read_value_depth(value_type, 0)
+    }
+
+    fn read_value_depth(&mut self, value_type: u32, depth: usize) -> ModelResult<GgufValue> {
+        const MAX_ARRAY_DEPTH: usize = 8;
         match value_type {
             0 => Ok(GgufValue::U8(self.read_u8()?)),
             1 => Ok(GgufValue::I8(self.read_u8()?.cast_signed())),
@@ -163,10 +197,17 @@ impl<'a> Cursor<'a> {
             7 => Ok(GgufValue::Bool(self.read_u8()? != 0)),
             8 => Ok(GgufValue::String(self.read_string()?)),
             9 => {
+                if depth >= MAX_ARRAY_DEPTH {
+                    return Err(ModelError::UnsupportedFormat(
+                        "GGUF metadata arrays are nested too deeply".into(),
+                    ));
+                }
                 let elem_type = self.read_u32()?;
-                let len = self.read_u64()? as usize;
+                let len = usize::try_from(self.read_u64()?).map_err(|_| {
+                    ModelError::UnsupportedFormat("GGUF array length overflow".into())
+                })?;
                 for _ in 0..len {
-                    let _ = self.read_value(elem_type)?;
+                    let _ = self.read_value_depth(elem_type, depth + 1)?;
                 }
                 Ok(GgufValue::ArrayLen(len))
             }
@@ -202,8 +243,10 @@ impl GgufReader {
             )));
         }
 
-        let tensor_count = cur.read_u64()? as usize;
-        let kv_count = cur.read_u64()? as usize;
+        let tensor_count = usize::try_from(cur.read_u64()?)
+            .map_err(|_| ModelError::UnsupportedFormat("GGUF tensor count overflow".into()))?;
+        let kv_count = usize::try_from(cur.read_u64()?)
+            .map_err(|_| ModelError::UnsupportedFormat("GGUF metadata count overflow".into()))?;
 
         let mut metadata = BTreeMap::new();
         for _ in 0..kv_count {
@@ -216,10 +259,23 @@ impl GgufReader {
         let mut tensors = BTreeMap::new();
         for _ in 0..tensor_count {
             let name = cur.read_string()?;
-            let n_dims = cur.read_u32()? as usize;
+            let n_dims = usize::try_from(cur.read_u32()?)
+                .map_err(|_| ModelError::UnsupportedFormat("GGUF rank overflow".into()))?;
+            if n_dims == 0 || n_dims > 8 {
+                return Err(ModelError::UnsupportedFormat(format!(
+                    "GGUF tensor `{name}` has unsupported rank {n_dims}"
+                )));
+            }
             let mut dims = Vec::with_capacity(n_dims);
             for _ in 0..n_dims {
-                dims.push(cur.read_u64()? as usize);
+                let dim = usize::try_from(cur.read_u64()?)
+                    .map_err(|_| ModelError::UnsupportedFormat("GGUF dim overflow".into()))?;
+                if dim == 0 {
+                    return Err(ModelError::UnsupportedFormat(format!(
+                        "GGUF tensor `{name}` has zero dimension"
+                    )));
+                }
+                dims.push(dim);
             }
             let ggml_type = cur.read_u32()?;
             let offset = cur.read_u64()?;
@@ -234,12 +290,131 @@ impl GgufReader {
             );
         }
 
+        let alignment = match metadata.get("general.alignment") {
+            Some(GgufValue::U32(value)) => *value as usize,
+            Some(GgufValue::U64(value)) => usize::try_from(*value).map_err(|_| {
+                ModelError::UnsupportedFormat("GGUF alignment does not fit usize".into())
+            })?,
+            _ => 32,
+        };
+        if alignment == 0 || !alignment.is_power_of_two() {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "GGUF alignment {alignment} must be a non-zero power of two"
+            )));
+        }
+        let data_offset = cur
+            .pos
+            .checked_add(alignment - 1)
+            .map(|v| v & !(alignment - 1))
+            .ok_or_else(|| ModelError::UnsupportedFormat("GGUF data offset overflow".into()))?;
+        if data_offset > mmap.len() {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "GGUF data offset {data_offset} exceeds file size {}",
+                mmap.len()
+            )));
+        }
         Ok(Self {
-            _mmap: mmap,
+            backing: Arc::new(GgufBacking { mmap }),
+            data_offset,
             version,
             metadata,
             tensors,
         })
+    }
+
+    /// Byte offset where the aligned tensor-data section starts.
+    #[must_use]
+    pub const fn data_offset(&self) -> usize {
+        self.data_offset
+    }
+
+    /// Address range `(start, end)` of the underlying memory map.
+    #[must_use]
+    pub fn mapped_range(&self) -> (usize, usize) {
+        let start = self.backing.mmap.as_ptr() as usize;
+        (start, start + self.backing.mmap.len())
+    }
+
+    /// Absolute `(offset, byte_len)` of tensor `name`'s payload within the mapped file.
+    pub fn tensor_mapped_range(&self, name: &str) -> ModelResult<(usize, usize)> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| ModelError::MissingWeight {
+                name: name.to_owned(),
+            })?;
+        let (block_elems, block_bytes) = ggml_type_layout(info.ggml_type).ok_or_else(|| {
+            ModelError::UnsupportedFormat(format!(
+                "unsupported GGML tensor type {} for `{name}`",
+                info.ggml_type
+            ))
+        })?;
+        let numel = info
+            .dims
+            .iter()
+            .try_fold(1usize, |acc, &dim| acc.checked_mul(dim))
+            .ok_or_else(|| ModelError::UnsupportedFormat(format!("numel overflow for `{name}`")))?;
+        if numel == 0 {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "tensor `{name}` has zero elements"
+            )));
+        }
+        let blocks = numel.div_ceil(block_elems);
+        let byte_len = blocks.checked_mul(block_bytes).ok_or_else(|| {
+            ModelError::UnsupportedFormat(format!("byte size overflow for `{name}`"))
+        })?;
+        let relative = usize::try_from(info.offset).map_err(|_| {
+            ModelError::UnsupportedFormat(format!("tensor `{name}` offset does not fit usize"))
+        })?;
+        let abs = self.data_offset.checked_add(relative).ok_or_else(|| {
+            ModelError::UnsupportedFormat(format!("offset overflow for `{name}`"))
+        })?;
+        let end = abs
+            .checked_add(byte_len)
+            .ok_or_else(|| ModelError::UnsupportedFormat(format!("range overflow for `{name}`")))?;
+        if end > self.backing.mmap.len() {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "tensor `{name}` range {abs}..{end} exceeds GGUF file size {}",
+                self.backing.mmap.len()
+            )));
+        }
+        Ok((abs, byte_len))
+    }
+
+    /// Zero-copy mapped backing `(bytes, byte_offset, byte_len)` for a GGUF tensor.
+    pub fn tensor_mapped_bytes(
+        &self,
+        name: &str,
+    ) -> ModelResult<(SharedTensorBytes, usize, usize)> {
+        let (abs, byte_len) = self.tensor_mapped_range(name)?;
+        let backing: Arc<GgufBacking> = Arc::clone(&self.backing);
+        let bytes: SharedTensorBytes = backing;
+        Ok((bytes, abs, byte_len))
+    }
+
+    /// Load a GGML `F32` tensor directly as a zero-copy mapped [`Tensor`].
+    pub fn tensor_f32_zero_copy(&self, name: &str) -> ModelResult<Tensor> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| ModelError::MissingWeight {
+                name: name.to_owned(),
+            })?;
+        if info.ggml_type != 0 {
+            return Err(ModelError::UnsupportedFormat(format!(
+                "GGUF tensor `{name}` has GGML type {}, expected F32 (0)",
+                info.ggml_type
+            )));
+        }
+        let (abs, byte_len) = self.tensor_mapped_range(name)?;
+        let numel = byte_len / 4;
+        let backing: Arc<GgufBacking> = Arc::clone(&self.backing);
+        let bytes: SharedTensorBytes = backing;
+        let storage = TensorStorage::from_mapped_f32(bytes, abs, numel)?;
+        Ok(Tensor::from_storage(
+            Shape::new(info.dims.clone()),
+            storage,
+        )?)
     }
 
     /// Detect [`ExternalArch`] from `general.architecture` metadata if present.
@@ -325,6 +500,82 @@ mod tests {
         assert_eq!(t.ggml_type, 0);
 
         drop(reader);
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gguf_reader_rejects_unsupported_future_versions() {
+        let mut raw = Vec::new();
+        raw.extend_from_slice(b"GGUF");
+        raw.extend_from_slice(&99u32.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        raw.extend_from_slice(&0u64.to_le_bytes());
+        let path = std::env::temp_dir().join(format!(
+            "bitos_ai_unsupported_gguf_{}.gguf",
+            std::process::id()
+        ));
+        fs::write(&path, &raw).unwrap();
+        let Err(err) = GgufReader::open(&path) else {
+            panic!("future GGUF version must be rejected");
+        };
+        assert!(
+            format!("{err}").contains("unsupported GGUF version 99"),
+            "unexpected error: {err}"
+        );
+        let _ = fs::remove_file(&path);
+    }
+
+    #[test]
+    fn gguf_f32_tensor_loads_zero_copy_from_mmap() {
+        let mut buf = Vec::new();
+        buf.extend_from_slice(GGUF_MAGIC);
+        buf.extend_from_slice(&3u32.to_le_bytes());
+        buf.extend_from_slice(&1u64.to_le_bytes()); // tensor count
+        buf.extend_from_slice(&1u64.to_le_bytes()); // kv count
+        push_gguf_str(&mut buf, "general.alignment");
+        buf.extend_from_slice(&4u32.to_le_bytes()); // U32
+        buf.extend_from_slice(&4u32.to_le_bytes()); // alignment = 4
+        // tensor descriptor
+        push_gguf_str(&mut buf, "tensor.f32");
+        buf.extend_from_slice(&1u32.to_le_bytes());
+        buf.extend_from_slice(&4u64.to_le_bytes());
+        buf.extend_from_slice(&0u32.to_le_bytes()); // F32
+        buf.extend_from_slice(&0u64.to_le_bytes()); // offset
+        while buf.len() % 4 != 0 {
+            buf.push(0);
+        }
+        let values = [1.5f32, -3.0, 7.25, 0.0];
+        for value in values {
+            buf.extend_from_slice(&value.to_le_bytes());
+        }
+        let path = std::env::temp_dir().join(format!(
+            "bitos_gguf_zero_copy_{}_{}.gguf",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map_or(0, |d| d.as_nanos())
+        ));
+        fs::write(&path, &buf).unwrap();
+
+        let reader = GgufReader::open(&path).unwrap();
+        let (map_start, map_end) = reader.mapped_range();
+        let tensor = reader.tensor_f32_zero_copy("tensor.f32").unwrap();
+        assert!(tensor.storage().is_mapped());
+        let data_ptr = tensor.as_f32_slice().unwrap().as_ptr() as usize;
+        assert!(data_ptr >= map_start && data_ptr < map_end);
+        assert_eq!(tensor.as_f32_slice().unwrap(), &values);
+        let (bytes, offset, len) = reader.tensor_mapped_bytes("tensor.f32").unwrap();
+        let raw: &[u8] = AsRef::<[u8]>::as_ref(bytes.as_ref());
+        assert_eq!(len, values.len() * 4);
+        assert_eq!(
+            &raw[offset..offset + len],
+            tensor
+                .as_f32_slice()
+                .unwrap()
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        );
         let _ = fs::remove_file(&path);
     }
 }

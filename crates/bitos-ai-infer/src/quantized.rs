@@ -343,6 +343,13 @@ impl QuantizedTransformer {
         let q = self.rope.apply(&q, pos_offset)?;
         let k = self.rope.apply(&k, pos_offset)?;
 
+        if cache_layer.seq_len() != pos_offset {
+            return Err(ModelError::InvalidConfig(format!(
+                "KV-Cache position mismatch: cache has {} tokens but pos_offset is {pos_offset}",
+                cache_layer.seq_len()
+            ))
+            .into());
+        }
         let (k_all, v_all) = cache_layer.append(k.data(), v.data())?;
         let k = Var::constant(k_all);
         let v = Var::constant(v_all);
@@ -556,7 +563,7 @@ fn causal_mask(q_len: usize, k_len: usize, pos_offset: usize) -> InferResult<Ten
         let q_abs = pos_offset + q_pos;
         for (k_pos, entry) in row.iter_mut().enumerate() {
             if k_pos > q_abs {
-                *entry = -1.0e9;
+                *entry = f32::NEG_INFINITY;
             }
         }
     }
@@ -611,7 +618,8 @@ fn embedding_rows(
     let mut out = Vec::with_capacity(token_ids.len() * d_model);
     match weight {
         QuantizedTensor::F32(tensor) => {
-            let data = tensor.to_vec_f32()?;
+            let contiguous = tensor.contiguous()?;
+            let data = contiguous.as_f32_slice()?;
             for &token in token_ids {
                 let start = token.checked_mul(d_model).ok_or_else(|| {
                     InferError::InvalidPrompt(format!(

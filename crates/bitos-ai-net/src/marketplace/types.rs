@@ -7,6 +7,162 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::{NetError, NetResult};
 
+/// Well-known marketplace service identifiers (T-14.1).
+pub const SERVICE_LLM_INFERENCE: &str = "llm-inference";
+/// Image generation service identifier.
+pub const SERVICE_IMAGE_GEN: &str = "image-gen";
+/// IoT sensor telemetry service identifier.
+pub const SERVICE_IOT_SENSOR: &str = "iot-sensor";
+/// Data relay service identifier.
+pub const SERVICE_DATA_RELAY: &str = "data-relay";
+/// General compute service identifier.
+pub const SERVICE_GENERAL_COMPUTE: &str = "general-compute";
+
+/// Commercial mode advertised by a node or worker.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "nostr", derive(Serialize, Deserialize))]
+#[cfg_attr(feature = "nostr", serde(rename_all = "snake_case"))]
+pub enum ServiceMode {
+    /// Provider charges according to its pricing policy.
+    #[default]
+    Paid,
+    /// Community contributor serving requests at zero cost.
+    Free,
+    /// Worker participates in a collaborative swarm pool.
+    Pool,
+}
+
+impl ServiceMode {
+    /// Stable lowercase wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Paid => "paid",
+            Self::Free => "free",
+            Self::Pool => "pool",
+        }
+    }
+
+    /// Parse a wire label into a [`ServiceMode`].
+    pub fn parse(raw: &str) -> NetResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "paid" => Ok(Self::Paid),
+            "free" => Ok(Self::Free),
+            "pool" => Ok(Self::Pool),
+            other => Err(NetError::Marketplace(format!(
+                "unknown service mode `{other}` (expected paid | free | pool)"
+            ))),
+        }
+    }
+}
+
+/// Unit for advertised marketplace pricing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[cfg_attr(feature = "nostr", derive(Serialize, Deserialize))]
+pub enum PricingUnit {
+    /// Millisatoshis per 1,000 billed tokens.
+    #[cfg_attr(feature = "nostr", serde(rename = "per_1k_tokens"))]
+    Per1kTokens,
+    /// Millisatoshis per request.
+    #[cfg_attr(feature = "nostr", serde(rename = "per_request"))]
+    PerRequest,
+    /// Millisatoshis per second of compute.
+    #[cfg_attr(feature = "nostr", serde(rename = "per_sec"))]
+    PerSec,
+    /// Free service (`amount_msats` must be 0).
+    #[default]
+    #[cfg_attr(feature = "nostr", serde(rename = "free"))]
+    Free,
+}
+
+impl PricingUnit {
+    /// Stable lowercase wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Per1kTokens => "per_1k_tokens",
+            Self::PerRequest => "per_request",
+            Self::PerSec => "per_sec",
+            Self::Free => "free",
+        }
+    }
+
+    /// Parse a wire label into a [`PricingUnit`].
+    pub fn parse(raw: &str) -> NetResult<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "per_1k_tokens" => Ok(Self::Per1kTokens),
+            "per_request" => Ok(Self::PerRequest),
+            "per_sec" => Ok(Self::PerSec),
+            "free" => Ok(Self::Free),
+            other => Err(NetError::Marketplace(format!(
+                "unknown pricing unit `{other}` (expected per_1k_tokens | per_request | per_sec | free)"
+            ))),
+        }
+    }
+}
+
+/// Advertised `(amount_msats, unit)` price for a service.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[cfg_attr(feature = "nostr", derive(Serialize, Deserialize))]
+pub struct ServicePricing {
+    pub amount_msats: u64,
+    #[cfg_attr(feature = "nostr", serde(default))]
+    pub unit: PricingUnit,
+}
+
+impl ServicePricing {
+    /// Zero-cost free pricing.
+    #[must_use]
+    pub const fn free() -> Self {
+        Self {
+            amount_msats: 0,
+            unit: PricingUnit::Free,
+        }
+    }
+
+    /// Price in millisatoshis per 1,000 tokens.
+    #[must_use]
+    pub const fn per_1k_tokens(amount_msats: u64) -> Self {
+        Self {
+            amount_msats,
+            unit: PricingUnit::Per1kTokens,
+        }
+    }
+
+    /// Validate consistency between amount and unit.
+    pub fn validate(&self) -> NetResult<()> {
+        match (self.unit, self.amount_msats) {
+            (PricingUnit::Free, amount) if amount != 0 => Err(NetError::Marketplace(format!(
+                "free pricing unit requires amount_msats = 0, got {amount}"
+            ))),
+            (PricingUnit::Per1kTokens | PricingUnit::PerRequest | PricingUnit::PerSec, 0) => {
+                Err(NetError::Marketplace(format!(
+                    "pricing unit `{}` requires amount_msats > 0",
+                    self.unit.as_str()
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+}
+
+/// Default service list for legacy LLM-only announcements.
+#[must_use]
+pub fn default_service_types() -> Vec<String> {
+    vec![SERVICE_LLM_INFERENCE.to_owned()]
+}
+
+/// Infer a coarse hardware class from advertised VRAM/RAM when legacy records omit it.
+fn infer_hardware_class(vram_mb: u64, ram_mb: u64) -> String {
+    if vram_mb > 0 {
+        "gpu-cuda".to_owned()
+    } else if (16_384..32_768).contains(&ram_mb) {
+        "rpi5-8gb".to_owned()
+    } else {
+        "cpu-x86".to_owned()
+    }
+}
+
 /// Availability state advertised by a compute marketplace worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 #[cfg_attr(feature = "nostr", derive(Serialize, Deserialize))]
@@ -15,6 +171,8 @@ pub enum WorkerStatus {
     Busy,
     Paused,
     Offline,
+    /// Automatically excluded after repeated invalid outputs or timeouts (T-14.5).
+    Quarantined,
 }
 
 impl WorkerStatus {
@@ -26,6 +184,7 @@ impl WorkerStatus {
             Self::Busy => "busy",
             Self::Paused => "paused",
             Self::Offline => "offline",
+            Self::Quarantined => "quarantined",
         }
     }
 
@@ -36,6 +195,7 @@ impl WorkerStatus {
             "busy" => Ok(Self::Busy),
             "paused" => Ok(Self::Paused),
             "offline" => Ok(Self::Offline),
+            "quarantined" => Ok(Self::Quarantined),
             other => Err(NetError::Marketplace(format!(
                 "unknown worker status `{other}`"
             ))),
@@ -139,17 +299,83 @@ pub struct WorkerProfile {
     pub updated_at_ms: u64,
     /// Reliability/reputation score in basis points (`0..=10_000`).
     pub reliability_bps: u32,
+    /// General service types (e.g. `llm-inference`, `iot-sensor`, `general-compute`).
+    #[cfg_attr(feature = "nostr", serde(default = "default_service_types"))]
+    pub service_types: Vec<String>,
+    /// Commercial mode (`paid`, `free`, or `pool`).
+    #[cfg_attr(feature = "nostr", serde(default))]
+    pub mode: ServiceMode,
+    /// Generalized `(amount_msats, unit)` price.
+    #[cfg_attr(feature = "nostr", serde(default))]
+    pub pricing: ServicePricing,
+    /// Coarse hardware class (e.g. `esp32`, `rpi5-8gb`, `apple-m1`, `gpu-cuda`).
+    #[cfg_attr(feature = "nostr", serde(default))]
+    pub hardware_class: String,
 }
 
 impl WorkerProfile {
+    /// Fill generalized fields for legacy records that only advertised LLM pricing.
+    pub fn normalize_legacy(&mut self) {
+        if self.service_types.is_empty() {
+            self.service_types = default_service_types();
+        }
+        if self.hardware_class.trim().is_empty() {
+            self.hardware_class = infer_hardware_class(self.vram_mb, self.ram_mb);
+        }
+        if self.pricing == ServicePricing::default() {
+            if self.price_msats_per_1k_tokens > 0 {
+                self.pricing = ServicePricing::per_1k_tokens(self.price_msats_per_1k_tokens);
+            } else if self.mode == ServiceMode::Free {
+                self.pricing = ServicePricing::free();
+            }
+        }
+        if self.mode == ServiceMode::Free {
+            self.pricing = ServicePricing::free();
+        }
+    }
+
     /// Validate profile fields before registration or publication.
     pub fn validate(&self) -> NetResult<()> {
         if self.worker_id.trim().is_empty() {
             return Err(NetError::Marketplace("worker_id must not be empty".into()));
         }
-        if self.models.is_empty() || self.models.iter().any(|m| m.trim().is_empty()) {
+        if self.service_types.is_empty()
+            || self
+                .service_types
+                .iter()
+                .any(|service| service.trim().is_empty())
+        {
+            return Err(NetError::Marketplace(format!(
+                "worker `{}` must advertise at least one non-empty service type",
+                self.worker_id
+            )));
+        }
+        let has_non_llm_service = self
+            .service_types
+            .iter()
+            .any(|service| service != SERVICE_LLM_INFERENCE);
+        if self.models.is_empty() && !has_non_llm_service {
             return Err(NetError::Marketplace(format!(
                 "worker `{}` must advertise at least one non-empty model",
+                self.worker_id
+            )));
+        }
+        if self.models.iter().any(|m| m.trim().is_empty()) {
+            return Err(NetError::Marketplace(format!(
+                "worker `{}` has an empty model label",
+                self.worker_id
+            )));
+        }
+        if self.hardware_class.trim().is_empty() {
+            return Err(NetError::Marketplace(format!(
+                "worker `{}` must advertise a non-empty hardware_class",
+                self.worker_id
+            )));
+        }
+        self.pricing.validate()?;
+        if self.mode == ServiceMode::Free && self.pricing != ServicePricing::free() {
+            return Err(NetError::Marketplace(format!(
+                "worker `{}` in free mode must advertise free pricing",
                 self.worker_id
             )));
         }

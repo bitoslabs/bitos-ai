@@ -59,6 +59,55 @@
       : [];
   }
 
+  async function fetchNodeStatus() {
+    const res = await fetch("/v1/node/status", { headers: authHeaders() });
+    if (res.status === 401) throw httpError("authentication required", 401);
+    if (!res.ok) throw httpError(`HTTP ${res.status}`, res.status);
+    return res.json();
+  }
+
+  function parseMetricsText(text) {
+    const sums = {};
+    const tokenSums = { prompt: 0, completion: 0 };
+    const lines = String(text || "").split("\n");
+    for (const raw of lines) {
+      const line = raw.trim();
+      if (!line || line.charAt(0) === "#") continue;
+      const match = line.match(/^([a-zA-Z_:][a-zA-Z0-9_:]*)(\{[^}]*\})?\s+([-+0-9.eE]+)/);
+      if (!match) continue;
+      const name = match[1];
+      const labels = match[2] || "";
+      const value = Number(match[3]);
+      if (!Number.isFinite(value)) continue;
+      sums[name] = (sums[name] || 0) + value;
+      if (name === "bitos_tokens_total") {
+        if (labels.indexOf('type="prompt"') !== -1) tokenSums.prompt += value;
+        else if (labels.indexOf('type="completion"') !== -1) tokenSums.completion += value;
+      }
+    }
+    return {
+      requestsTotal: sums.bitos_requests_total || 0,
+      tokensPrompt: tokenSums.prompt,
+      tokensCompletion: tokenSums.completion,
+      tokensTotal: tokenSums.prompt + tokenSums.completion,
+      activeRequests: sums.bitos_active_requests || 0,
+      loadedModels: sums.bitos_loaded_models || 0,
+      queueDepth: sums.bitos_queue_depth || 0,
+      seriesCount: Object.keys(sums).length
+    };
+  }
+
+  async function fetchMetricsSnapshot() {
+    const res = await fetch("/metrics", { headers: authHeaders() });
+    if (res.status === 404) return { available: false, error: "disabled" };
+    if (res.status === 401 || res.status === 403) {
+      return { available: false, error: "metrics auth required" };
+    }
+    if (!res.ok) return { available: false, error: `HTTP ${res.status}` };
+    const text = await res.text();
+    return { available: true, values: parseMetricsText(text) };
+  }
+
   async function readSseStream(res, onDelta) {
     const reader = res.body.getReader();
     const decoder = new TextDecoder();
@@ -164,6 +213,9 @@
     fetchReadiness,
     fetchHealth,
     fetchModels,
+    fetchNodeStatus,
+    fetchMetricsSnapshot,
+    parseMetricsText,
     streamChat
   };
 })(globalThis.BitosUI = globalThis.BitosUI || {});

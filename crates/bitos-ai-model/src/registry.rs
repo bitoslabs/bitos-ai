@@ -123,6 +123,26 @@ impl ModelManifestEntry {
     }
 }
 
+fn validate_manifest_path(path: &Path, field: &str, id: &str) -> ModelResult<()> {
+    use std::path::Component;
+    if path.as_os_str().is_empty() {
+        return Err(ModelError::UnsupportedFormat(format!(
+            "registry entry `{id}` has an empty {field}"
+        )));
+    }
+    if path.is_relative()
+        && path
+            .components()
+            .any(|component| matches!(component, Component::ParentDir | Component::RootDir))
+    {
+        return Err(ModelError::UnsupportedFormat(format!(
+            "registry entry `{id}` {field} escapes the store home: {}",
+            path.display()
+        )));
+    }
+    Ok(())
+}
+
 /// Compute lowercase hex SHA-256 digest of a file using constant 64 KiB streaming memory.
 pub fn compute_file_sha256(path: &Path) -> ModelResult<String> {
     let file = File::open(path)?;
@@ -344,6 +364,12 @@ impl ModelRegistry {
                 "registry schema version {} is newer than supported version {}",
                 registry.schema_version, REGISTRY_SCHEMA_VERSION
             )));
+        }
+        for entry in registry.entries.values() {
+            validate_manifest_path(&entry.weights_path, "weights_path", &entry.id)?;
+            if let Some(tokenizer) = &entry.tokenizer_path {
+                validate_manifest_path(tokenizer, "tokenizer_path", &entry.id)?;
+            }
         }
         if registry.schema_version < REGISTRY_SCHEMA_VERSION {
             registry.schema_version = REGISTRY_SCHEMA_VERSION;

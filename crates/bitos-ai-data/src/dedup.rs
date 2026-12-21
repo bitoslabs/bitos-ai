@@ -104,8 +104,13 @@ impl Deduplicator {
     #[must_use]
     pub fn new(threshold: f32) -> Self {
         let bands = (0..NUM_BANDS).map(|_| HashMap::new()).collect();
+        let threshold = if threshold.is_finite() {
+            threshold.clamp(0.1, 1.0)
+        } else {
+            0.85
+        };
         Self {
-            threshold: threshold.clamp(0.1, 1.0),
+            threshold,
             coeffs: perm_coeffs(),
             exact_seen: HashSet::new(),
             signatures: Vec::new(),
@@ -124,9 +129,10 @@ impl Deduplicator {
         for doc in docs {
             stats.total_seen += 1;
 
-            // 1. Exact SHA-256 check.
+            // 1. Exact SHA-256 check (record only accepted documents so rejected
+            // near-duplicates do not distort exact-duplicate statistics).
             let digest: [u8; 32] = Sha256::digest(doc.as_bytes()).into();
-            if !self.exact_seen.insert(digest) {
+            if self.exact_seen.contains(&digest) {
                 stats.exact_duplicates += 1;
                 continue;
             }
@@ -153,6 +159,7 @@ impl Deduplicator {
                 continue;
             }
 
+            self.exact_seen.insert(digest);
             let doc_idx = self.signatures.len();
             self.signatures.push(sig);
             for (band_idx, band_map) in self.bands.iter_mut().enumerate() {

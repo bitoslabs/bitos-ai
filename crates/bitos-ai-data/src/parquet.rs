@@ -1541,6 +1541,7 @@ impl ParquetStream {
         Ok(raw)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn load_next_chunk(&mut self) -> DataResult<bool> {
         loop {
             self.buffered_rows.clear();
@@ -1560,6 +1561,11 @@ impl ParquetStream {
             let len = chunk.total_compressed_size;
             let codec = chunk.codec;
             let num_values = chunk.num_values;
+            if num_values < 0 {
+                return Err(self.source_error(format!(
+                    "invalid negative Parquet column chunk num_values {num_values}"
+                )));
+            }
             let raw = self.read_chunk_bytes(start, len)?;
 
             let mut reader = CompactReader::new(&raw, &self.source);
@@ -1634,6 +1640,11 @@ impl ParquetStream {
                     self.source_error("Parquet column chunk value count overflow")
                 })?;
             }
+            if values_read != num_values {
+                return Err(self.source_error(format!(
+                    "truncated Parquet column chunk: read {values_read} of {num_values} values"
+                )));
+            }
 
             if !self.buffered_rows.is_empty() {
                 return Ok(true);
@@ -1700,13 +1711,16 @@ pub fn parquet_files_in_dir(root: &Path) -> DataResult<Vec<PathBuf>> {
     let mut files = Vec::new();
     let mut pending_dirs = vec![root.to_path_buf()];
     while let Some(dir) = pending_dirs.pop() {
-        let mut entries: Vec<PathBuf> = fs::read_dir(&dir)?
+        let mut entries: Vec<(PathBuf, fs::FileType)> = fs::read_dir(&dir)?
             .filter_map(Result::ok)
-            .map(|entry| entry.path())
+            .filter_map(|entry| {
+                let file_type = entry.file_type().ok()?;
+                Some((entry.path(), file_type))
+            })
             .collect();
-        entries.sort();
-        for path in entries {
-            if path.is_dir() {
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (path, file_type) in entries {
+            if file_type.is_dir() {
                 let skip = path
                     .file_name()
                     .and_then(|name| name.to_str())
@@ -1714,7 +1728,7 @@ pub fn parquet_files_in_dir(root: &Path) -> DataResult<Vec<PathBuf>> {
                 if !skip {
                     pending_dirs.push(path);
                 }
-            } else if path.is_file()
+            } else if file_type.is_file()
                 && path
                     .extension()
                     .and_then(|ext| ext.to_str())
@@ -1973,6 +1987,7 @@ struct EncodedColumn<'a> {
     data_page_offset: i64,
     dictionary_page_offset: Option<i64>,
     total_chunk_size: i64,
+    total_uncompressed_size: i64,
     num_values: i64,
     codec: i32,
     encoding: i32,
@@ -1999,10 +2014,12 @@ fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8>
         let mut s_last = 0i16;
         meta.write_field_header(1, &mut s_last, CT_I32);
         meta.write_i32(PARQUET_TYPE_BYTE_ARRAY);
-        if column.optional {
-            meta.write_field_header(3, &mut s_last, CT_I32);
-            meta.write_i32(REPETITION_OPTIONAL);
-        }
+        meta.write_field_header(3, &mut s_last, CT_I32);
+        meta.write_i32(if column.optional {
+            REPETITION_OPTIONAL
+        } else {
+            REPETITION_REQUIRED
+        });
         meta.write_field_header(4, &mut s_last, CT_BINARY);
         meta.write_string(column.name);
         meta.write_stop();
@@ -2017,7 +2034,7 @@ fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8>
         meta.write_list_header(CT_STRUCT, columns.len());
         let mut total_bytes = 0i64;
         for column in columns {
-            total_bytes = total_bytes.saturating_add(column.total_chunk_size);
+            total_bytes = total_bytes.saturating_add(column.total_uncompressed_size);
             let mut chunk_last = 0i16;
             meta.write_field_header(2, &mut chunk_last, CT_I64);
             meta.write_i64(column.data_page_offset);
@@ -2055,7 +2072,7 @@ fn encode_file_metadata(columns: &[EncodedColumn<'_>], num_rows: i64) -> Vec<u8>
                 meta.write_field_header(5, &mut col_meta_last, CT_I64);
                 meta.write_i64(column.num_values);
                 meta.write_field_header(6, &mut col_meta_last, CT_I64);
-                meta.write_i64(column.total_chunk_size);
+                meta.write_i64(column.total_uncompressed_size);
                 meta.write_field_header(7, &mut col_meta_last, CT_I64);
                 meta.write_i64(column.total_chunk_size);
                 meta.write_field_header(9, &mut col_meta_last, CT_I64);
@@ -2135,7 +2152,11 @@ fn write_text_parquet_encoded(
     let mut payload = Vec::new();
     for row in rows {
         let bytes = row.as_bytes();
-        payload.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+        let row_len = u32::try_from(bytes.len()).map_err(|_| DataError::Source {
+            source_name: source.clone(),
+            reason: "Parquet text row exceeds u32::MAX bytes".into(),
+        })?;
+        payload.extend_from_slice(&row_len.to_le_bytes());
         payload.extend_from_slice(bytes);
     }
 
@@ -2164,11 +2185,17 @@ fn write_text_parquet_encoded(
                 reason: "Parquet chunk size exceeds i64::MAX".into(),
             }
         })?;
+    let total_uncompressed_size =
+        i64::try_from(page_hdr.len() + payload.len()).map_err(|_| DataError::Source {
+            source_name: source.clone(),
+            reason: "Parquet uncompressed chunk size exceeds i64::MAX".into(),
+        })?;
     let columns = [EncodedColumn {
         name: column_name,
         data_page_offset,
         dictionary_page_offset: None,
         total_chunk_size,
+        total_uncompressed_size,
         num_values: num_rows_i64,
         codec,
         encoding: ENCODING_PLAIN,
@@ -2181,7 +2208,10 @@ fn write_text_parquet_encoded(
     file.write_all(&page_hdr)?;
     file.write_all(&compressed_payload)?;
     file.write_all(&meta)?;
-    file.write_all(&(meta.len() as u32).to_le_bytes())?;
+    let meta_len = u32::try_from(meta.len()).map_err(|_| {
+        writer_source_error(&source, "Parquet footer metadata exceeds u32::MAX bytes")
+    })?;
+    file.write_all(&meta_len.to_le_bytes())?;
     file.write_all(PARQUET_MAGIC)?;
     file.flush()?;
     Ok(())
@@ -2415,12 +2445,22 @@ pub fn write_dictionary_text_parquet_with_encoding(
     let total_chunk_size = dict_page_total
         .checked_add(data_page_total)
         .ok_or_else(|| writer_source_error(&source, "Parquet chunk size overflow"))?;
+    let dict_uncompressed_total =
+        i64::try_from(dict_hdr.len() + dict_payload.len()).map_err(|_| {
+            writer_source_error(&source, "Parquet dictionary page size exceeds i64::MAX")
+        })?;
+    let data_uncompressed_total = i64::try_from(data_hdr.len() + data_payload.len())
+        .map_err(|_| writer_source_error(&source, "Parquet data page size exceeds i64::MAX"))?;
+    let total_uncompressed_size = dict_uncompressed_total
+        .checked_add(data_uncompressed_total)
+        .ok_or_else(|| writer_source_error(&source, "Parquet uncompressed size overflow"))?;
 
     let columns = [EncodedColumn {
         name: column_name,
         data_page_offset,
         dictionary_page_offset: Some(dictionary_page_offset),
         total_chunk_size,
+        total_uncompressed_size,
         num_values: num_rows_i64,
         codec: compression.codec(),
         encoding: encoding.id(),
@@ -2435,7 +2475,10 @@ pub fn write_dictionary_text_parquet_with_encoding(
     file.write_all(&data_hdr)?;
     file.write_all(&data_compressed)?;
     file.write_all(&meta)?;
-    file.write_all(&(meta.len() as u32).to_le_bytes())?;
+    let meta_len = u32::try_from(meta.len()).map_err(|_| {
+        writer_source_error(&source, "Parquet footer metadata exceeds u32::MAX bytes")
+    })?;
+    file.write_all(&meta_len.to_le_bytes())?;
     file.write_all(PARQUET_MAGIC)?;
     file.flush()?;
     Ok(())
@@ -2485,12 +2528,15 @@ pub fn write_optional_text_parquet_with_compression(
     let data_page_offset = 4i64;
     let total_chunk_size = i64::try_from(data_hdr.len() + data_compressed.len())
         .map_err(|_| writer_source_error(&source, "Parquet data page size exceeds i64::MAX"))?;
+    let total_uncompressed_size = i64::try_from(data_hdr.len() + data_payload.len())
+        .map_err(|_| writer_source_error(&source, "Parquet data page size exceeds i64::MAX"))?;
 
     let columns = [EncodedColumn {
         name: column_name,
         data_page_offset,
         dictionary_page_offset: None,
         total_chunk_size,
+        total_uncompressed_size,
         num_values: num_rows_i64,
         codec: compression.codec(),
         encoding: ENCODING_PLAIN,
@@ -2503,7 +2549,10 @@ pub fn write_optional_text_parquet_with_compression(
     file.write_all(&data_hdr)?;
     file.write_all(&data_compressed)?;
     file.write_all(&meta)?;
-    file.write_all(&(meta.len() as u32).to_le_bytes())?;
+    let meta_len = u32::try_from(meta.len()).map_err(|_| {
+        writer_source_error(&source, "Parquet footer metadata exceeds u32::MAX bytes")
+    })?;
+    file.write_all(&meta_len.to_le_bytes())?;
     file.write_all(PARQUET_MAGIC)?;
     file.flush()?;
     Ok(())
@@ -2588,12 +2637,22 @@ pub fn write_optional_dictionary_text_parquet_with_encoding(
     let total_chunk_size = dict_page_total
         .checked_add(data_page_total)
         .ok_or_else(|| writer_source_error(&source, "Parquet chunk size overflow"))?;
+    let dict_uncompressed_total =
+        i64::try_from(dict_hdr.len() + dict_payload.len()).map_err(|_| {
+            writer_source_error(&source, "Parquet dictionary page size exceeds i64::MAX")
+        })?;
+    let data_uncompressed_total = i64::try_from(data_hdr.len() + data_payload.len())
+        .map_err(|_| writer_source_error(&source, "Parquet data page size exceeds i64::MAX"))?;
+    let total_uncompressed_size = dict_uncompressed_total
+        .checked_add(data_uncompressed_total)
+        .ok_or_else(|| writer_source_error(&source, "Parquet uncompressed size overflow"))?;
 
     let columns = [EncodedColumn {
         name: column_name,
         data_page_offset,
         dictionary_page_offset: Some(dictionary_page_offset),
         total_chunk_size,
+        total_uncompressed_size,
         num_values: num_rows_i64,
         codec: compression.codec(),
         encoding: encoding.id(),
@@ -2608,7 +2667,10 @@ pub fn write_optional_dictionary_text_parquet_with_encoding(
     file.write_all(&data_hdr)?;
     file.write_all(&data_compressed)?;
     file.write_all(&meta)?;
-    file.write_all(&(meta.len() as u32).to_le_bytes())?;
+    let meta_len = u32::try_from(meta.len()).map_err(|_| {
+        writer_source_error(&source, "Parquet footer metadata exceeds u32::MAX bytes")
+    })?;
+    file.write_all(&meta_len.to_le_bytes())?;
     file.write_all(PARQUET_MAGIC)?;
     file.flush()?;
     Ok(())
@@ -2638,10 +2700,12 @@ struct V2FileSpec<'a> {
     compression: ParquetCompression,
 }
 
+type V2DictionaryPage = (Vec<u8>, Vec<u8>, i64);
+
 fn build_v2_dictionary_page(
     spec: &V2FileSpec<'_>,
     source: &str,
-) -> DataResult<Option<(Vec<u8>, Vec<u8>)>> {
+) -> DataResult<Option<V2DictionaryPage>> {
     let Some(dictionary) = spec.dictionary else {
         return Ok(None);
     };
@@ -2657,9 +2721,13 @@ fn build_v2_dictionary_page(
         dict_num_values,
         spec.dictionary_encoding,
     );
-    Ok(Some((dict_hdr, dict_compressed)))
+    let uncompressed_total = i64::try_from(dict_hdr.len() + dict_payload.len()).map_err(|_| {
+        writer_source_error(source, "Parquet dictionary page size exceeds i64::MAX")
+    })?;
+    Ok(Some((dict_hdr, dict_compressed, uncompressed_total)))
 }
 
+#[allow(clippy::too_many_lines)]
 fn write_v2_parquet_file(spec: &V2FileSpec<'_>) -> DataResult<()> {
     let source = spec.path.display().to_string();
     let num_values_i32 = i32::try_from(spec.num_values)
@@ -2713,7 +2781,7 @@ fn write_v2_parquet_file(spec: &V2FileSpec<'_>) -> DataResult<()> {
     let data_page_total = i64::try_from(data_hdr.len() + data_page_body.len())
         .map_err(|_| writer_source_error(&source, "Parquet data page size exceeds i64::MAX"))?;
     let (dictionary_page_offset, data_page_offset, total_chunk_size) =
-        if let Some((dict_hdr, dict_compressed)) = &dictionary_page {
+        if let Some((dict_hdr, dict_compressed, _)) = &dictionary_page {
             let dict_page_total =
                 i64::try_from(dict_hdr.len() + dict_compressed.len()).map_err(|_| {
                     writer_source_error(&source, "Parquet dictionary page size exceeds i64::MAX")
@@ -2734,11 +2802,21 @@ fn write_v2_parquet_file(spec: &V2FileSpec<'_>) -> DataResult<()> {
             (None, 4i64, data_page_total)
         };
 
+    let dict_uncompressed_total = dictionary_page
+        .as_ref()
+        .map_or(0, |(_, _, uncompressed)| *uncompressed);
+    let data_uncompressed_total =
+        i64::try_from(data_hdr.len() + spec.definition_levels.len() + spec.values_payload.len())
+            .map_err(|_| writer_source_error(&source, "Parquet data page size exceeds i64::MAX"))?;
+    let total_uncompressed_size = dict_uncompressed_total
+        .checked_add(data_uncompressed_total)
+        .ok_or_else(|| writer_source_error(&source, "Parquet uncompressed size overflow"))?;
     let columns = [EncodedColumn {
         name: spec.column_name,
         data_page_offset,
         dictionary_page_offset,
         total_chunk_size,
+        total_uncompressed_size,
         num_values: num_values_i64,
         codec: spec.compression.codec(),
         encoding: spec.data_page_encoding,
@@ -2748,14 +2826,17 @@ fn write_v2_parquet_file(spec: &V2FileSpec<'_>) -> DataResult<()> {
 
     let mut file = File::create(spec.path)?;
     file.write_all(PARQUET_MAGIC)?;
-    if let Some((dict_hdr, dict_compressed)) = &dictionary_page {
+    if let Some((dict_hdr, dict_compressed, _)) = &dictionary_page {
         file.write_all(dict_hdr)?;
         file.write_all(dict_compressed)?;
     }
     file.write_all(&data_hdr)?;
     file.write_all(&data_page_body)?;
     file.write_all(&meta)?;
-    file.write_all(&(meta.len() as u32).to_le_bytes())?;
+    let meta_len = u32::try_from(meta.len()).map_err(|_| {
+        writer_source_error(&source, "Parquet footer metadata exceeds u32::MAX bytes")
+    })?;
+    file.write_all(&meta_len.to_le_bytes())?;
     file.write_all(PARQUET_MAGIC)?;
     file.flush()?;
     Ok(())
@@ -2942,6 +3023,7 @@ mod tests {
                 data_page_offset: *offset,
                 dictionary_page_offset: None,
                 total_chunk_size: *total,
+                total_uncompressed_size: *total,
                 num_values: *num_values,
                 codec: CODEC_UNCOMPRESSED,
                 encoding: ENCODING_PLAIN,
@@ -3117,6 +3199,7 @@ mod tests {
             data_page_offset,
             dictionary_page_offset: None,
             total_chunk_size: total,
+            total_uncompressed_size: total,
             num_values: i64::from(num_rows),
             codec,
             encoding: ENCODING_PLAIN,
@@ -3341,6 +3424,7 @@ mod tests {
             data_page_offset,
             dictionary_page_offset: None,
             total_chunk_size: total,
+            total_uncompressed_size: total,
             num_values: num_rows,
             codec: CODEC_UNCOMPRESSED,
             encoding: ENCODING_PLAIN,
@@ -3371,6 +3455,7 @@ mod tests {
             data_page_offset,
             dictionary_page_offset,
             total_chunk_size: total,
+            total_uncompressed_size: total,
             num_values: num_rows,
             codec,
             encoding: ENCODING_PLAIN,
@@ -4255,6 +4340,7 @@ mod tests {
             data_page_offset,
             dictionary_page_offset,
             total_chunk_size: total,
+            total_uncompressed_size: total,
             num_values,
             codec,
             encoding: ENCODING_PLAIN,

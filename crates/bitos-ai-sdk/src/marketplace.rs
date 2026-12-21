@@ -3,6 +3,8 @@
 //! Wraps the `/v1/marketplace/*` routes exposed by `bitos-ai-api` using typed DTOs
 //! and the shared marketplace domain types from `bitos-ai-net`.
 
+use std::collections::BTreeMap;
+
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -12,7 +14,9 @@ use crate::http::ServerClient;
 
 pub use bitos_ai_net::marketplace::{
     EscrowEntry, EscrowState, JobAssignment, JobRequirements, MarketplaceJobRequest, PaymentRail,
-    SettlementRecord, TokenEstimate, WorkerProfile, WorkerStatus,
+    PricingUnit, SERVICE_DATA_RELAY, SERVICE_GENERAL_COMPUTE, SERVICE_IMAGE_GEN,
+    SERVICE_IOT_SENSOR, SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing, SettlementRecord,
+    SplitParticipant, SplitSettlement, SplitShare, TokenEstimate, WorkerProfile, WorkerStatus,
 };
 
 /// Response for `GET /v1/marketplace/jobs`.
@@ -246,6 +250,31 @@ impl ServerClient {
             encode_path_segment(job_id)?
         );
         let body = serde_json::to_vec(&CancelJobRequest { now_ms })?;
+        self.send_marketplace_json("POST", &path, Some(&body))
+    }
+
+    /// Settle an active escrow across multiple recipients
+    /// (`POST /v1/marketplace/jobs/{job_id}/split-settle`).
+    pub fn marketplace_split_settle(
+        &mut self,
+        job_id: &str,
+        actual_cost_msats: u64,
+        participants: &[SplitParticipant],
+        zap_tips: &BTreeMap<String, u64>,
+        settlement_ref: &str,
+        now_ms: Option<u64>,
+    ) -> SdkResult<SplitSettlement> {
+        let path = format!(
+            "/v1/marketplace/jobs/{}/split-settle",
+            encode_path_segment(job_id)?
+        );
+        let body = serde_json::to_vec(&serde_json::json!({
+            "actual_cost_msats": actual_cost_msats,
+            "participants": participants,
+            "zap_tips": zap_tips,
+            "settlement_ref": settlement_ref,
+            "now_ms": now_ms,
+        }))?;
         self.send_marketplace_json("POST", &path, Some(&body))
     }
 
@@ -846,6 +875,10 @@ mod tests {
             status: WorkerStatus::Available,
             updated_at_ms,
             reliability_bps: 9_000,
+            service_types: vec![SERVICE_LLM_INFERENCE.to_owned()],
+            mode: ServiceMode::Paid,
+            pricing: ServicePricing::per_1k_tokens(100),
+            hardware_class: "cpu-x86".to_owned(),
         }
     }
 

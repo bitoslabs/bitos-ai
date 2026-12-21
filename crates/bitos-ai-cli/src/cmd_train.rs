@@ -19,10 +19,14 @@ use bitos_ai_model::{
     LoraConfig, LoraLinear, ModelConfig, TransformerLM, default_swiglu_hidden_dim,
 };
 use bitos_ai_net::p2p::LoraAdapter;
+#[cfg(feature = "p2p-quic")]
+use bitos_ai_net::p2p::diloco::P2pGradientSync;
 use bitos_ai_net::p2p::diloco::{
     DilocoConfig, DilocoCoordinator, PseudoGradient, RoundOutcome, run_local_diloco_steps,
 };
 use bitos_ai_net::p2p::tensor_wire::ActivationCodec;
+#[cfg(feature = "p2p-quic")]
+use bitos_ai_net::p2p::{P2pTicket, QuicP2pTransport};
 use bitos_ai_tokenizer::{
     ChatMessage, ChatRole, ChatTemplate, SpecialTokenLookup, SpecialTokens, Tokenizer,
 };
@@ -32,7 +36,9 @@ use bitos_ai_train::{
     SftSample, SftTrainer, StepMetrics,
 };
 
-use crate::cli::{DtypeArg, PresetArg, TrainArgs, TrainStageArg};
+#[cfg(feature = "p2p-quic")]
+use crate::cli::WorkerArgs;
+use crate::cli::{DistributedModeArg, DtypeArg, PresetArg, TrainArgs, TrainStageArg};
 use crate::model_io::LoadedTokenizer;
 
 const DEFAULT_SEQ_LEN_CAP: usize = 32;
@@ -42,14 +48,17 @@ const SFT_SYSTEM_PROMPT: &str = "You are BitOS Seed.";
 const SFT_USER_PROMPT: &str = "Continue the following text.";
 const DPO_PROMPT: &str = "Question: What is BitOS? Answer:";
 const DILOCO_WORKER_ID: &str = "cli-local-worker";
+#[cfg(feature = "p2p-quic")]
+const DILOCO_STREAM_BASE: u64 = 0x4449_4C00; // "DIL"
 
 /// Execute `bitos-ai train`.
 #[allow(clippy::too_many_lines)]
 pub fn run_train(args: &TrainArgs) -> Result<()> {
     validate_train_args(args)?;
 
-    if args.diloco && !matches!(args.stage, TrainStageArg::Pretrain) {
-        bail!("--diloco is only supported with --stage pretrain");
+    let diloco_enabled = args.diloco || args.distributed.is_some();
+    if diloco_enabled && !matches!(args.stage, TrainStageArg::Pretrain) {
+        bail!("--diloco / --distributed diloco is only supported with --stage pretrain");
     }
 
     let tokenizer = match args.tokenizer.as_deref() {
@@ -162,22 +171,47 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
             };
             println!("Token stream: {} tokens (seq_len={seq_len})", tokens.len());
 
-            if args.diloco {
-                let summary = train_diloco(&mut model, args, &tokens)?;
+            #[cfg(feature = "p2p-quic")]
+            let distributed_handled = if matches!(
+                args.distributed,
+                Some(DistributedModeArg::Diloco)
+            ) {
+                let summary = train_diloco_distributed(&mut model, args, &tokens)?;
                 println!(
-                    "DiLoCo round {}: local_steps={}, local_final_loss={:.4}, pseudo_grad_norm={:.4}, compressed_bytes={}, mean_pseudo_grad_norm={:.4}, outer_update_norm={:.4}, momentum_norm={:.4}",
-                    summary.round.round,
-                    summary.local_steps,
-                    summary.local_final_loss,
-                    summary.pseudo_grad_norm,
-                    summary.compressed_bytes,
-                    summary.round.mean_pseudo_grad_norm,
-                    summary.round.outer_update_norm,
-                    summary.round.momentum_norm,
+                    "DiLoCo distributed complete: rounds={}, local_steps_per_round={}, first_loss={:.4}, last_loss={:.4}, mean_pseudo_grad_norm={:.4}, outer_update_norm={:.4}, momentum_norm={:.4}, total_compressed_bytes={}",
+                    summary.rounds,
+                    summary.inner_steps,
+                    summary.first_loss,
+                    summary.last_loss,
+                    summary.last_round.mean_pseudo_grad_norm,
+                    summary.last_round.outer_update_norm,
+                    summary.last_round.momentum_norm,
+                    summary.total_compressed_bytes,
                 );
+                true
             } else {
-                let history = train_pretrain(&mut model, args, &tokens)?;
-                print_pretrain_summary(&history);
+                false
+            };
+            #[cfg(not(feature = "p2p-quic"))]
+            let distributed_handled = false;
+            if !distributed_handled {
+                if args.diloco {
+                    let summary = train_diloco(&mut model, args, &tokens)?;
+                    println!(
+                        "DiLoCo round {}: local_steps={}, local_final_loss={:.4}, pseudo_grad_norm={:.4}, compressed_bytes={}, mean_pseudo_grad_norm={:.4}, outer_update_norm={:.4}, momentum_norm={:.4}",
+                        summary.round.round,
+                        summary.local_steps,
+                        summary.local_final_loss,
+                        summary.pseudo_grad_norm,
+                        summary.compressed_bytes,
+                        summary.round.mean_pseudo_grad_norm,
+                        summary.round.outer_update_norm,
+                        summary.round.momentum_norm,
+                    );
+                } else {
+                    let history = train_pretrain(&mut model, args, &tokens)?;
+                    print_pretrain_summary(&history);
+                }
             }
         }
         TrainStageArg::Sft => {
@@ -199,6 +233,7 @@ pub fn run_train(args: &TrainArgs) -> Result<()> {
     Ok(())
 }
 
+#[allow(clippy::too_many_lines)]
 fn validate_train_args(args: &TrainArgs) -> Result<()> {
     if args.max_steps == 0 {
         bail!("--max-steps must be greater than 0");
@@ -267,8 +302,9 @@ fn validate_train_args(args: &TrainArgs) -> Result<()> {
             bail!("--lora-target-modules requires --lora-rank");
         }
     }
+    let diloco_enabled = args.diloco || args.distributed.is_some();
     if matches!(args.dtype, Some(DtypeArg::Bf16 | DtypeArg::F16))
-        && (!matches!(args.stage, TrainStageArg::Pretrain) || args.diloco)
+        && (!matches!(args.stage, TrainStageArg::Pretrain) || diloco_enabled)
     {
         bail!(
             "--dtype bf16/f16 enables mixed precision, which is only wired for standard pre-training (--stage pretrain without --diloco)"
@@ -278,16 +314,48 @@ fn validate_train_args(args: &TrainArgs) -> Result<()> {
         if inner_steps == 0 {
             bail!("--diloco-inner-steps must be greater than 0");
         }
-        if !args.diloco {
-            bail!("--diloco-inner-steps requires --diloco");
+        if !diloco_enabled {
+            bail!("--diloco-inner-steps requires --diloco or --distributed diloco");
         }
+    }
+    if let Some(sync_every) = args.sync_every {
+        if sync_every == 0 {
+            bail!("--sync-every must be greater than 0");
+        }
+        if !diloco_enabled {
+            bail!("--sync-every requires --diloco or --distributed diloco");
+        }
+    }
+    if args.num_shards == 0 {
+        bail!("--num-shards must be greater than 0");
+    }
+    if args.shard_index >= args.num_shards {
+        bail!(
+            "--shard-index {} must be less than --num-shards {}",
+            args.shard_index,
+            args.num_shards
+        );
+    }
+    if !args.peers.is_empty() && !matches!(args.distributed, Some(DistributedModeArg::Diloco)) {
+        bail!("--peers requires --distributed diloco");
+    }
+    if matches!(args.distributed, Some(DistributedModeArg::Diloco)) {
+        #[cfg(not(feature = "p2p-quic"))]
+        bail!("--distributed diloco requires the `p2p-quic` feature");
+        #[cfg(feature = "p2p-quic")]
+        if args.peers.is_empty() {
+            bail!("--distributed diloco requires at least one peer ticket via --peers");
+        }
+    }
+    if args.distributed.is_some() && !matches!(args.stage, TrainStageArg::Pretrain) {
+        bail!("--distributed diloco is only supported with --stage pretrain");
     }
     if let Some(rank) = args.lora_rank {
         if rank == 0 {
             bail!("--lora-rank must be greater than 0");
         }
-        if args.diloco {
-            bail!("--lora-rank cannot be combined with --diloco");
+        if diloco_enabled {
+            bail!("--lora-rank cannot be combined with --diloco / --distributed diloco");
         }
         match args.stage {
             TrainStageArg::Pretrain | TrainStageArg::Sft => {}
@@ -1025,7 +1093,10 @@ fn train_diloco(
 
 fn diloco_config(args: &TrainArgs, seq_len: usize) -> DilocoConfig {
     DilocoConfig {
-        inner_steps: args.diloco_inner_steps.unwrap_or(args.max_steps),
+        inner_steps: args
+            .sync_every
+            .or(args.diloco_inner_steps)
+            .unwrap_or(args.max_steps),
         seq_len,
         batch_size: args.batch_size,
         inner_adamw: adamw_config(args),
@@ -1034,6 +1105,431 @@ fn diloco_config(args: &TrainArgs, seq_len: usize) -> DilocoConfig {
         outer_nesterov: true,
         codec: args.diloco_codec.as_activation_codec(),
     }
+}
+
+#[cfg(feature = "p2p-quic")]
+struct ClusterDilocoSummary {
+    rounds: usize,
+    inner_steps: usize,
+    first_loss: f32,
+    last_loss: f32,
+    last_round: RoundOutcome,
+    total_compressed_bytes: usize,
+}
+
+/// Partition `tokens` into `num_shards` disjoint contiguous shards and return shard `index`.
+#[cfg_attr(not(feature = "p2p-quic"), allow(dead_code))]
+fn shard_tokens(tokens: &[usize], index: usize, num_shards: usize) -> Result<Vec<usize>> {
+    if num_shards == 0 {
+        bail!("--num-shards must be greater than 0");
+    }
+    if index >= num_shards {
+        bail!("--shard-index {index} must be less than --num-shards {num_shards}");
+    }
+    let base = tokens.len() / num_shards;
+    let remainder = tokens.len() % num_shards;
+    let start = index * base + index.min(remainder);
+    let len = base + usize::from(index < remainder);
+    if len == 0 {
+        bail!(
+            "data shard {index}/{num_shards} is empty: token stream has only {} tokens",
+            tokens.len()
+        );
+    }
+    Ok(tokens[start..start + len].to_vec())
+}
+
+#[cfg(feature = "p2p-quic")]
+fn parse_train_peer_tickets(raw: &[String]) -> Result<Vec<P2pTicket>> {
+    if raw.is_empty() {
+        bail!("distributed training requires at least one peer ticket via --peers");
+    }
+    let mut tickets = Vec::with_capacity(raw.len());
+    for entry in raw {
+        let trimmed = entry.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let ticket = P2pTicket::decode(trimmed).with_context(|| {
+            format!(
+                "invalid --peers ticket `{trimmed}`: expected `bitos-p2p://<node_id>?direct=<addr>&relay=`"
+            )
+        })?;
+        tickets.push(ticket);
+    }
+    if tickets.is_empty() {
+        bail!("distributed training requires at least one non-empty peer ticket via --peers");
+    }
+    Ok(tickets)
+}
+
+#[cfg(feature = "p2p-quic")]
+#[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+fn run_diloco_cluster_rounds<F>(
+    model: &mut TransformerLM,
+    tokens: &[usize],
+    config: &DilocoConfig,
+    rounds: usize,
+    local_id: &str,
+    peer_ids: &[String],
+    transport: &QuicP2pTransport,
+    mut on_round: F,
+) -> Result<ClusterDilocoSummary>
+where
+    F: FnMut(&TransformerLM, &RoundOutcome, usize) -> Result<()>,
+{
+    if rounds == 0 {
+        bail!("distributed DiLoCo requires at least one round");
+    }
+    if peer_ids.is_empty() {
+        bail!("distributed DiLoCo requires at least one remote peer");
+    }
+    config.validate().context("invalid DiLoCo configuration")?;
+    let seq_len = config.seq_len;
+    if tokens.len() <= seq_len {
+        bail!(
+            "DiLoCo token shard length {} must exceed seq_len {seq_len}",
+            tokens.len()
+        );
+    }
+    let mut coordinator = DilocoCoordinator::from_model(config.clone(), model)
+        .context("failed to initialize DiLoCo coordinator")?;
+    let sync = P2pGradientSync::new(transport.clone());
+    let mut first_loss = None;
+    let mut last_loss = 0.0f32;
+    let mut last_round = RoundOutcome {
+        round: 0,
+        workers: 0,
+        mean_pseudo_grad_norm: 0.0,
+        outer_update_norm: 0.0,
+        momentum_norm: 0.0,
+    };
+    let mut total_compressed_bytes = 0usize;
+
+    for round_index in 0..rounds {
+        let round = coordinator.round();
+        let mut local_model = model.clone();
+        let local_outcome = run_local_diloco_steps(
+            &mut local_model,
+            tokens,
+            config,
+            round,
+            local_id,
+            42u64.wrapping_add(round),
+        )
+        .with_context(|| format!("local DiLoCo steps failed on round {round}"))?;
+        let local_grad_norm = local_outcome.pseudo_gradient.l2_norm();
+        let local_grad = local_outcome.pseudo_gradient;
+        let stream_id = DILOCO_STREAM_BASE + round;
+        let mut compressed_bytes = 0usize;
+        for peer in peer_ids {
+            compressed_bytes = compressed_bytes
+                .checked_add(
+                    sync.send_gradient(peer, stream_id, &local_grad, config.codec)
+                        .with_context(|| {
+                            format!("failed to send pseudo-gradient to peer `{peer}` round {round}")
+                        })?,
+                )
+                .ok_or_else(|| anyhow!("compressed byte counter overflow"))?;
+        }
+
+        let mut gradients = Vec::with_capacity(peer_ids.len() + 1);
+        gradients.push(local_grad);
+        for _ in 0..peer_ids.len() {
+            let remote = sync
+                .recv_gradient(local_id, stream_id)
+                .with_context(|| format!("failed to receive pseudo-gradient on round {round}"))?;
+            if remote.round != round {
+                bail!(
+                    "peer `{}` sent round {} pseudo-gradient during round {round}",
+                    remote.worker_id,
+                    remote.round
+                );
+            }
+            if !peer_ids.iter().any(|peer| peer == &remote.worker_id) {
+                bail!(
+                    "received pseudo-gradient from unexpected worker `{}` (expected one of {peer_ids:?})",
+                    remote.worker_id
+                );
+            }
+            gradients.push(remote);
+        }
+        gradients.sort_by(|a, b| a.worker_id.cmp(&b.worker_id));
+        if gradients
+            .windows(2)
+            .any(|window| window[0].worker_id == window[1].worker_id)
+        {
+            bail!("duplicate pseudo-gradient worker ids in round {round}");
+        }
+
+        let round_outcome = coordinator
+            .apply_round(model, &gradients)
+            .with_context(|| format!("failed to apply DiLoCo outer round {round}"))?;
+        let _ = stream_id;
+        total_compressed_bytes = total_compressed_bytes.saturating_add(compressed_bytes);
+        if first_loss.is_none() {
+            first_loss = Some(local_outcome.final_loss);
+        }
+        last_loss = local_outcome.final_loss;
+        last_round = round_outcome;
+        println!(
+            "DiLoCo round {}: local_steps={}, local_final_loss={:.4}, pseudo_grad_norm={:.4}, transmitted_bytes={}, workers={}, mean_pseudo_grad_norm={:.4}, outer_update_norm={:.4}, momentum_norm={:.4}",
+            round_outcome.round,
+            local_outcome.losses.len(),
+            local_outcome.final_loss,
+            local_grad_norm,
+            compressed_bytes,
+            round_outcome.workers,
+            round_outcome.mean_pseudo_grad_norm,
+            round_outcome.outer_update_norm,
+            round_outcome.momentum_norm,
+        );
+        on_round(model, &round_outcome, round_index)?;
+    }
+
+    Ok(ClusterDilocoSummary {
+        rounds,
+        inner_steps: config.inner_steps,
+        first_loss: first_loss.unwrap_or(0.0),
+        last_loss,
+        last_round,
+        total_compressed_bytes,
+    })
+}
+
+#[cfg(feature = "p2p-quic")]
+fn save_train_checkpoint(
+    model: &TransformerLM,
+    path: &Path,
+    metadata: &BTreeMap<String, String>,
+) -> Result<()> {
+    if let Some(parent) = path.parent()
+        && !parent.as_os_str().is_empty()
+    {
+        std::fs::create_dir_all(parent).with_context(|| {
+            format!("failed to create checkpoint directory {}", parent.display())
+        })?;
+    }
+    let mut metadata = metadata.clone();
+    model
+        .config()
+        .insert_safetensors_metadata(&mut metadata)
+        .context("failed to embed model config metadata")?;
+    model
+        .save_safetensors(path, &metadata)
+        .with_context(|| format!("failed to save checkpoint to {}", path.display()))?;
+    Ok(())
+}
+
+#[cfg(feature = "p2p-quic")]
+fn train_diloco_distributed(
+    model: &mut TransformerLM,
+    args: &TrainArgs,
+    tokens: &[usize],
+) -> Result<ClusterDilocoSummary> {
+    if args.peers.is_empty() {
+        bail!("--distributed diloco requires at least one peer ticket via --peers");
+    }
+    let local_id = args
+        .node_id
+        .clone()
+        .unwrap_or_else(|| format!("trainer-{}", std::process::id()));
+    if local_id.trim().is_empty() {
+        bail!("--node-id must not be empty");
+    }
+    let tickets = parse_train_peer_tickets(&args.peers)?;
+    let peer_ids: Vec<String> = tickets
+        .iter()
+        .filter(|ticket| ticket.node_id != local_id)
+        .map(|ticket| ticket.node_id.clone())
+        .collect();
+    if peer_ids.is_empty() {
+        bail!(
+            "--peers must include at least one peer whose node_id differs from local node `{local_id}`"
+        );
+    }
+
+    let shard = shard_tokens(tokens, args.shard_index, args.num_shards)?;
+    let seq_len = training_seq_len(model.config().max_seq_len);
+    let mut config = diloco_config(args, seq_len);
+    if let Some(sync_every) = args.sync_every {
+        config.inner_steps = sync_every;
+    }
+    config.validate().context("invalid DiLoCo configuration")?;
+    if shard.len() <= seq_len {
+        bail!(
+            "data shard {}/{} has {} tokens, which must exceed seq_len {seq_len}",
+            args.shard_index,
+            args.num_shards,
+            shard.len()
+        );
+    }
+    let rounds = args.max_steps.div_ceil(config.inner_steps).max(1);
+    let bind = args
+        .p2p_bind
+        .clone()
+        .unwrap_or_else(|| "127.0.0.1:0".to_owned());
+    let transport = crate::cluster::bind_transport(
+        &local_id,
+        &bind,
+        &args.p2p_server_name,
+        &args.p2p_cert,
+        args.p2p_key.as_deref(),
+        &args.p2p_ca,
+        &[],
+    )?;
+    for ticket in &tickets {
+        if ticket.node_id != local_id {
+            transport
+                .register_ticket(ticket)
+                .with_context(|| format!("failed to register peer `{}`", ticket.node_id))?;
+        }
+    }
+    println!(
+        "DiLoCo distributed: node_id={local_id}, peers={:?}, shard={}/{}, shard_tokens={}, rounds={rounds}, sync_every={}, codec={:?}",
+        peer_ids,
+        args.shard_index,
+        args.num_shards,
+        shard.len(),
+        config.inner_steps,
+        config.codec
+    );
+    let metadata = write_metadata(args);
+    let save_every = args.save_every_steps.unwrap_or(0);
+    let checkpoint_dir = args.checkpoint_dir.clone();
+    let mut round_counter = 0usize;
+    let summary = run_diloco_cluster_rounds(
+        model,
+        &shard,
+        &config,
+        rounds,
+        &local_id,
+        &peer_ids,
+        &transport,
+        |model, round_outcome, _round_index| {
+            round_counter += 1;
+            if let Some(dir) = checkpoint_dir.as_deref()
+                && save_every > 0
+                && round_counter.is_multiple_of(save_every)
+            {
+                let path = dir.join(format!(
+                    "diloco-round-{:04}.safetensors",
+                    round_outcome.round + 1
+                ));
+                save_train_checkpoint(model, &path, &metadata)?;
+                println!("Saved DiLoCo checkpoint {}", path.display());
+            }
+            Ok(())
+        },
+    )?;
+    Ok(summary)
+}
+
+/// Distributed DiLoCo runner used by `bitos-ai worker --role trainer`.
+#[cfg(feature = "p2p-quic")]
+pub fn run_worker_trainer(
+    args: &WorkerArgs,
+    transport: &QuicP2pTransport,
+    local_id: &str,
+) -> Result<()> {
+    if args.train_rounds == 0 {
+        bail!("--train-rounds must be greater than 0");
+    }
+    let tokenizer = match args.tokenizer.as_deref() {
+        Some(path) => LoadedTokenizer::from_file(path)
+            .with_context(|| format!("failed to load tokenizer {}", path.display()))?,
+        None => LoadedTokenizer::byte(),
+    };
+    let mut cfg = ModelConfig::nano();
+    cfg.vocab_size = tokenizer.vocab_size();
+    cfg.validate()
+        .context("invalid Nano model configuration for trainer worker")?;
+    let mut model = match args.model.as_deref() {
+        Some(path) => TransformerLM::load_safetensors(&cfg, path).with_context(|| {
+            format!(
+                "failed to load trainer worker model from {}",
+                path.display()
+            )
+        })?,
+        None => TransformerLM::new(cfg.clone(), 42)
+            .context("failed to initialize trainer worker model")?,
+    };
+    let tokens = match &args.train_data {
+        Some(path) => load_pretrain_tokens(path, &tokenizer, cfg.vocab_size)?,
+        None => synthetic_tokens(&tokenizer, cfg.vocab_size, 512)?,
+    };
+    let shard = shard_tokens(&tokens, args.shard_index, args.num_shards)?;
+    let seq_len = training_seq_len(model.config().max_seq_len);
+    let config = DilocoConfig {
+        inner_steps: args.sync_every.unwrap_or(1),
+        seq_len,
+        batch_size: 1,
+        inner_adamw: AdamWConfig {
+            lr: 1e-3,
+            weight_decay: 0.0,
+            ..AdamWConfig::default()
+        },
+        outer_lr: 0.7,
+        outer_momentum: 0.9,
+        outer_nesterov: true,
+        codec: ActivationCodec::F16,
+    };
+    config.validate().context("invalid DiLoCo configuration")?;
+    if shard.len() <= seq_len {
+        bail!(
+            "trainer worker shard {}/{} has {} tokens, which must exceed seq_len {seq_len}",
+            args.shard_index,
+            args.num_shards,
+            shard.len()
+        );
+    }
+    let tickets = parse_train_peer_tickets(&args.peers)?;
+    let peer_ids: Vec<String> = tickets
+        .iter()
+        .filter(|ticket| ticket.node_id != local_id)
+        .map(|ticket| ticket.node_id.clone())
+        .collect();
+    if peer_ids.is_empty() {
+        bail!("worker --role trainer requires at least one peer differing from `{local_id}`");
+    }
+    println!(
+        "Trainer worker DiLoCo: node_id={local_id}, peers={:?}, shard={}/{}, shard_tokens={}, rounds={}, sync_every={}",
+        peer_ids,
+        args.shard_index,
+        args.num_shards,
+        shard.len(),
+        args.train_rounds,
+        config.inner_steps
+    );
+    let summary = run_diloco_cluster_rounds(
+        &mut model,
+        &shard,
+        &config,
+        args.train_rounds,
+        local_id,
+        &peer_ids,
+        transport,
+        |_, _, _| Ok(()),
+    )?;
+    if let Some(path) = args.train_output.as_deref() {
+        let mut metadata = BTreeMap::new();
+        metadata.insert("stage".to_owned(), "Pretrain".to_owned());
+        metadata.insert("preset".to_owned(), "Nano".to_owned());
+        metadata.insert("distributed".to_owned(), "diloco".to_owned());
+        metadata.insert("shard_index".to_owned(), args.shard_index.to_string());
+        metadata.insert("num_shards".to_owned(), args.num_shards.to_string());
+        save_train_checkpoint(&model, path, &metadata)?;
+        println!("Saved trainer worker checkpoint to {}", path.display());
+    }
+    println!(
+        "Trainer worker DiLoCo complete: rounds={}, inner_steps={}, first_loss={:.4}, last_loss={:.4}, total_compressed_bytes={}",
+        summary.rounds,
+        summary.inner_steps,
+        summary.first_loss,
+        summary.last_loss,
+        summary.total_compressed_bytes
+    );
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -2012,6 +2508,17 @@ mod tests {
             diloco: false,
             diloco_inner_steps: None,
             diloco_codec: ActivationCodecArg::F16,
+            distributed: None,
+            sync_every: None,
+            peers: Vec::new(),
+            node_id: None,
+            shard_index: 0,
+            num_shards: 1,
+            p2p_bind: None,
+            p2p_cert: Vec::new(),
+            p2p_key: None,
+            p2p_ca: Vec::new(),
+            p2p_server_name: "localhost".to_owned(),
             max_steps: 2,
             lr: 1e-2,
             batch_size: 1,

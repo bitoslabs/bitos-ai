@@ -1,6 +1,6 @@
 //! Escrow ledger tracking requester balances and per-job settlement state (T-11.2).
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use crate::error::{NetError, NetResult};
 use crate::marketplace::types::{EscrowEntry, EscrowState, PaymentRail};
@@ -17,6 +17,255 @@ struct Balance {
 pub struct EscrowLedger {
     balances: HashMap<(String, PaymentRail), Balance>,
     entries: HashMap<String, EscrowEntry>,
+    split_settlements: Vec<SplitSettlement>,
+}
+
+/// Deterministic remainder policy used by [`SplitSettlement::allocate`].
+pub const SPLIT_REMAINDER_POLICY: &str = "largest_remainder_then_worker_id_asc";
+
+/// One participant in a multi-recipient split settlement (T-14.4).
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "nostr", derive(serde::Serialize, serde::Deserialize))]
+pub struct SplitParticipant {
+    /// Worker identifier receiving a payout (or free-contribution credit).
+    pub worker_id: String,
+    /// Relative compute/contribution weight used for proportional allocation.
+    pub weight: u64,
+    /// Free community contributors are recorded with a `0` msat payout.
+    #[cfg_attr(feature = "nostr", serde(default))]
+    pub free_contribution: bool,
+}
+
+impl SplitParticipant {
+    /// Paid participant with an explicit positive proportional weight.
+    #[must_use]
+    pub fn paid(worker_id: impl Into<String>, weight: u64) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            weight,
+            free_contribution: false,
+        }
+    }
+
+    /// Free community contributor (`0` msat payout, optional Zap tips).
+    #[must_use]
+    pub fn free(worker_id: impl Into<String>) -> Self {
+        Self {
+            worker_id: worker_id.into(),
+            weight: 0,
+            free_contribution: true,
+        }
+    }
+}
+
+/// Allocated payout share for one worker in a [`SplitSettlement`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "nostr", derive(serde::Serialize, serde::Deserialize))]
+pub struct SplitShare {
+    pub worker_id: String,
+    pub weight: u64,
+    #[cfg_attr(feature = "nostr", serde(default))]
+    pub free_contribution: bool,
+    /// Proportional payout in millisatoshis (`0` for free contributors).
+    pub payout_msats: u64,
+    /// Optional volunteer Zap tip in millisatoshis (funded outside the escrow lock).
+    #[cfg_attr(feature = "nostr", serde(default))]
+    pub zap_tip_msats: u64,
+}
+
+/// Multi-recipient settlement record that balances to the exact millisatoshi.
+#[derive(Debug, Clone, PartialEq, Eq)]
+#[cfg_attr(feature = "nostr", derive(serde::Serialize, serde::Deserialize))]
+pub struct SplitSettlement {
+    pub job_id: String,
+    pub rail: PaymentRail,
+    /// Total msats locked in escrow for the job.
+    pub locked_msats: u64,
+    /// Total msats distributed to shares (`sum(share.payout_msats)`).
+    pub distributed_msats: u64,
+    /// Refund returned to the requester (`locked - distributed`).
+    pub refunded_msats: u64,
+    /// Sum of optional Zap tips (paid in addition to the escrow balance).
+    #[cfg_attr(feature = "nostr", serde(default))]
+    pub zap_tips_msats: u64,
+    pub shares: Vec<SplitShare>,
+    pub remainder_policy: String,
+    pub settlement_ref: Option<String>,
+    pub created_at_ms: u64,
+}
+
+impl SplitSettlement {
+    /// Allocate `actual_cost_msats` across participants proportionally to weight.
+    ///
+    /// Remainders are assigned one millisatoshi at a time by largest fractional
+    /// remainder, breaking ties by `worker_id` ascending (deterministic policy).
+    /// Free contributors receive `0` msats from escrow and may receive Zap tips.
+    /// The invariant `sum(payout_msats) == actual_cost_msats` always holds.
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
+    pub fn allocate(
+        job_id: &str,
+        rail: PaymentRail,
+        locked_msats: u64,
+        actual_cost_msats: u64,
+        participants: &[SplitParticipant],
+        zap_tips: &BTreeMap<String, u64>,
+        settlement_ref: Option<&str>,
+        now_ms: u64,
+    ) -> NetResult<Self> {
+        if job_id.trim().is_empty() {
+            return Err(NetError::Marketplace("job_id must not be empty".into()));
+        }
+        if participants.is_empty() {
+            return Err(NetError::Marketplace(
+                "split settlement requires at least one participant".into(),
+            ));
+        }
+        if actual_cost_msats > locked_msats {
+            return Err(NetError::Marketplace(format!(
+                "actual cost {actual_cost_msats} exceeds locked amount {locked_msats} for job `{job_id}`"
+            )));
+        }
+        if let Some(reference) = settlement_ref
+            && reference.trim().is_empty()
+        {
+            return Err(NetError::Marketplace(
+                "settlement_ref must not be empty".into(),
+            ));
+        }
+
+        let mut seen = BTreeMap::new();
+        let mut paid_indices = Vec::new();
+        let mut shares = Vec::with_capacity(participants.len());
+        for (index, participant) in participants.iter().enumerate() {
+            if participant.worker_id.trim().is_empty() {
+                return Err(NetError::Marketplace(
+                    "split participant worker_id must not be empty".into(),
+                ));
+            }
+            if seen.insert(participant.worker_id.as_str(), index).is_some() {
+                return Err(NetError::Marketplace(format!(
+                    "duplicate split participant `{}`",
+                    participant.worker_id
+                )));
+            }
+            if !participant.free_contribution && participant.weight > 0 {
+                paid_indices.push(index);
+            }
+            shares.push(SplitShare {
+                worker_id: participant.worker_id.clone(),
+                weight: if participant.free_contribution {
+                    0
+                } else {
+                    participant.weight
+                },
+                free_contribution: participant.free_contribution,
+                payout_msats: 0,
+                zap_tip_msats: 0,
+            });
+        }
+        if actual_cost_msats > 0 && paid_indices.is_empty() {
+            return Err(NetError::Marketplace(format!(
+                "cannot distribute {actual_cost_msats} msats for job `{job_id}` without a weighted paid participant"
+            )));
+        }
+
+        let total_weight: u128 = paid_indices
+            .iter()
+            .map(|index| u128::from(participants[*index].weight))
+            .sum();
+        if total_weight > 0 {
+            let mut allocated: u64 = 0;
+            let mut remainders: Vec<(usize, u128)> = Vec::with_capacity(paid_indices.len());
+            for index in &paid_indices {
+                let weight = u128::from(participants[*index].weight);
+                let numerator = u128::from(actual_cost_msats) * weight;
+                let base_128 = numerator.checked_div(total_weight).ok_or_else(|| {
+                    NetError::Marketplace("split allocation division overflow".into())
+                })?;
+                let base = u64::try_from(base_128).map_err(|_| {
+                    NetError::Marketplace("split allocation payout exceeds u64".into())
+                })?;
+                let remainder = numerator.checked_rem(total_weight).ok_or_else(|| {
+                    NetError::Marketplace("split allocation remainder overflow".into())
+                })?;
+                shares[*index].payout_msats = base;
+                allocated += base;
+                remainders.push((*index, remainder));
+            }
+            let leftover = actual_cost_msats - allocated;
+            remainders.sort_by(|a, b| {
+                b.1.cmp(&a.1).then_with(|| {
+                    participants[a.0]
+                        .worker_id
+                        .cmp(&participants[b.0].worker_id)
+                })
+            });
+            for slot in 0..leftover as usize {
+                let index = remainders[slot % remainders.len()].0;
+                shares[index].payout_msats += 1;
+            }
+        }
+
+        let mut zap_tips_msats: u64 = 0;
+        for (worker_id, tip_msats) in zap_tips {
+            if *tip_msats == 0 {
+                continue;
+            }
+            let index = *seen.get(worker_id.as_str()).ok_or_else(|| {
+                NetError::Marketplace(format!(
+                    "zap tip references unknown split participant `{worker_id}`"
+                ))
+            })?;
+            shares[index].zap_tip_msats = shares[index]
+                .zap_tip_msats
+                .checked_add(*tip_msats)
+                .ok_or_else(|| NetError::Marketplace("zap tip amount overflow".into()))?;
+            zap_tips_msats = zap_tips_msats
+                .checked_add(*tip_msats)
+                .ok_or_else(|| NetError::Marketplace("zap tip total overflow".into()))?;
+        }
+
+        let distributed_msats: u64 = shares
+            .iter()
+            .try_fold(0u64, |acc, share| acc.checked_add(share.payout_msats))
+            .ok_or_else(|| NetError::Marketplace("split payout total overflow".into()))?;
+        if distributed_msats != actual_cost_msats {
+            return Err(NetError::Marketplace(format!(
+                "split allocation invariant violated: distributed {distributed_msats} != actual cost {actual_cost_msats}"
+            )));
+        }
+        let refunded_msats = locked_msats - actual_cost_msats;
+        if distributed_msats
+            .checked_add(refunded_msats)
+            .is_none_or(|total| total != locked_msats)
+        {
+            return Err(NetError::Marketplace(
+                "split settlement does not balance to locked msats".into(),
+            ));
+        }
+
+        Ok(Self {
+            job_id: job_id.to_owned(),
+            rail,
+            locked_msats,
+            distributed_msats,
+            refunded_msats,
+            zap_tips_msats,
+            shares,
+            remainder_policy: SPLIT_REMAINDER_POLICY.to_owned(),
+            settlement_ref: settlement_ref.map(str::to_owned),
+            created_at_ms: now_ms,
+        })
+    }
+
+    /// Payout for one worker (`0` if not a participant).
+    #[must_use]
+    pub fn payout_for(&self, worker_id: &str) -> u64 {
+        self.shares
+            .iter()
+            .find(|share| share.worker_id == worker_id)
+            .map_or(0, |share| share.payout_msats)
+    }
 }
 
 impl EscrowLedger {
@@ -321,6 +570,99 @@ impl EscrowLedger {
             refunded.push(self.refund_escrow(&job_id, "timeout", now_ms)?);
         }
         Ok(refunded)
+    }
+}
+
+impl EscrowLedger {
+    /// Settle a held escrow across multiple recipients with exact millisatoshi balancing.
+    ///
+    /// `actual_cost_msats` is allocated proportionally across `participants`; the
+    /// remainder of the locked escrow is refunded to the requester. Optional Zap
+    /// tips are recorded on shares but funded outside the escrow lock.
+    pub fn settle_split(
+        &mut self,
+        job_id: &str,
+        actual_cost_msats: u64,
+        participants: &[SplitParticipant],
+        zap_tips: &BTreeMap<String, u64>,
+        settlement_ref: &str,
+        now_ms: u64,
+    ) -> NetResult<SplitSettlement> {
+        let snapshot = self
+            .entries
+            .get(job_id)
+            .cloned()
+            .ok_or_else(|| NetError::Marketplace(format!("unknown escrow job `{job_id}`")))?;
+        if snapshot.state != EscrowState::Held {
+            return Err(NetError::Marketplace(format!(
+                "escrow for job `{job_id}` is not held (state: {:?})",
+                snapshot.state
+            )));
+        }
+        let plan = SplitSettlement::allocate(
+            job_id,
+            snapshot.rail.clone(),
+            snapshot.locked_msats,
+            actual_cost_msats,
+            participants,
+            zap_tips,
+            Some(settlement_ref),
+            now_ms,
+        )?;
+
+        let requester_key = (snapshot.requester_id.clone(), snapshot.rail.clone());
+        {
+            let balance = self.balances.entry(requester_key).or_default();
+            balance.available_msats = balance
+                .available_msats
+                .checked_add(plan.refunded_msats)
+                .ok_or_else(|| {
+                    NetError::Marketplace("requester available balance overflow".into())
+                })?;
+            balance.locked_msats = balance
+                .locked_msats
+                .checked_sub(snapshot.locked_msats)
+                .ok_or_else(|| {
+                    NetError::Marketplace("requester locked balance underflow".into())
+                })?;
+        }
+        for share in &plan.shares {
+            if share.payout_msats == 0 {
+                continue;
+            }
+            let key = (share.worker_id.clone(), snapshot.rail.clone());
+            let balance = self.balances.entry(key).or_default();
+            balance.available_msats = balance
+                .available_msats
+                .checked_add(share.payout_msats)
+                .ok_or_else(|| NetError::Marketplace("worker available balance overflow".into()))?;
+        }
+
+        let entry = self
+            .entries
+            .get_mut(job_id)
+            .ok_or_else(|| NetError::Marketplace(format!("unknown escrow job `{job_id}`")))?;
+        entry.state = EscrowState::Released;
+        entry.settled_msats = plan.distributed_msats;
+        entry.settlement_ref = Some(settlement_ref.to_owned());
+        entry.updated_at_ms = now_ms;
+        self.split_settlements.push(plan.clone());
+        Ok(plan)
+    }
+
+    /// Split settlement records in completion order.
+    #[must_use]
+    pub fn split_settlements(&self) -> &[SplitSettlement] {
+        &self.split_settlements
+    }
+
+    /// Most recent split settlement for `job_id`.
+    #[must_use]
+    pub fn split_settlement(&self, job_id: &str) -> Option<&SplitSettlement> {
+        self.split_settlements
+            .iter()
+            .rev()
+            .find(|settlement| settlement.job_id == job_id)
     }
 }
 
@@ -803,5 +1145,203 @@ mod tests {
                     .is_err()
             );
         }
+    }
+    #[test]
+    fn split_settlement_balances_exactly_with_free_contributor_and_zap_tips() {
+        let mut ledger = EscrowLedger::new();
+        ledger.deposit("alice", &rail(), 10_000).unwrap();
+        ledger
+            .open_escrow("job-split", "alice", "worker-a", rail(), 1_000, 100)
+            .unwrap();
+        let participants = vec![
+            SplitParticipant::paid("worker-a", 1),
+            SplitParticipant::paid("worker-b", 1),
+            SplitParticipant::paid("worker-c", 1),
+            SplitParticipant::free("worker-free"),
+        ];
+        let mut tips = BTreeMap::new();
+        tips.insert("worker-free".to_owned(), 25);
+        tips.insert("worker-a".to_owned(), 0);
+        let settlement = ledger
+            .settle_split("job-split", 1_000, &participants, &tips, "split-ref-1", 200)
+            .unwrap();
+        assert_eq!(settlement.distributed_msats, 1_000);
+        assert_eq!(settlement.refunded_msats, 0);
+        assert_eq!(settlement.zap_tips_msats, 25);
+        assert_eq!(
+            settlement
+                .shares
+                .iter()
+                .map(|share| share.payout_msats)
+                .sum::<u64>(),
+            1_000
+        );
+        // Equal remainders break deterministically by worker_id ascending.
+        assert_eq!(settlement.payout_for("worker-a"), 334);
+        assert_eq!(settlement.payout_for("worker-b"), 333);
+        assert_eq!(settlement.payout_for("worker-c"), 333);
+        assert_eq!(settlement.payout_for("worker-free"), 0);
+        let free_share = settlement
+            .shares
+            .iter()
+            .find(|share| share.worker_id == "worker-free")
+            .unwrap();
+        assert!(free_share.free_contribution);
+        assert_eq!(free_share.zap_tip_msats, 25);
+        assert_eq!(settlement.remainder_policy, SPLIT_REMAINDER_POLICY);
+        assert_eq!(
+            settlement.distributed_msats + settlement.refunded_msats,
+            settlement.locked_msats
+        );
+
+        assert_eq!(ledger.available_msats("alice", &rail()), 9_000);
+        assert_eq!(ledger.locked_msats("alice", &rail()), 0);
+        assert_eq!(ledger.available_msats("worker-a", &rail()), 334);
+        assert_eq!(ledger.available_msats("worker-b", &rail()), 333);
+        assert_eq!(ledger.available_msats("worker-c", &rail()), 333);
+        assert_eq!(ledger.available_msats("worker-free", &rail()), 0);
+        assert_eq!(
+            ledger.entry("job-split").unwrap().state,
+            EscrowState::Released
+        );
+        assert_eq!(ledger.entry("job-split").unwrap().settled_msats, 1_000);
+        assert_eq!(ledger.split_settlements().len(), 1);
+        assert_eq!(
+            ledger
+                .split_settlement("job-split")
+                .unwrap()
+                .settlement_ref
+                .as_deref(),
+            Some("split-ref-1")
+        );
+        // Re-settling a released escrow must fail.
+        assert!(
+            ledger
+                .settle_split("job-split", 1_000, &participants, &tips, "again", 300)
+                .is_err()
+        );
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn split_settlement_partial_cost_refunds_and_validates() {
+        let mut ledger = EscrowLedger::new();
+        ledger.deposit("alice", &rail(), 5_000).unwrap();
+        ledger
+            .open_escrow("job-partial", "alice", "worker-a", rail(), 1_000, 100)
+            .unwrap();
+        let participants = vec![
+            SplitParticipant::paid("worker-a", 2),
+            SplitParticipant::paid("worker-b", 1),
+            SplitParticipant::free("worker-free"),
+        ];
+        let settlement = ledger
+            .settle_split(
+                "job-partial",
+                777,
+                &participants,
+                &BTreeMap::new(),
+                "partial-ref",
+                200,
+            )
+            .unwrap();
+        assert_eq!(settlement.distributed_msats, 777);
+        assert_eq!(settlement.refunded_msats, 223);
+        assert_eq!(settlement.payout_for("worker-a"), 518);
+        assert_eq!(settlement.payout_for("worker-b"), 259);
+        assert_eq!(settlement.payout_for("worker-free"), 0);
+        assert_eq!(ledger.available_msats("alice", &rail()), 4_223);
+        assert_eq!(ledger.available_msats("worker-a", &rail()), 518);
+        assert_eq!(ledger.available_msats("worker-b", &rail()), 259);
+
+        // Pure allocation validation.
+        let all_free = vec![SplitParticipant::free("worker-free")];
+        assert!(
+            SplitSettlement::allocate(
+                "job-zero",
+                rail(),
+                500,
+                100,
+                &all_free,
+                &BTreeMap::new(),
+                Some("ref"),
+                0
+            )
+            .is_err()
+        );
+        // Zero-cost job with free contributors refunds everything.
+        let zero = SplitSettlement::allocate(
+            "job-zero",
+            rail(),
+            500,
+            0,
+            &all_free,
+            &BTreeMap::new(),
+            Some("ref"),
+            0,
+        )
+        .unwrap();
+        assert_eq!(zero.distributed_msats, 0);
+        assert_eq!(zero.refunded_msats, 500);
+        assert_eq!(zero.payout_for("worker-free"), 0);
+
+        let duplicate = vec![
+            SplitParticipant::paid("worker-a", 1),
+            SplitParticipant::paid("worker-a", 2),
+        ];
+        assert!(
+            SplitSettlement::allocate(
+                "job-dup",
+                rail(),
+                100,
+                100,
+                &duplicate,
+                &BTreeMap::new(),
+                Some("ref"),
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            SplitSettlement::allocate(
+                "job-over",
+                rail(),
+                100,
+                101,
+                &participants,
+                &BTreeMap::new(),
+                Some("ref"),
+                0
+            )
+            .is_err()
+        );
+        let mut bad_tips = BTreeMap::new();
+        bad_tips.insert("ghost".to_owned(), 10);
+        assert!(
+            SplitSettlement::allocate(
+                "job-tip",
+                rail(),
+                100,
+                100,
+                &participants,
+                &bad_tips,
+                Some("ref"),
+                0
+            )
+            .is_err()
+        );
+        assert!(
+            SplitSettlement::allocate(
+                "job-empty-ref",
+                rail(),
+                100,
+                100,
+                &participants,
+                &BTreeMap::new(),
+                Some("  "),
+                0
+            )
+            .is_err()
+        );
     }
 }

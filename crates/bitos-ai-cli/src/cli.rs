@@ -8,9 +8,18 @@ use std::path::PathBuf;
 use bitos_ai_net::p2p::tensor_wire::ActivationCodec;
 use clap::{Args, Parser, Subcommand, ValueEnum};
 
+#[allow(unused_imports)]
+use crate::build_info;
+
 /// BitOS Intelligence — Open Intelligence Infrastructure (Native Rust + Nostr + QUIC P2P).
 #[derive(Debug, Parser)]
-#[command(name = "bitos-ai", version, about, propagate_version = true)]
+#[command(
+    name = "bitos-ai",
+    version = build_info::VERSION,
+    long_version = build_info::LONG_VERSION,
+    about,
+    propagate_version = true
+)]
 pub struct Cli {
     /// Path to TOML configuration file.
     #[arg(
@@ -99,6 +108,25 @@ pub enum Commands {
         #[command(subcommand)]
         action: P2pAction,
     },
+    /// Generate shell completion scripts (bash, zsh, fish, powershell).
+    Completion(CompletionArgs),
+}
+
+/// Arguments for `bitos-ai completion`.
+#[derive(Debug, Args)]
+pub struct CompletionArgs {
+    /// Target shell for the completion script.
+    #[arg(value_enum)]
+    pub shell: CompletionShellArg,
+}
+
+/// Supported shells for `bitos-ai completion`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CompletionShellArg {
+    Bash,
+    Zsh,
+    Fish,
+    Powershell,
 }
 
 /// Arguments for `bitos-ai info`.
@@ -169,6 +197,16 @@ pub struct DoctorArgs {
     /// Apply safe fixes (create dirs, chmod, clean stale locks/runtime/temp files).
     #[arg(long)]
     pub fix: bool,
+    /// Write a redacted `.tar.gz` diagnostics support bundle (optional path; defaults to
+    /// `bitos-ai-support-bundle.tar.gz` in the current directory).
+    #[arg(
+        long,
+        value_name = "PATH",
+        num_args = 0..=1,
+        default_missing_value = "bitos-ai-support-bundle.tar.gz",
+        help = "Write a redacted .tar.gz diagnostics support bundle (optional PATH)"
+    )]
+    pub bundle: Option<PathBuf>,
 }
 
 /// Arguments for `bitos-ai ps`.
@@ -632,6 +670,13 @@ impl ActivationCodecArg {
     }
 }
 
+/// Distributed training mode selector for `bitos-ai train --distributed <mode>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DistributedModeArg {
+    /// Synchronized DiLoCo training across QUIC peers.
+    Diloco,
+}
+
 #[derive(Debug, Args)]
 pub struct TrainArgs {
     #[arg(long, env = "BITOS_AI_TRAIN_STAGE", value_enum, default_value_t = TrainStageArg::Pretrain)]
@@ -664,6 +709,39 @@ pub struct TrainArgs {
         default_value_t = ActivationCodecArg::F16
     )]
     pub diloco_codec: ActivationCodecArg,
+    /// Distributed training mode (`diloco` synchronizes pseudo-gradients across `--peers` over QUIC).
+    #[arg(long, env = "BITOS_AI_DISTRIBUTED", value_enum)]
+    pub distributed: Option<DistributedModeArg>,
+    /// Number of local steps between distributed DiLoCo synchronization rounds.
+    #[arg(long, env = "BITOS_AI_SYNC_EVERY")]
+    pub sync_every: Option<usize>,
+    /// Comma-separated peer tickets (`bitos-p2p://<node_id>?direct=<addr>&relay=`) for distributed training.
+    #[arg(long, env = "BITOS_AI_PEERS", value_delimiter = ',')]
+    pub peers: Vec<String>,
+    /// Local node identifier advertised to peers.
+    #[arg(long, env = "BITOS_AI_NODE_ID")]
+    pub node_id: Option<String>,
+    /// Data shard index for disjoint multi-worker training (`0..num_shards`).
+    #[arg(long, env = "BITOS_AI_SHARD_INDEX", default_value_t = 0)]
+    pub shard_index: usize,
+    /// Total number of contiguous data shards to split the token stream into.
+    #[arg(long, env = "BITOS_AI_NUM_SHARDS", default_value_t = 1)]
+    pub num_shards: usize,
+    /// UDP bind address for the distributed-training QUIC listener (default `127.0.0.1:0`).
+    #[arg(long, env = "BITOS_AI_P2P_BIND")]
+    pub p2p_bind: Option<String>,
+    /// Certificate chain file(s), DER or PEM, for distributed-training QUIC identity.
+    #[arg(long, env = "BITOS_AI_P2P_CERT", value_delimiter = ',')]
+    pub p2p_cert: Vec<PathBuf>,
+    /// PKCS#8 private key file matching `--p2p-cert`.
+    #[arg(long, env = "BITOS_AI_P2P_KEY")]
+    pub p2p_key: Option<PathBuf>,
+    /// Trusted root CA certificate file(s), DER or PEM, for distributed-training peers.
+    #[arg(long, env = "BITOS_AI_P2P_CA", value_delimiter = ',')]
+    pub p2p_ca: Vec<PathBuf>,
+    /// Expected TLS server name (SNI) for peer QUIC certificates.
+    #[arg(long, env = "BITOS_AI_P2P_SERVER_NAME", default_value = "localhost")]
+    pub p2p_server_name: String,
     #[arg(long, env = "BITOS_AI_MAX_STEPS", default_value_t = 100)]
     pub max_steps: usize,
     #[arg(long, env = "BITOS_AI_LR", default_value_t = 3e-4)]
@@ -797,6 +875,7 @@ pub struct ChatArgs {
 }
 
 #[derive(Debug, Args)]
+#[allow(clippy::struct_excessive_bools)]
 pub struct ServeArgs {
     #[arg(long, env = "BITOS_AI_HTTP_BIND", default_value = "127.0.0.1:8080")]
     pub bind: String,
@@ -805,9 +884,48 @@ pub struct ServeArgs {
     /// Optional tokenizer JSON (`bitos-bpe-v1` or HuggingFace `tokenizer.json`).
     #[arg(long, env = "BITOS_AI_TOKENIZER")]
     pub tokenizer: Option<PathBuf>,
+    /// Comma-separated remote pipeline stage tickets (`bitos-p2p://<node>?direct=<addr>&layers=<start>-<end>`).
+    /// Enables distributed pipeline inference with layer 0..start executed locally.
+    #[arg(long, env = "BITOS_AI_CLUSTER_PEERS", value_delimiter = ',')]
+    pub cluster_peers: Vec<String>,
+    /// UDP bind address for the QUIC P2P listener used by `--cluster-peers` (default `127.0.0.1:0`).
+    #[arg(long, env = "BITOS_AI_P2P_BIND")]
+    pub p2p_bind: Option<String>,
+    /// Certificate chain file(s), DER or PEM, for `--cluster-peers` QUIC identity.
+    #[arg(long, env = "BITOS_AI_P2P_CERT", value_delimiter = ',')]
+    pub p2p_cert: Vec<PathBuf>,
+    /// PKCS#8 private key file matching `--p2p-cert` for `--cluster-peers`.
+    #[arg(long, env = "BITOS_AI_P2P_KEY")]
+    pub p2p_key: Option<PathBuf>,
+    /// Trusted root CA certificate file(s), DER or PEM, for `--cluster-peers`.
+    #[arg(long, env = "BITOS_AI_P2P_CA", value_delimiter = ',')]
+    pub p2p_ca: Vec<PathBuf>,
+    /// Expected TLS server name (SNI) for peer QUIC certificates.
+    #[arg(long, env = "BITOS_AI_P2P_SERVER_NAME", default_value = "localhost")]
+    pub p2p_server_name: String,
     /// Comma-separated Bearer API keys (empty/omitted disables Bearer auth).
+    /// Supports legacy `secret` keys and scoped `name:scope1+scope2:secret` keys
+    /// (scopes: `chat`, `models`, `marketplace`, `metrics`, `admin`, or `*`).
     #[arg(long, env = "BITOS_AI_API_KEY")]
     pub api_key: Option<String>,
+    /// Comma-separated admin Bearer API keys granting `/v1/admin/*` access (never printed).
+    #[arg(long, env = "BITOS_AI_ADMIN_KEY")]
+    pub admin_key: Option<String>,
+    /// Comma-separated CORS origins allowed to call the API (empty disables CORS; exact origin or `*`).
+    #[arg(long, env = "BITOS_AI_CORS_ALLOW_ORIGINS", value_delimiter = ',')]
+    pub cors_allow_origins: Vec<String>,
+    /// Additional CORS origins allowed for the web dashboard (merged with `--cors-allow-origins`).
+    #[arg(long, env = "BITOS_AI_DASHBOARD_ORIGINS", value_delimiter = ',')]
+    pub dashboard_origins: Vec<String>,
+    /// Also allow the local dashboard dev origin `http://localhost:5173` via CORS.
+    #[arg(long, env = "BITOS_AI_DASHBOARD_DEV_CORS", default_value_t = false)]
+    pub dashboard_dev_cors: bool,
+    /// Maximum requests waiting for a concurrency slot when saturated (0 disables queueing).
+    #[arg(long, env = "BITOS_AI_MAX_QUEUE")]
+    pub max_queue: Option<usize>,
+    /// Seconds a queued request waits before returning `503 Service Unavailable` (default 30).
+    #[arg(long, env = "BITOS_AI_QUEUE_TIMEOUT_SECS")]
+    pub queue_timeout_secs: Option<u64>,
     #[arg(long, env = "BITOS_AI_NIP98_AUTH", default_value_t = false)]
     pub nip98_auth: bool,
     /// Optional per-client rate limit in requests per minute (omit to disable).
@@ -848,6 +966,22 @@ pub struct ServeArgs {
     /// Expose Prometheus metrics at `GET /metrics` (subject to auth when auth is enabled).
     #[arg(long, env = "BITOS_AI_ENABLE_METRICS", default_value_t = false)]
     pub enable_metrics: bool,
+    /// Maximum number of models kept loaded concurrently (LRU eviction; default 1).
+    #[arg(long, env = "BITOS_AI_MAX_LOADED_MODELS")]
+    pub max_loaded_models: Option<usize>,
+    /// Seconds a loaded model may stay idle before unloading (0 disables keep-alive expiry).
+    #[arg(
+        long = "keep-alive",
+        alias = "keep-alive-secs",
+        env = "BITOS_AI_KEEP_ALIVE_SECS"
+    )]
+    pub keep_alive_secs: Option<u64>,
+    /// Optional `.btla` LoRA adapter merged into the initial model at startup.
+    #[arg(long, env = "BITOS_AI_LORA_ADAPTER")]
+    pub lora_adapter: Option<PathBuf>,
+    /// Optional delay in milliseconds before reporting `/health/ready` as ready after binding.
+    #[arg(long, env = "BITOS_AI_READY_DELAY_MS", default_value_t = 0)]
+    pub ready_delay_ms: u64,
 }
 
 #[derive(Debug, Args)]
@@ -1275,8 +1409,39 @@ pub struct HubVerifyArgs {
 pub struct WorkerArgs {
     #[arg(long, env = "BITOS_AI_WORKER_ROLE", default_value = "auto")]
     pub role: String,
+    /// Layer assignment: `auto`, a count, or a half-open range `start..end` for `--role inference`.
     #[arg(long, env = "BITOS_AI_WORKER_LAYERS", default_value = "auto")]
     pub layers: String,
+    /// Model checkpoint used when serving a pipeline stage (`--role inference --layers start..end`).
+    #[arg(long, env = "BITOS_AI_MODEL")]
+    pub model: Option<PathBuf>,
+    /// Optional tokenizer JSON for model loading.
+    #[arg(long, env = "BITOS_AI_TOKENIZER")]
+    pub tokenizer: Option<PathBuf>,
+    /// Optional cluster node id override (`--role trainer` / pipeline tickets); defaults to the worker pubkey.
+    #[arg(long, env = "BITOS_AI_NODE_ID")]
+    pub node_id: Option<String>,
+    /// Training dataset path for `--role trainer` (omit for deterministic synthetic data).
+    #[arg(long, env = "BITOS_AI_TRAIN_DATA_DIR")]
+    pub train_data: Option<PathBuf>,
+    /// Peer tickets (`bitos-p2p://...`) for distributed DiLoCo in `--role trainer`.
+    #[arg(long, env = "BITOS_AI_PEERS", value_delimiter = ',')]
+    pub peers: Vec<String>,
+    /// Local steps between DiLoCo synchronization rounds for `--role trainer`.
+    #[arg(long, env = "BITOS_AI_SYNC_EVERY")]
+    pub sync_every: Option<usize>,
+    /// Data shard index for disjoint `--role trainer` training.
+    #[arg(long, env = "BITOS_AI_SHARD_INDEX", default_value_t = 0)]
+    pub shard_index: usize,
+    /// Total number of contiguous data shards for `--role trainer`.
+    #[arg(long, env = "BITOS_AI_NUM_SHARDS", default_value_t = 1)]
+    pub num_shards: usize,
+    /// Outer DiLoCo rounds for `--role trainer` (default 1).
+    #[arg(long, env = "BITOS_AI_TRAIN_ROUNDS", default_value_t = 1)]
+    pub train_rounds: usize,
+    /// Output `.safetensors` checkpoint for `--role trainer`.
+    #[arg(long, env = "BITOS_AI_TRAIN_OUTPUT")]
+    pub train_output: Option<PathBuf>,
     #[arg(long, env = "BITOS_AI_CLUSTER_NPUB")]
     pub cluster_npub: Option<String>,
     #[arg(long, env = "BITOS_AI_LAN_MDNS", default_value_t = true)]
@@ -1327,6 +1492,27 @@ pub struct WorkerArgs {
     /// Maximum reconnect backoff delay in milliseconds for relay connections.
     #[arg(long, env = "BITOS_AI_NOSTR_RECONNECT_MAX_MS")]
     pub reconnect_max_ms: Option<u64>,
+    /// IoT bridge device identifier (`--role bridge`).
+    #[arg(long, env = "BITOS_AI_BRIDGE_DEVICE_ID", default_value = "esp32-01")]
+    pub bridge_device_id: String,
+    /// IoT bridge sensor metric (`--role bridge`).
+    #[arg(long, env = "BITOS_AI_BRIDGE_METRIC", default_value = "temperature")]
+    pub bridge_metric: String,
+    /// IoT bridge sensor unit (`--role bridge`).
+    #[arg(long, env = "BITOS_AI_BRIDGE_UNIT", default_value = "celsius")]
+    pub bridge_unit: String,
+    /// IoT bridge settlement mode: `free`, `paid`, or `pool` (`--role bridge`).
+    #[arg(long, env = "BITOS_AI_BRIDGE_MODE", default_value = "free")]
+    pub bridge_mode: String,
+    /// IoT bridge per-request price in millisatoshis for paid mode (`--role bridge`).
+    #[arg(long, env = "BITOS_AI_BRIDGE_PRICE_MSATS", default_value_t = 0)]
+    pub bridge_price_msats: u64,
+    /// IoT bridge upstream transport: `simulated`, `serial`, `mqtt`, or `http` (`--role bridge`).
+    #[arg(long, env = "BITOS_AI_BRIDGE_TRANSPORT", default_value = "simulated")]
+    pub bridge_transport: String,
+    /// Serial device path, MQTT broker URL, or local HTTP sensor endpoint (`--role bridge`).
+    #[arg(long, env = "BITOS_AI_BRIDGE_ENDPOINT")]
+    pub bridge_endpoint: Option<String>,
 }
 
 #[derive(Debug, Args)]
@@ -1427,6 +1613,8 @@ pub enum MarketplaceAction {
         #[command(subcommand)]
         action: MarketplaceJobsAction,
     },
+    /// Settle an active escrow across multiple workers with exact msat balancing.
+    SplitSettle(MarketplaceSplitSettleArgs),
     /// Credit a requester's escrow balance on a Lightning or Cashu rail.
     Deposit(MarketplaceDepositArgs),
     /// Advance marketplace logical time and expire stale workers/escrows.
@@ -1517,6 +1705,29 @@ pub struct MarketplaceCancelArgs {
     /// Identifier of the active job.
     #[arg(long)]
     pub job_id: String,
+    /// Optional logical timestamp in milliseconds.
+    #[arg(long)]
+    pub now_ms: Option<u64>,
+}
+
+/// Arguments for `bitos-ai marketplace split-settle`.
+#[derive(Debug, Args)]
+pub struct MarketplaceSplitSettleArgs {
+    /// Identifier of the active escrowed job.
+    #[arg(long)]
+    pub job_id: String,
+    /// Actual total settlement cost in millisatoshis.
+    #[arg(long)]
+    pub cost_msats: u64,
+    /// Path to a JSON array of `SplitParticipant` objects (`worker_id`, `weight`, `free_contribution`).
+    #[arg(long, value_name = "PATH")]
+    pub participants: PathBuf,
+    /// Optional path to a JSON object mapping `worker_id` to Zap tip msats.
+    #[arg(long, value_name = "PATH")]
+    pub zap_tips: Option<PathBuf>,
+    /// Settlement proof reference.
+    #[arg(long)]
+    pub settlement_ref: String,
     /// Optional logical timestamp in milliseconds.
     #[arg(long)]
     pub now_ms: Option<u64>,
@@ -2848,5 +3059,42 @@ mod tests {
             Cli::try_parse_from(["bitos-ai", "blossom", "--max-upload-bytes", "nope"]).is_err(),
             "invalid --max-upload-bytes must be rejected"
         );
+    }
+
+    #[test]
+    fn parses_completion_shells_and_doctor_bundle_flag() {
+        for shell in ["bash", "zsh", "fish", "powershell"] {
+            let parsed =
+                Cli::try_parse_from(["bitos-ai", "completion", shell]).expect("completion shell");
+            let Commands::Completion(args) = parsed.command else {
+                panic!("expected completion subcommand");
+            };
+            assert!(matches!(
+                (shell, args.shell),
+                ("bash", CompletionShellArg::Bash)
+                    | ("zsh", CompletionShellArg::Zsh)
+                    | ("fish", CompletionShellArg::Fish)
+                    | ("powershell", CompletionShellArg::Powershell)
+            ));
+        }
+        assert!(Cli::try_parse_from(["bitos-ai", "completion", "nushell"]).is_err());
+
+        let default_bundle =
+            Cli::try_parse_from(["bitos-ai", "doctor", "--bundle"]).expect("doctor --bundle");
+        let Commands::Doctor(args) = default_bundle.command else {
+            panic!("expected doctor subcommand");
+        };
+        assert_eq!(
+            args.bundle,
+            Some(PathBuf::from("bitos-ai-support-bundle.tar.gz"))
+        );
+
+        let explicit_bundle =
+            Cli::try_parse_from(["bitos-ai", "doctor", "--bundle", "/tmp/diag.tar.gz"])
+                .expect("doctor --bundle PATH");
+        let Commands::Doctor(args) = explicit_bundle.command else {
+            panic!("expected doctor subcommand");
+        };
+        assert_eq!(args.bundle, Some(PathBuf::from("/tmp/diag.tar.gz")));
     }
 }

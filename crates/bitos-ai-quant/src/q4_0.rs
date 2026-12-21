@@ -7,12 +7,14 @@ use bitos_ai_core::dtype::{f16_bits_to_f32, f32_to_f16_bits};
 use bitos_ai_core::{Shape, Tensor, TensorStorage};
 
 use crate::error::{QuantError, QuantResult};
+use crate::mapped::{BlockStorage, MappedBlocks, SharedWeightBytes};
 
 /// Number of weights per `Q4_0` quantization block.
 pub const Q4_0_BLOCK_SIZE: usize = 32;
 
 /// Single `Q4_0` block (18 bytes for 32 weights).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct BlockQ4_0 {
     /// IEEE 754 `f16` bit representation of the block scale `max(|x|) / 7`.
     pub scale_f16: u16,
@@ -26,19 +28,28 @@ impl BlockQ4_0 {
     pub const BYTE_SIZE: usize = 2 + Q4_0_BLOCK_SIZE / 2;
 
     /// Quantize a 32-element `f32` slice into a 4-bit packed `BlockQ4_0`.
+    ///
+    /// Non-finite inputs are treated as `0.0`, and the scale is clamped to the
+    /// maximum finite `f16` value so dequantization always stays finite.
     #[must_use]
     pub fn quantize_block(vals: &[f32; Q4_0_BLOCK_SIZE]) -> Self {
+        const F16_MAX_FINITE: f32 = 65504.0;
         let mut amax = 0.0f32;
         for &v in vals {
-            amax = amax.max(v.abs());
+            let x = if v.is_finite() { v } else { 0.0 };
+            amax = amax.max(x.abs());
         }
-        let scale = amax / 7.0;
+        let scale = (amax / 7.0).min(F16_MAX_FINITE);
         let inv_scale = if scale > 0.0 { 1.0 / scale } else { 0.0 };
         let mut packed = [0u8; Q4_0_BLOCK_SIZE / 2];
 
         for (i, byte) in packed.iter_mut().enumerate() {
-            let q0 = ((vals[2 * i] * inv_scale).round().clamp(-8.0, 7.0) as i8 + 8) as u8;
-            let q1 = ((vals[2 * i + 1] * inv_scale).round().clamp(-8.0, 7.0) as i8 + 8) as u8;
+            let v0 = vals[2 * i];
+            let v1 = vals[2 * i + 1];
+            let x0 = if v0.is_finite() { v0 } else { 0.0 };
+            let x1 = if v1.is_finite() { v1 } else { 0.0 };
+            let q0 = ((x0 * inv_scale).round().clamp(-8.0, 7.0) as i8 + 8) as u8;
+            let q1 = ((x1 * inv_scale).round().clamp(-8.0, 7.0) as i8 + 8) as u8;
             *byte = (q0 & 0x0F) | ((q1 & 0x0F) << 4);
         }
 
@@ -48,10 +59,10 @@ impl BlockQ4_0 {
         }
     }
 
-    /// Dot product of this 4-bit packed block against a 32-element `f32` activation slice.
+    /// Dot product of this 4-bit packed block against a 32-element `f32` activation block.
     #[inline]
     #[must_use]
-    pub fn dot_f32(&self, act: &[f32]) -> f32 {
+    pub fn dot_f32(&self, act: &[f32; Q4_0_BLOCK_SIZE]) -> f32 {
         let scale = f16_bits_to_f32(self.scale_f16);
         let mut acc = 0.0f32;
         for (i, &byte) in self.packed.iter().enumerate() {
@@ -67,7 +78,7 @@ impl BlockQ4_0 {
 #[derive(Debug, Clone)]
 pub struct Q4_0Tensor {
     shape: Shape,
-    blocks: Vec<BlockQ4_0>,
+    blocks: BlockStorage<BlockQ4_0>,
 }
 
 impl Q4_0Tensor {
@@ -91,7 +102,7 @@ impl Q4_0Tensor {
 
         Ok(Self {
             shape: tensor.shape().clone(),
-            blocks,
+            blocks: BlockStorage::from_vec(blocks),
         })
     }
 
@@ -110,7 +121,7 @@ impl Q4_0Tensor {
     /// Borrow the underlying `Q4_0` block sequence.
     #[must_use]
     pub fn blocks(&self) -> &[BlockQ4_0] {
-        &self.blocks
+        self.blocks.as_slice()
     }
 
     /// Reconstruct a [`Q4_0Tensor`] from a validated shape and block sequence.
@@ -131,13 +142,50 @@ impl Q4_0Tensor {
                 shape.dims()
             )));
         }
-        Ok(Self { shape, blocks })
+        Ok(Self {
+            shape,
+            blocks: BlockStorage::from_vec(blocks),
+        })
+    }
+
+    /// Number of stored quantization blocks.
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Returns `true` when blocks are backed by zero-copy mapped memory.
+    #[must_use]
+    pub fn is_mapped(&self) -> bool {
+        self.blocks.is_mapped()
+    }
+
+    /// Construct from a validated shape and zero-copy mapped block backing.
+    pub fn from_mapped(
+        shape: Shape,
+        backing: SharedWeightBytes,
+        byte_offset: usize,
+    ) -> QuantResult<Self> {
+        let dims = shape.dims();
+        let last_dim = dims.last().copied().unwrap_or(0);
+        if last_dim == 0 || !last_dim.is_multiple_of(Q4_0_BLOCK_SIZE) {
+            return Err(QuantError::InvalidBlockAlignment {
+                len: last_dim,
+                block_size: Q4_0_BLOCK_SIZE,
+            });
+        }
+        let expected_blocks = shape.numel()? / Q4_0_BLOCK_SIZE;
+        let mapped = MappedBlocks::<BlockQ4_0>::new(backing, byte_offset, expected_blocks)?;
+        Ok(Self {
+            shape,
+            blocks: BlockStorage::Mapped(mapped),
+        })
     }
 
     /// Dequantize back to a CPU `F32` [`Tensor`].
     pub fn dequantize(&self) -> QuantResult<Tensor> {
         let mut out = Vec::with_capacity(self.blocks.len() * Q4_0_BLOCK_SIZE);
-        for block in &self.blocks {
+        for block in self.blocks.as_slice() {
             let scale = f16_bits_to_f32(block.scale_f16);
             for &byte in &block.packed {
                 let q0 = (i32::from(byte & 0x0F) - 8) as f32;
@@ -178,14 +226,18 @@ impl Q4_0Tensor {
         for r in 0..rows {
             let act_row = &act_data[r * k..(r + 1) * k];
             let out_row = &mut out[r * n..(r + 1) * n];
-            for col in 0..n {
-                let w_blocks = &self.blocks[col * blocks_per_row..(col + 1) * blocks_per_row];
+            for (col, out_cell) in out_row.iter_mut().enumerate() {
+                let w_blocks =
+                    &self.blocks.as_slice()[col * blocks_per_row..(col + 1) * blocks_per_row];
                 let mut sum = 0.0f32;
                 for (b_idx, block) in w_blocks.iter().enumerate() {
                     let a_slice = &act_row[b_idx * Q4_0_BLOCK_SIZE..(b_idx + 1) * Q4_0_BLOCK_SIZE];
-                    sum += block.dot_f32(a_slice);
+                    let a_block = <&[f32; Q4_0_BLOCK_SIZE]>::try_from(a_slice).map_err(|_| {
+                        QuantError::CorruptedBuffer("Q4_0 activation block length mismatch".into())
+                    })?;
+                    sum += block.dot_f32(a_block);
                 }
-                out_row[col] = sum;
+                *out_cell = sum;
             }
         }
 

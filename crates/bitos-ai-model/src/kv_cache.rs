@@ -51,7 +51,11 @@ impl LayerKvCache {
             return;
         }
         if new_seq_len == 0 {
-            self.clear();
+            // Keep the configured shape metadata so a later append cannot silently
+            // rebind the cache to a different batch/head/head_dim configuration.
+            self.seq_len = 0;
+            self.keys.clear();
+            self.values.clear();
             return;
         }
         let bh = self.batch_size * self.n_kv_heads;
@@ -88,6 +92,16 @@ impl LayerKvCache {
         let v_src = v_c.as_f32_slice()?;
 
         if self.seq_len == 0 {
+            if self.batch_size != 0
+                && (batch != self.batch_size
+                    || kv_heads != self.n_kv_heads
+                    || head_dim != self.head_dim)
+            {
+                return Err(ModelError::InvalidConfig(format!(
+                    "KV-Cache dimension mismatch after truncate: cached ({}, {}, *, {}), got ({batch}, {kv_heads}, {new_t}, {head_dim})",
+                    self.batch_size, self.n_kv_heads, self.head_dim
+                )));
+            }
             self.batch_size = batch;
             self.n_kv_heads = kv_heads;
             self.seq_len = new_t;
@@ -145,6 +159,9 @@ impl LayerKvCache {
 #[derive(Debug, Clone)]
 pub struct ModelKvCache {
     layers: Vec<LayerKvCache>,
+    /// Token history recorded by remote/distributed inference models that
+    /// recompute full-sequence activations instead of storing per-layer K/V.
+    history: Vec<usize>,
 }
 
 impl ModelKvCache {
@@ -153,6 +170,7 @@ impl ModelKvCache {
     pub fn new(n_layers: usize) -> Self {
         Self {
             layers: vec![LayerKvCache::new(); n_layers],
+            history: Vec::new(),
         }
     }
 
@@ -165,7 +183,21 @@ impl ModelKvCache {
     /// Current cached sequence length (from layer 0, or 0 if empty).
     #[must_use]
     pub fn seq_len(&self) -> usize {
-        self.layers.first().map_or(0, LayerKvCache::seq_len)
+        self.layers
+            .first()
+            .map_or(0, LayerKvCache::seq_len)
+            .max(self.history.len())
+    }
+
+    /// Record appended prompt/decode tokens for models that do not use per-layer K/V.
+    pub fn record_history(&mut self, tokens: &[usize]) {
+        self.history.extend_from_slice(tokens);
+    }
+
+    /// Token history recorded via [`Self::record_history`].
+    #[must_use]
+    pub fn history(&self) -> &[usize] {
+        &self.history
     }
 
     /// Mutably borrow the cache for `layer_idx`.
@@ -183,6 +215,7 @@ impl ModelKvCache {
         for layer in &mut self.layers {
             layer.clear();
         }
+        self.history.clear();
     }
 
     /// Truncate all layers to `new_seq_len` cached tokens (speculative rollback).
@@ -190,5 +223,6 @@ impl ModelKvCache {
         for layer in &mut self.layers {
             layer.truncate(new_seq_len);
         }
+        self.history.truncate(new_seq_len);
     }
 }

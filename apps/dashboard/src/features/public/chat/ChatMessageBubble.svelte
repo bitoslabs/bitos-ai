@@ -1,0 +1,209 @@
+<script lang="ts">
+  import {
+    Bot,
+    Check,
+    CircleExclamationPoint,
+    Clock,
+    Copy,
+    Lock,
+    User,
+    Zap,
+  } from "@lucide/svelte";
+  import Badge from "$components/Badge.svelte";
+  import Markdown from "$components/Markdown.svelte";
+  import type { ChatMessage } from "$lib/types";
+  import { cn, copyText, formatNumber, formatSats } from "$lib/utils";
+  import { ui } from "$state/ui.svelte";
+
+  let {
+    message,
+    streaming = false,
+  }: {
+    message: ChatMessage;
+    streaming?: boolean;
+  } = $props();
+
+  let copied = $state(false);
+  let timer: ReturnType<typeof setTimeout> | null = null;
+
+  const isUser = $derived(message.role === "user");
+  const meta = $derived(message.meta);
+  const isError = $derived(meta?.error === true);
+  const hasMeta = $derived(
+    Boolean(
+      meta &&
+        (meta.model ||
+          meta.latencyMs !== undefined ||
+          meta.tokens !== undefined ||
+          meta.costSats !== undefined ||
+          meta.e2ee ||
+          meta.error),
+    ),
+  );
+  const showCopy = $derived(message.content.trim().length > 0 && !streaming);
+  const tokensPerSecond = $derived.by(() => {
+    if (!meta?.tokens || !meta?.latencyMs || meta.latencyMs <= 0) return null;
+    return meta.tokens / (meta.latencyMs / 1000);
+  });
+
+  $effect(() => {
+    return () => {
+      if (timer) clearTimeout(timer);
+    };
+  });
+
+  async function copy(): Promise<void> {
+    const ok = await copyText(message.content);
+    if (!ok) {
+      ui.toast("Copy failed", { tone: "error", dedupeKey: "chat-copy" });
+      return;
+    }
+    copied = true;
+    ui.toast("Message copied", { tone: "success", dedupeKey: "chat-copy" });
+    if (timer) clearTimeout(timer);
+    timer = setTimeout(() => {
+      copied = false;
+    }, 1600);
+  }
+</script>
+
+<div class={cn("group flex w-full gap-2.5", isUser ? "justify-end" : "justify-start")}>
+  {#if !isUser}
+    <span
+      class={cn(
+        "mt-0.5 grid size-[30px] shrink-0 place-items-center rounded-[10px] border",
+        isError
+          ? "border-[var(--err-border)] bg-err-soft text-[var(--err)]"
+          : "border-line bg-[var(--brand-gradient)] text-accent",
+      )}
+      aria-hidden="true"
+    >
+      {#if isError}
+        <CircleExclamationPoint class="size-3.5" />
+      {:else}
+        <Bot class="size-3.5" />
+      {/if}
+    </span>
+  {/if}
+
+  <div class={cn("flex min-w-0 flex-col", isUser ? "max-w-[84%] items-end" : "max-w-[92%] flex-1 items-start")}>
+    {#if !isUser}
+      <div class="mb-1.5 flex flex-wrap items-center gap-2 text-[11px] text-muted">
+        <span class="text-[12px] font-semibold text-toned">BitOS Assistant</span>
+        {#if meta?.e2ee}
+          <span class="inline-flex items-center gap-1 font-mono text-[10px] text-accent">
+            <Lock class="size-2.5" />
+            kind: 6050 E2EE
+          </span>
+        {:else if meta?.model}
+          <span class="font-mono text-[9.5px] text-muted-2">via SSE</span>
+        {/if}
+        {#if streaming}
+          <span class="inline-flex items-center gap-1.5 text-[10px] text-accent">
+            <span class="pulse-dot inline-block size-1.5 rounded-full bg-accent"></span>
+            streaming
+          </span>
+        {/if}
+      </div>
+    {:else}
+      <div class="mb-1 flex items-center gap-1.5 pr-0.5 text-[10.5px] font-medium text-muted-2">
+        <span>You</span>
+        <User class="size-2.5" />
+      </div>
+    {/if}
+
+    <div
+      class={cn(
+        "text-[13.5px] leading-[1.62] overflow-wrap-anywhere",
+        isUser
+          ? "whitespace-pre-wrap break-words rounded-2xl rounded-tr-[5px] border border-[var(--accent-border)] bg-[linear-gradient(135deg,var(--accent-soft),var(--accent-2-soft))] px-3.5 py-2.5 text-fg"
+          : cn(
+              "w-full rounded-2xl rounded-tl-[5px] border px-3.5 py-3",
+              isError ? "border-[var(--err-border)] bg-err-soft" : "border-line bg-surface",
+            ),
+      )}
+    >
+      {#if isUser}
+        {message.content}
+      {:else if message.content}
+        <Markdown source={message.content} />
+        {#if streaming}
+          <span
+            class="ml-0.5 inline-block h-[15px] w-[7px] animate-pulse rounded-[1px] bg-accent align-[-2px]"
+            aria-hidden="true"
+          ></span>
+        {/if}
+      {:else if streaming}
+        <span class="inline-flex items-center gap-2 text-xs text-muted">
+          <span class="pulse-dot inline-block size-1.5 rounded-full bg-accent"></span>
+          Generating…
+        </span>
+      {/if}
+    </div>
+
+    {#if hasMeta || showCopy}
+      <div class="mt-1.5 flex flex-wrap items-center gap-x-2 gap-y-1 text-[10.5px] tabular text-muted-2">
+        {#if meta?.error}
+          <Badge tone="err">Stream error</Badge>
+        {/if}
+        {#if meta?.e2ee}
+          <Badge tone="accent">
+            <Lock class="size-3" />
+            NIP-44
+          </Badge>
+        {/if}
+        {#if meta?.model}
+          <Badge tone="muted" class="font-mono">{meta.model}</Badge>
+        {/if}
+        {#if meta?.costSats !== undefined}
+          <span
+            class={cn(
+              "inline-flex items-center gap-1 font-medium",
+              meta.costSats === 0 ? "text-[var(--ok)]" : "text-accent",
+            )}
+          >
+            <Zap class="size-3" />
+            {formatSats(meta.costSats * 1000)}
+            {meta.costSats === 0 ? "(local)" : "(escrow)"}
+          </span>
+        {/if}
+        {#if tokensPerSecond !== null}
+          <span>· {tokensPerSecond.toFixed(1)} tok/s</span>
+        {/if}
+        {#if meta?.latencyMs !== undefined}
+          <span class="inline-flex items-center gap-1">
+            · <Clock class="size-3" />
+            {formatNumber(meta.latencyMs)} ms
+          </span>
+        {/if}
+        {#if meta?.tokens !== undefined}
+          <span>· {formatNumber(meta.tokens)} tok</span>
+        {/if}
+        {#if showCopy}
+          <button
+            type="button"
+            class="btn btn-ghost btn-icon btn-sm !size-6 opacity-60 transition group-hover:opacity-100 focus-visible:opacity-100 max-sm:opacity-100"
+            aria-label="Copy message"
+            title="Copy message"
+            onclick={copy}
+          >
+            {#if copied}
+              <Check class="size-3 text-[var(--ok)]" />
+            {:else}
+              <Copy class="size-3" />
+            {/if}
+          </button>
+        {/if}
+      </div>
+    {/if}
+  </div>
+
+  {#if isUser}
+    <span
+      class="mt-0.5 hidden size-[30px] shrink-0 place-items-center rounded-[10px] border border-line bg-surface-2 text-muted sm:grid"
+      aria-hidden="true"
+    >
+      <User class="size-3.5" />
+    </span>
+  {/if}
+</div>

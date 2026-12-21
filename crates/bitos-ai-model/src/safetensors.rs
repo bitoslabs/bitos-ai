@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::fs::File;
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use bitos_ai_core::dtype::{bf16_bits_to_f32, f16_bits_to_f32};
 use bitos_ai_core::{DType, Shape, Tensor, TensorStorage, Var};
@@ -15,7 +16,7 @@ use serde_json::{Map, Value, json};
 
 use crate::ModelConfig;
 use crate::error::{ModelError, ModelResult};
-use crate::transformer::TransformerLM;
+use crate::transformer::{TransformerLM, TransformerLayerWeights};
 
 /// Safetensors `__metadata__` key storing the JSON-serialized [`ModelConfig`].
 pub const MODEL_CONFIG_METADATA_KEY: &str = "bitos.model_config";
@@ -78,6 +79,14 @@ pub fn save_safetensors(
                 }
                 b
             }
+            TensorStorage::MappedF32(mapped) => {
+                let v = mapped.as_f32_slice();
+                let mut b = Vec::with_capacity(v.len() * 4);
+                for &x in v {
+                    b.extend_from_slice(&x.to_le_bytes());
+                }
+                b
+            }
             TensorStorage::CpuF16(v) | TensorStorage::CpuBF16(v) => {
                 let mut b = Vec::with_capacity(v.len() * 2);
                 for &x in v {
@@ -107,9 +116,13 @@ pub fn save_safetensors(
         payload_chunks.push(bytes);
     }
 
-    let header_bytes = serde_json::to_vec(&Value::Object(header)).map_err(|err| {
+    let mut header_bytes = serde_json::to_vec(&Value::Object(header)).map_err(|err| {
         ModelError::UnsupportedFormat(format!("safetensors header JSON error: {err}"))
     })?;
+    // Pad with spaces (valid JSON whitespace) to 8 bytes so the payload starts
+    // 8-byte aligned, enabling zero-copy mapped F32 tensor views.
+    let padding = (8 - (header_bytes.len() % 8)) % 8;
+    header_bytes.resize(header_bytes.len() + padding, b' ');
 
     let file = File::create(path)?;
     let mut w = BufWriter::new(file);
@@ -122,9 +135,19 @@ pub fn save_safetensors(
     Ok(())
 }
 
+struct MmapBacking {
+    mmap: Mmap,
+}
+
+impl AsRef<[u8]> for MmapBacking {
+    fn as_ref(&self) -> &[u8] {
+        &self.mmap
+    }
+}
+
 /// Zero-copy memory-mapped `.safetensors` reader backed by `memmap2`.
 pub struct MmapSafetensors {
-    mmap: Mmap,
+    backing: Arc<MmapBacking>,
     data_base: usize,
     tensors: BTreeMap<String, SafetensorInfo>,
     metadata: BTreeMap<String, String>,
@@ -139,36 +162,46 @@ impl MmapSafetensors {
         // immutable for the lifetime of this `MmapSafetensors` handle.
         #[allow(unsafe_code)]
         let mmap = unsafe { Mmap::map(&file)? };
+        let mmap = Arc::new(MmapBacking { mmap });
 
-        if mmap.len() < 8 {
+        if mmap.mmap.len() < 8 {
             return Err(ModelError::UnsupportedFormat(
                 "safetensors file is shorter than 8-byte header length".into(),
             ));
         }
 
-        let header_len = u64::from_le_bytes([
-            mmap[0], mmap[1], mmap[2], mmap[3], mmap[4], mmap[5], mmap[6], mmap[7],
-        ]) as usize;
+        let header_len = usize::try_from(u64::from_le_bytes([
+            mmap.mmap[0],
+            mmap.mmap[1],
+            mmap.mmap[2],
+            mmap.mmap[3],
+            mmap.mmap[4],
+            mmap.mmap[5],
+            mmap.mmap[6],
+            mmap.mmap[7],
+        ]))
+        .map_err(|_| ModelError::UnsupportedFormat("safetensors header length overflow".into()))?;
         let data_base = 8usize.checked_add(header_len).ok_or_else(|| {
             ModelError::UnsupportedFormat("safetensors header length overflow".into())
         })?;
-        if data_base > mmap.len() {
+        if data_base > mmap.mmap.len() {
             return Err(ModelError::UnsupportedFormat(format!(
                 "safetensors header length {header_len} exceeds file size {}",
-                mmap.len()
+                mmap.mmap.len()
             )));
         }
 
-        let header_val: Value = serde_json::from_slice(&mmap[8..data_base]).map_err(|err| {
-            ModelError::UnsupportedFormat(format!("invalid safetensors JSON: {err}"))
-        })?;
+        let header_val: Value =
+            serde_json::from_slice(&mmap.mmap[8..data_base]).map_err(|err| {
+                ModelError::UnsupportedFormat(format!("invalid safetensors JSON: {err}"))
+            })?;
         let obj = header_val.as_object().ok_or_else(|| {
             ModelError::UnsupportedFormat("safetensors header must be a JSON object".into())
         })?;
 
         let mut metadata = BTreeMap::new();
         let mut tensors = BTreeMap::new();
-        let payload_len = mmap.len() - data_base;
+        let payload_len = mmap.mmap.len() - data_base;
 
         for (key, val) in obj {
             if key == "__metadata__" {
@@ -198,9 +231,12 @@ impl MmapSafetensors {
                 })?;
             let mut shape = Vec::with_capacity(shape_arr.len());
             for dim in shape_arr {
-                let d = dim.as_u64().ok_or_else(|| {
+                let raw_dim = dim.as_u64().ok_or_else(|| {
                     ModelError::UnsupportedFormat(format!("invalid shape dim for `{key}`"))
-                })? as usize;
+                })?;
+                let d = usize::try_from(raw_dim).map_err(|_| {
+                    ModelError::UnsupportedFormat(format!("shape dim overflow for `{key}`"))
+                })?;
                 shape.push(d);
             }
 
@@ -213,10 +249,16 @@ impl MmapSafetensors {
                 })?;
             let start = offsets[0].as_u64().ok_or_else(|| {
                 ModelError::UnsupportedFormat(format!("invalid start offset for `{key}`"))
-            })? as usize;
+            })?;
             let end = offsets[1].as_u64().ok_or_else(|| {
                 ModelError::UnsupportedFormat(format!("invalid end offset for `{key}`"))
-            })? as usize;
+            })?;
+            let start = usize::try_from(start).map_err(|_| {
+                ModelError::UnsupportedFormat(format!("start offset overflow for `{key}`"))
+            })?;
+            let end = usize::try_from(end).map_err(|_| {
+                ModelError::UnsupportedFormat(format!("end offset overflow for `{key}`"))
+            })?;
 
             if start > end || end > payload_len {
                 return Err(ModelError::UnsupportedFormat(format!(
@@ -224,7 +266,14 @@ impl MmapSafetensors {
                 )));
             }
 
-            let expected_bytes = Shape::new(shape.clone()).numel()? * dtype.size_in_bytes();
+            let expected_bytes = Shape::new(shape.clone())
+                .numel()?
+                .checked_mul(dtype.size_in_bytes())
+                .ok_or_else(|| {
+                    ModelError::UnsupportedFormat(format!(
+                        "tensor `{key}` byte length overflows usize"
+                    ))
+                })?;
             if end - start != expected_bytes {
                 return Err(ModelError::UnsupportedFormat(format!(
                     "tensor `{key}` byte length {} does not match shape*dtype ({expected_bytes})",
@@ -244,7 +293,7 @@ impl MmapSafetensors {
         }
 
         Ok(Self {
-            mmap,
+            backing: mmap,
             data_base,
             tensors,
             metadata,
@@ -263,6 +312,13 @@ impl MmapSafetensors {
         &self.tensors
     }
 
+    /// Address range `(start, end)` of the underlying memory map.
+    #[must_use]
+    pub fn mapped_range(&self) -> (usize, usize) {
+        let start = self.backing.mmap.as_ptr() as usize;
+        (start, start + self.backing.mmap.len())
+    }
+
     /// Zero-copy borrow of the raw little-endian bytes for tensor `name`.
     pub fn raw_bytes(&self, name: &str) -> ModelResult<&[u8]> {
         let info = self
@@ -271,7 +327,36 @@ impl MmapSafetensors {
             .ok_or_else(|| ModelError::MissingWeight {
                 name: name.to_owned(),
             })?;
-        Ok(&self.mmap[self.data_base + info.data_start..self.data_base + info.data_end])
+        Ok(&self.backing.mmap[self.data_base + info.data_start..self.data_base + info.data_end])
+    }
+
+    /// Load tensor `name` as a CPU `F32` [`Tensor`], reusing mapped memory zero-copy
+    /// for aligned little-endian `F32` data and falling back to an owned copy for
+    /// other dtypes or unaligned offsets.
+    pub fn load_tensor_zero_copy(&self, name: &str) -> ModelResult<Tensor> {
+        let info = self
+            .tensors
+            .get(name)
+            .ok_or_else(|| ModelError::MissingWeight {
+                name: name.to_owned(),
+            })?;
+        if info.dtype == DType::F32 && cfg!(target_endian = "little") {
+            let numel = Shape::new(info.shape.clone()).numel()?;
+            let byte_offset = self.data_base + info.data_start;
+            let aligned = (self.backing.mmap.as_ptr() as usize + byte_offset)
+                .is_multiple_of(std::mem::align_of::<f32>());
+            if aligned {
+                let backing: Arc<MmapBacking> = Arc::clone(&self.backing);
+                let bytes: Arc<dyn AsRef<[u8]> + Send + Sync> = backing;
+                if let Ok(storage) = TensorStorage::from_mapped_f32(bytes, byte_offset, numel) {
+                    return Ok(Tensor::from_storage(
+                        Shape::new(info.shape.clone()),
+                        storage,
+                    )?);
+                }
+            }
+        }
+        self.load_tensor_f32(name)
     }
 
     /// Load tensor `name` as a CPU `F32` [`Tensor`], automatically upcasting `F16`/`BF16` weights.
@@ -282,7 +367,8 @@ impl MmapSafetensors {
             .ok_or_else(|| ModelError::MissingWeight {
                 name: name.to_owned(),
             })?;
-        let raw = &self.mmap[self.data_base + info.data_start..self.data_base + info.data_end];
+        let raw =
+            &self.backing.mmap[self.data_base + info.data_start..self.data_base + info.data_end];
 
         let values: Vec<f32> = match info.dtype {
             DType::F32 => raw
@@ -323,6 +409,22 @@ fn load_checked(st: &MmapSafetensors, name: &str, expected_shape: &[usize]) -> M
         });
     }
     Ok(Var::param(tensor))
+}
+
+fn load_checked_inference(
+    st: &MmapSafetensors,
+    name: &str,
+    expected_shape: &[usize],
+) -> ModelResult<Var> {
+    let tensor = st.load_tensor_zero_copy(name)?;
+    if tensor.dims() != expected_shape {
+        return Err(ModelError::WeightShapeMismatch {
+            name: name.to_owned(),
+            expected: expected_shape.to_vec(),
+            actual: tensor.dims().to_vec(),
+        });
+    }
+    Ok(Var::constant(tensor))
 }
 
 /// Candidate attention head dimensions, ordered from largest to smallest.
@@ -558,6 +660,14 @@ pub fn load_safetensors_auto(path: &Path) -> ModelResult<(ModelConfig, Transform
     Ok((config, model))
 }
 
+/// Load a [`TransformerLM`] for inference using zero-copy mapped `F32` weights
+/// where possible, falling back to owned copies for other dtypes/unaligned files.
+pub fn load_safetensors_auto_inference(path: &Path) -> ModelResult<(ModelConfig, TransformerLM)> {
+    let config = read_model_config(path)?;
+    let model = TransformerLM::load_mmap_inference(&config, path)?;
+    Ok((config, model))
+}
+
 impl TransformerLM {
     /// Save all model weights to a HuggingFace-compatible `.safetensors` file.
     pub fn save_safetensors(
@@ -625,72 +735,91 @@ impl TransformerLM {
     /// (supports BitOS, Llama, Qwen2, and Gemma HuggingFace weight layouts).
     pub fn load_safetensors(config: &ModelConfig, path: &Path) -> ModelResult<Self> {
         let st = MmapSafetensors::open(path)?;
-        let mut model = Self::new(config.clone(), 0)?;
+        Self::load_from_store(config, |name, shape| load_checked(&st, name, shape))
+    }
 
+    /// Load an inference-only `TransformerLM` with zero-copy mapped `F32` weights.
+    ///
+    /// Weights are stored as constant (`requires_grad = false`) variables backed by
+    /// the memory map for aligned little-endian `F32` tensors, keeping weights in OS
+    /// page cache with no heap copy. `F16`/`BF16`/`I8` tensors and unaligned files
+    /// automatically fall back to owned `Vec<f32>` storage.
+    pub fn load_mmap_inference(config: &ModelConfig, path: &Path) -> ModelResult<Self> {
+        let st = MmapSafetensors::open(path)?;
+        Self::load_from_store(config, |name, shape| {
+            load_checked_inference(&st, name, shape)
+        })
+    }
+
+    fn load_from_store<F>(config: &ModelConfig, mut load: F) -> ModelResult<Self>
+    where
+        F: FnMut(&str, &[usize]) -> ModelResult<Var>,
+    {
+        config.validate()?;
         let head_dim = config.d_model / config.n_heads;
         let kv_dim = config.n_kv_heads * head_dim;
-
-        model.tok_embeddings.weight = load_checked(
-            &st,
+        let tok_embedding = load(
             "model.embed_tokens.weight",
             &[config.vocab_size, config.d_model],
         )?;
-
-        for (i, layer) in model.layers.iter_mut().enumerate() {
-            layer.attn_norm.weight = load_checked(
-                &st,
-                &format!("model.layers.{i}.input_layernorm.weight"),
-                &[config.d_model],
-            )?;
-            layer.attn.q_proj.weight = load_checked(
-                &st,
-                &format!("model.layers.{i}.self_attn.q_proj.weight"),
-                &[config.d_model, config.d_model],
-            )?;
-            layer.attn.k_proj.weight = load_checked(
-                &st,
-                &format!("model.layers.{i}.self_attn.k_proj.weight"),
-                &[kv_dim, config.d_model],
-            )?;
-            layer.attn.v_proj.weight = load_checked(
-                &st,
-                &format!("model.layers.{i}.self_attn.v_proj.weight"),
-                &[kv_dim, config.d_model],
-            )?;
-            layer.attn.o_proj.weight = load_checked(
-                &st,
-                &format!("model.layers.{i}.self_attn.o_proj.weight"),
-                &[config.d_model, config.d_model],
-            )?;
-            layer.ffn_norm.weight = load_checked(
-                &st,
-                &format!("model.layers.{i}.post_attention_layernorm.weight"),
-                &[config.d_model],
-            )?;
-            layer.ffn.gate_proj.weight = load_checked(
-                &st,
-                &format!("model.layers.{i}.mlp.gate_proj.weight"),
-                &[config.ffn_dim, config.d_model],
-            )?;
-            layer.ffn.up_proj.weight = load_checked(
-                &st,
-                &format!("model.layers.{i}.mlp.up_proj.weight"),
-                &[config.ffn_dim, config.d_model],
-            )?;
-            layer.ffn.down_proj.weight = load_checked(
-                &st,
-                &format!("model.layers.{i}.mlp.down_proj.weight"),
-                &[config.d_model, config.ffn_dim],
-            )?;
+        let mut layer_weights = Vec::with_capacity(config.n_layers);
+        for i in 0..config.n_layers {
+            let prefix = format!("model.layers.{i}");
+            layer_weights.push(TransformerLayerWeights {
+                attn_norm: load(
+                    &format!("{prefix}.input_layernorm.weight"),
+                    &[config.d_model],
+                )?,
+                q_proj: load(
+                    &format!("{prefix}.self_attn.q_proj.weight"),
+                    &[config.d_model, config.d_model],
+                )?,
+                k_proj: load(
+                    &format!("{prefix}.self_attn.k_proj.weight"),
+                    &[kv_dim, config.d_model],
+                )?,
+                v_proj: load(
+                    &format!("{prefix}.self_attn.v_proj.weight"),
+                    &[kv_dim, config.d_model],
+                )?,
+                o_proj: load(
+                    &format!("{prefix}.self_attn.o_proj.weight"),
+                    &[config.d_model, config.d_model],
+                )?,
+                ffn_norm: load(
+                    &format!("{prefix}.post_attention_layernorm.weight"),
+                    &[config.d_model],
+                )?,
+                gate_proj: load(
+                    &format!("{prefix}.mlp.gate_proj.weight"),
+                    &[config.ffn_dim, config.d_model],
+                )?,
+                up_proj: load(
+                    &format!("{prefix}.mlp.up_proj.weight"),
+                    &[config.ffn_dim, config.d_model],
+                )?,
+                down_proj: load(
+                    &format!("{prefix}.mlp.down_proj.weight"),
+                    &[config.d_model, config.ffn_dim],
+                )?,
+            });
         }
-
-        model.final_norm.weight = load_checked(&st, "model.norm.weight", &[config.d_model])?;
-        if let Some(head) = &mut model.lm_head {
-            head.weight =
-                load_checked(&st, "lm_head.weight", &[config.vocab_size, config.d_model])?;
-        }
-
-        Ok(model)
+        let final_norm_weight = load("model.norm.weight", &[config.d_model])?;
+        let lm_head_weight = if config.tie_embeddings {
+            None
+        } else {
+            Some(load(
+                "lm_head.weight",
+                &[config.vocab_size, config.d_model],
+            )?)
+        };
+        TransformerLM::from_weight_vars(
+            config.clone(),
+            tok_embedding,
+            layer_weights,
+            final_norm_weight,
+            lm_head_weight,
+        )
     }
 }
 
@@ -929,5 +1058,118 @@ mod tests {
 
         assert_eq!(loaded_f16.as_f32_slice().unwrap(), &[1.0; 8]);
         assert_eq!(bf16_loaded.as_f32_slice().unwrap(), &[1.0; 8]);
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn mmap_inference_is_zero_copy_bit_exact_and_falls_back_when_unaligned() {
+        let cfg = ModelConfig {
+            vocab_size: 32,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 32,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: false,
+        };
+        let model = TransformerLM::new(cfg.clone(), 17).unwrap();
+        let path = temp_path("zero_copy");
+        model.save_safetensors(&path, &BTreeMap::new()).unwrap();
+
+        // Saved F32 tensors are aligned and mapped zero-copy into the mmap range.
+        let st = MmapSafetensors::open(&path).unwrap();
+        let (map_start, map_end) = st.mapped_range();
+        let tensor = st
+            .load_tensor_zero_copy("model.embed_tokens.weight")
+            .unwrap();
+        assert!(tensor.storage().is_mapped());
+        let data_ptr = tensor.as_f32_slice().unwrap().as_ptr() as usize;
+        assert!(
+            data_ptr >= map_start && data_ptr < map_end,
+            "mapped tensor pointer {data_ptr:#x} must lie within mmap range {map_start:#x}..{map_end:#x}"
+        );
+        let expected_embedding = model
+            .tok_embeddings
+            .weight
+            .data()
+            .as_f32_slice()
+            .unwrap()
+            .to_vec();
+        assert_eq!(
+            tensor.as_f32_slice().unwrap(),
+            expected_embedding.as_slice()
+        );
+        drop(st);
+
+        let owned = TransformerLM::load_safetensors(&cfg, &path).unwrap();
+        let mapped = TransformerLM::load_mmap_inference(&cfg, &path).unwrap();
+        assert!(mapped.tok_embeddings.weight.data().storage().is_mapped());
+        assert!(
+            mapped.layers[0]
+                .attn
+                .q_proj
+                .weight
+                .data()
+                .storage()
+                .is_mapped()
+        );
+        assert!(!mapped.tok_embeddings.weight.requires_grad());
+        assert!(owned.tok_embeddings.weight.requires_grad());
+        assert!(!owned.tok_embeddings.weight.data().storage().is_mapped());
+
+        let tokens = [2usize, 7, 15, 21];
+        let a = owned.forward(&tokens, 1, tokens.len()).unwrap();
+        let b = mapped.forward(&tokens, 1, tokens.len()).unwrap();
+        assert_eq!(
+            a.data().as_f32_slice().unwrap(),
+            b.data().as_f32_slice().unwrap(),
+            "zero-copy mapped inference must be bit-exact with owned loading"
+        );
+
+        // Construct an intentionally unaligned file by adding one header pad byte.
+        let raw = std::fs::read(&path).unwrap();
+        let header_len = u64::from_le_bytes(raw[..8].try_into().unwrap()) as usize;
+        let header = &raw[8..8 + header_len];
+        let payload = &raw[8 + header_len..];
+        let mut unaligned = Vec::with_capacity(raw.len() + 1);
+        unaligned.extend_from_slice(&((header_len + 1) as u64).to_le_bytes());
+        unaligned.extend_from_slice(header);
+        unaligned.push(b' ');
+        unaligned.extend_from_slice(payload);
+        let unaligned_path = temp_path("zero_copy_unaligned");
+        std::fs::write(&unaligned_path, &unaligned).unwrap();
+        let st = MmapSafetensors::open(&unaligned_path).unwrap();
+        let fallback = st
+            .load_tensor_zero_copy("model.embed_tokens.weight")
+            .unwrap();
+        assert!(
+            !fallback.storage().is_mapped(),
+            "unaligned F32 payload must fall back to owned storage"
+        );
+        assert_eq!(
+            fallback.as_f32_slice().unwrap(),
+            expected_embedding.as_slice()
+        );
+        drop(st);
+        let unaligned_model = TransformerLM::load_mmap_inference(&cfg, &unaligned_path).unwrap();
+        assert!(
+            !unaligned_model
+                .tok_embeddings
+                .weight
+                .data()
+                .storage()
+                .is_mapped()
+        );
+        let c = unaligned_model.forward(&tokens, 1, tokens.len()).unwrap();
+        assert_eq!(
+            a.data().as_f32_slice().unwrap(),
+            c.data().as_f32_slice().unwrap()
+        );
+
+        let _ = std::fs::remove_file(&path);
+        let _ = std::fs::remove_file(&unaligned_path);
     }
 }

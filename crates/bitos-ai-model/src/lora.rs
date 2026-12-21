@@ -83,6 +83,8 @@ pub struct LoraLinear {
     pub lora_b: Var,
     scaling: f32,
     merged: bool,
+    /// Exact delta applied by [`Self::merge`], retained for lossless [`Self::unmerge`].
+    merged_delta: Option<Tensor>,
 }
 
 impl LoraLinear {
@@ -115,6 +117,7 @@ impl LoraLinear {
             lora_b,
             scaling: config.scaling(),
             merged: false,
+            merged_delta: None,
         })
     }
 
@@ -201,16 +204,19 @@ impl LoraLinear {
         let delta = self.adapter_delta()?;
         let merged_w = self.base_weight.data().add(&delta)?;
         self.base_weight = Var::constant(merged_w);
+        self.merged_delta = Some(delta);
         self.merged = true;
         Ok(())
     }
 
-    /// Subtract LoRA delta from `base_weight` to restore original frozen weights or swap adapters.
+    /// Subtract the exact applied LoRA delta from `base_weight` to restore original frozen weights.
     pub fn unmerge(&mut self) -> ModelResult<()> {
         if !self.merged {
             return Ok(());
         }
-        let delta = self.adapter_delta()?;
+        let delta = self.merged_delta.take().ok_or_else(|| {
+            ModelError::InvalidConfig("merged LoRA state is missing delta".into())
+        })?;
         let restored_w = self.base_weight.data().sub(&delta)?;
         self.base_weight = Var::constant(restored_w);
         self.merged = false;

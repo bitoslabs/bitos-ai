@@ -49,7 +49,21 @@ export interface ServerHealth {
 
 export type PaymentRail = "Lightning" | { Cashu: { mint_url: string } };
 
-export type WorkerStatus = "Available" | "Busy" | "Paused" | "Offline";
+export type WorkerStatus =
+  | "Available"
+  | "Busy"
+  | "Paused"
+  | "Offline"
+  | "Quarantined";
+
+export type ServiceMode = "paid" | "free" | "pool";
+
+export type PricingUnit = "per_1k_tokens" | "per_request" | "per_sec" | "free";
+
+export interface ServicePricing {
+  amount_msats: number;
+  unit: PricingUnit;
+}
 
 export type EscrowState = "Held" | "Released" | "Refunded";
 
@@ -80,6 +94,10 @@ export interface WorkerProfile {
   status: WorkerStatus;
   updated_at_ms: number;
   reliability_bps: number;
+  service_types?: string[];
+  mode?: ServiceMode;
+  pricing?: ServicePricing;
+  hardware_class?: string;
 }
 
 export interface MarketplaceJobRequest {
@@ -179,6 +197,246 @@ export interface MarketplaceTickRequest {
   now_ms?: number;
 }
 
+export interface SplitParticipant {
+  worker_id: string;
+  weight: number;
+  free_contribution?: boolean;
+}
+
+export interface SplitShare {
+  worker_id: string;
+  weight: number;
+  free_contribution: boolean;
+  payout_msats: number;
+  zap_tip_msats: number;
+}
+
+export interface SplitSettlement {
+  job_id: string;
+  rail: PaymentRail;
+  locked_msats: number;
+  distributed_msats: number;
+  refunded_msats: number;
+  zap_tips_msats: number;
+  shares: SplitShare[];
+  remainder_policy: string;
+  settlement_ref: string | null;
+  created_at_ms: number;
+}
+
+export interface SwarmProgress {
+  chunk_index: number;
+  chunk_verified: boolean;
+  verified_chunks: number;
+  total_chunks: number;
+  job_complete: boolean;
+}
+
+export interface NodeHardwareSummary {
+  cpu_arch: string;
+  cpu_model: string;
+  cores: number;
+  ram_mb: number;
+}
+
+export interface NodeLoadedModelStatus {
+  id: string;
+  adapter: string | null;
+  idle_secs: number;
+  age_secs: number;
+}
+
+export interface NodeModelsStatus {
+  default_model: string;
+  loaded_count: number;
+  max_loaded_models: number;
+  keep_alive_secs: number | null;
+  loaded: NodeLoadedModelStatus[];
+}
+
+export interface LruState {
+  policy: string;
+  enabled: boolean;
+  max_loaded_models: number;
+  keep_alive_secs: number | null;
+}
+
+export type WorkerIdleGuardState = "inactive" | "active" | "draining" | "paused";
+
+export interface WorkerRuntimeStats {
+  jobs_accepted: number;
+  jobs_completed: number;
+  jobs_failed: number;
+  jobs_rejected: number;
+  pauses: number;
+  resumes: number;
+}
+
+export interface WorkerGuardConfig {
+  idle_only: boolean;
+  max_cpu_percent: number;
+  max_ram_mb: number;
+  max_vram_mb: number;
+  max_temp_celsius: number;
+  pause_on_battery: boolean;
+  min_user_idle_secs: number;
+}
+
+export interface WorkerIdleGuardStatus {
+  available: boolean;
+  state: WorkerIdleGuardState;
+  accept_new_jobs: boolean;
+  in_flight_jobs: number;
+  stats: WorkerRuntimeStats;
+  config: WorkerGuardConfig | null;
+}
+
+export type RelayConnectionStatus = "connected" | "disconnected" | "backoff";
+
+export interface RelayStatusItem {
+  url: string;
+  status: RelayConnectionStatus;
+  attempt: number;
+  consecutive_failures: number;
+  last_error: string | null;
+}
+
+export interface RelaysStatus {
+  total: number;
+  connected: number;
+  items: RelayStatusItem[];
+}
+
+export interface NodeStatus {
+  status: string;
+  service: string;
+  version: string;
+  readiness: string;
+  hardware: NodeHardwareSummary;
+  models: NodeModelsStatus;
+  lru: LruState;
+  worker: WorkerIdleGuardStatus;
+  relays: RelaysStatus;
+  npub: string | null;
+}
+
+export interface PaymentsLedgerSummary {
+  escrow_count: number;
+  held_escrow_count: number;
+  released_escrow_count: number;
+  refunded_escrow_count: number;
+  total_locked_msats: number;
+  total_settled_msats: number;
+  total_held_msats: number;
+  total_refunded_msats: number;
+  settlement_count: number;
+  split_settlement_count: number;
+  split_distributed_msats: number;
+  split_refunded_msats: number;
+  split_zap_tips_msats: number;
+}
+
+export interface PaymentsLedger {
+  escrow_entries: EscrowEntry[];
+  settlements: SettlementRecord[];
+  split_settlements: SplitSettlement[];
+  summary: PaymentsLedgerSummary;
+}
+
+export type MarketplaceEventType =
+  | "worker_updated"
+  | "job_updated"
+  | "chunk_progress"
+  | "settlement_recorded"
+  | "relay_status";
+
+export interface WorkerUpdatedEvent {
+  type: "worker_updated";
+  action: string;
+  worker_id: string;
+  worker?: WorkerProfile;
+  timestamp_ms: number;
+}
+
+export interface JobUpdatedEvent {
+  type: "job_updated";
+  action: string;
+  job_id: string;
+  assignment?: JobAssignment;
+  escrow?: EscrowEntry;
+  swarm_job?: Record<string, unknown>;
+  timestamp_ms: number;
+}
+
+export interface ChunkProgressEvent {
+  type: "chunk_progress";
+  job_id: string;
+  chunk_index: number;
+  worker_id?: string;
+  chunk_verified: boolean;
+  verified_chunks: number;
+  total_chunks: number;
+  job_complete: boolean;
+  timestamp_ms: number;
+}
+
+export interface SettlementRecordedEvent {
+  type: "settlement_recorded";
+  record?: SettlementRecord;
+  split_settlement?: SplitSettlement;
+  timestamp_ms: number;
+}
+
+export interface RelayStatusEvent {
+  type: "relay_status";
+  relays: RelaysStatus;
+  timestamp_ms: number;
+}
+
+export type MarketplaceEvent =
+  | WorkerUpdatedEvent
+  | JobUpdatedEvent
+  | ChunkProgressEvent
+  | SettlementRecordedEvent
+  | RelayStatusEvent;
+
+export interface MarketplaceEventsOptions {
+  signal?: AbortSignal;
+  lastEventId?: string;
+  reconnect?: boolean;
+  reconnectDelayMs?: number;
+  maxReconnects?: number;
+}
+
+export interface AdminStatus {
+  status: string;
+  service: string;
+  version: string;
+  model: string;
+  loaded_models: number;
+  readiness: string;
+  metrics_enabled: boolean;
+}
+
+export interface LoadedModelStatus {
+  id: string;
+  adapter?: string | null;
+  idle_secs: number;
+  age_secs: number;
+}
+
+export interface ModelRuntimeStatus {
+  default_model: string;
+  max_loaded_models: number;
+  keep_alive_secs?: number | null;
+  loaded: LoadedModelStatus[];
+}
+
+export interface AdminModelRequest {
+  model: string;
+  lora_adapter?: string;
+}
+
 export class SdkError extends Error {
   status: number | undefined;
 
@@ -226,6 +484,147 @@ function encodePathId(value: string, label: string): string {
     throw new SdkError(`${label} must not be empty`);
   }
   return encodeURIComponent(value);
+}
+
+function requireNonEmptyString(value: string, label: string): string {
+  if (typeof value !== "string" || value.trim().length === 0) {
+    throw new SdkError(`${label} must not be empty`);
+  }
+  return value;
+}
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function parseModelRuntimeStatus(
+  data: Record<string, unknown>,
+  context: string,
+): ModelRuntimeStatus {
+  if (
+    typeof data.default_model !== "string" ||
+    typeof data.max_loaded_models !== "number" ||
+    !Array.isArray(data.loaded) ||
+    data.loaded.some(
+      (entry) => !isRecord(entry) || typeof entry.id !== "string",
+    )
+  ) {
+    throw new SdkError(`Malformed ${context} response`);
+  }
+  return data as unknown as ModelRuntimeStatus;
+}
+
+interface SseFrame {
+  event: string;
+  data: string;
+  id?: string;
+}
+
+class SseFrameParser {
+  private buffer = "";
+  private eventName: string | null = null;
+  private dataLines: string[] = [];
+  private lastEventId: string | undefined = undefined;
+
+  feed(text: string, final: boolean = false): SseFrame[] {
+    this.buffer += text;
+    const frames: SseFrame[] = [];
+    while (true) {
+      const newline = this.buffer.indexOf("\n");
+      if (newline === -1) {
+        break;
+      }
+      let line = this.buffer.slice(0, newline);
+      this.buffer = this.buffer.slice(newline + 1);
+      if (line.endsWith("\r")) {
+        line = line.slice(0, -1);
+      }
+      this.processLine(line, frames);
+    }
+    if (final && this.buffer.length > 0) {
+      let line = this.buffer;
+      this.buffer = "";
+      if (line.endsWith("\r")) {
+        line = line.slice(0, -1);
+      }
+      this.processLine(line, frames);
+      this.dispatch(frames);
+    }
+    return frames;
+  }
+
+  private processLine(line: string, frames: SseFrame[]): void {
+    if (line.length === 0) {
+      this.dispatch(frames);
+      return;
+    }
+    if (line.startsWith(":")) {
+      return;
+    }
+    const colon = line.indexOf(":");
+    const field = colon === -1 ? line : line.slice(0, colon);
+    let value = colon === -1 ? "" : line.slice(colon + 1);
+    if (value.startsWith(" ")) {
+      value = value.slice(1);
+    }
+    if (field === "event") {
+      this.eventName = value;
+    } else if (field === "data") {
+      this.dataLines.push(value);
+    } else if (field === "id") {
+      this.lastEventId = value.length > 0 ? value : undefined;
+    }
+  }
+
+  private dispatch(frames: SseFrame[]): void {
+    if (this.dataLines.length === 0) {
+      this.eventName = null;
+      return;
+    }
+    frames.push({
+      event: this.eventName ?? "message",
+      data: this.dataLines.join("\n"),
+      id: this.lastEventId,
+    });
+    this.eventName = null;
+    this.dataLines = [];
+  }
+}
+
+const MARKETPLACE_EVENT_TYPES = new Set<string>([
+  "worker_updated",
+  "job_updated",
+  "chunk_progress",
+  "settlement_recorded",
+  "relay_status",
+]);
+
+function parseMarketplaceEvent(frame: SseFrame): MarketplaceEvent | null {
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(frame.data);
+  } catch {
+    throw new SdkError("Malformed SSE chunk in marketplace events stream");
+  }
+  if (!isRecord(parsed)) {
+    throw new SdkError("Malformed SSE chunk in marketplace events stream");
+  }
+  const type = typeof parsed.type === "string" ? parsed.type : frame.event;
+  if (!MARKETPLACE_EVENT_TYPES.has(type)) {
+    return null;
+  }
+  if (typeof parsed.timestamp_ms !== "number") {
+    throw new SdkError("Malformed marketplace event: missing timestamp_ms");
+  }
+  const normalized = { ...parsed, type };
+  return normalized as unknown as MarketplaceEvent;
+}
+
+async function waitMs(delayMs: number): Promise<void> {
+  if (!(delayMs > 0)) {
+    return;
+  }
+  await new Promise<void>((resolve) => setTimeout(resolve, delayMs));
 }
 
 export class BitosClient {
@@ -582,6 +981,321 @@ export class BitosClient {
       response,
       "marketplace tick",
     )) as unknown as MarketplaceTick;
+  }
+
+  async nodeStatus(): Promise<NodeStatus> {
+    const response = await this.request("/v1/node/status", {
+      method: "GET",
+      headers: this.buildHeaders({ Accept: "application/json" }),
+    });
+    const data = await this.readJson(response, "node status");
+    if (
+      typeof data.status !== "string" ||
+      typeof data.service !== "string" ||
+      typeof data.version !== "string" ||
+      typeof data.readiness !== "string" ||
+      !isRecord(data.hardware) ||
+      typeof data.hardware.cpu_arch !== "string" ||
+      typeof data.hardware.cpu_model !== "string" ||
+      typeof data.hardware.cores !== "number" ||
+      typeof data.hardware.ram_mb !== "number" ||
+      !isRecord(data.models) ||
+      typeof data.models.default_model !== "string" ||
+      typeof data.models.loaded_count !== "number" ||
+      !Array.isArray(data.models.loaded) ||
+      !isRecord(data.lru) ||
+      typeof data.lru.policy !== "string" ||
+      !isRecord(data.worker) ||
+      typeof data.worker.available !== "boolean" ||
+      !isRecord(data.worker.stats) ||
+      !isRecord(data.relays) ||
+      typeof data.relays.total !== "number" ||
+      typeof data.relays.connected !== "number" ||
+      !Array.isArray(data.relays.items) ||
+      !(
+        data.npub === undefined ||
+        data.npub === null ||
+        typeof data.npub === "string"
+      )
+    ) {
+      throw new SdkError("Malformed node status response");
+    }
+    return data as unknown as NodeStatus;
+  }
+
+  async paymentsLedger(): Promise<PaymentsLedger> {
+    const response = await this.request("/v1/payments/ledger", {
+      method: "GET",
+      headers: this.buildHeaders({ Accept: "application/json" }),
+    });
+    const data = await this.readJson(response, "payments ledger");
+    if (
+      !Array.isArray(data.escrow_entries) ||
+      !Array.isArray(data.settlements) ||
+      !Array.isArray(data.split_settlements) ||
+      !isRecord(data.summary)
+    ) {
+      throw new SdkError("Malformed payments ledger response");
+    }
+    return data as unknown as PaymentsLedger;
+  }
+
+  async *marketplaceEvents(
+    options: MarketplaceEventsOptions = {},
+  ): AsyncGenerator<MarketplaceEvent, void, void> {
+    const opts = options ?? {};
+    const reconnect = opts.reconnect === true;
+    const baseDelay =
+      typeof opts.reconnectDelayMs === "number" && opts.reconnectDelayMs >= 0
+        ? opts.reconnectDelayMs
+        : 1000;
+    const maxReconnects =
+      typeof opts.maxReconnects === "number" && opts.maxReconnects >= 0
+        ? Math.floor(opts.maxReconnects)
+        : reconnect
+          ? Number.POSITIVE_INFINITY
+          : 0;
+    let lastEventId =
+      typeof opts.lastEventId === "string" && opts.lastEventId.length > 0
+        ? opts.lastEventId
+        : undefined;
+    let attempt = 0;
+
+    while (true) {
+      if (opts.signal?.aborted) {
+        return;
+      }
+      const headers = this.buildHeaders({ Accept: "text/event-stream" });
+      if (lastEventId !== undefined) {
+        headers["Last-Event-ID"] = lastEventId;
+      }
+      let response: Response;
+      try {
+        response = await fetch(`${this.baseUrl}/v1/marketplace/events`, {
+          method: "GET",
+          headers,
+          signal: opts.signal,
+        });
+      } catch (error) {
+        if (opts.signal?.aborted) {
+          return;
+        }
+        if (attempt < maxReconnects) {
+          attempt += 1;
+          await waitMs(baseDelay * 2 ** Math.max(0, attempt - 1));
+          continue;
+        }
+        throw new SdkError(`Request failed: ${errorMessage(error)}`);
+      }
+      if (response.status < 200 || response.status >= 300) {
+        throw await this.readError(response);
+      }
+
+      let streamError: SdkError | null = null;
+      let streamEnded = false;
+      const handleFrame = (frame: SseFrame): MarketplaceEvent | null => {
+        if (frame.id !== undefined) {
+          lastEventId = frame.id;
+        }
+        return parseMarketplaceEvent(frame);
+      };
+      const stream = response.body;
+      if (stream && typeof stream.getReader === "function") {
+        const reader = stream.getReader();
+        const decoder = new TextDecoder();
+        const parser = new SseFrameParser();
+        try {
+          let done = false;
+          while (!done) {
+            const read = await reader.read();
+            if (read.done) {
+              streamEnded = true;
+              break;
+            }
+            if (read.value) {
+              const text = decoder.decode(read.value, { stream: true });
+              for (const frame of parser.feed(text, false)) {
+                const event = handleFrame(frame);
+                if (event !== null) {
+                  attempt = 0;
+                  yield event;
+                }
+              }
+            }
+          }
+          if (streamEnded) {
+            const tail = decoder.decode();
+            for (const frame of parser.feed(tail, true)) {
+              const event = handleFrame(frame);
+              if (event !== null) {
+                attempt = 0;
+                yield event;
+              }
+            }
+          }
+        } catch (error) {
+          if (error instanceof SdkError) {
+            streamError = error;
+          } else {
+            streamError = new SdkError(
+              `Failed to read marketplace events: ${errorMessage(error)}`,
+            );
+          }
+        } finally {
+          try {
+            await reader.cancel();
+          } catch {
+            // Ignore cancellation errors after stream completion.
+          }
+          try {
+            reader.releaseLock();
+          } catch {
+            // Ignore release errors.
+          }
+        }
+      } else {
+        try {
+          const raw = await response.text();
+          const parser = new SseFrameParser();
+          for (const frame of parser.feed(raw, true)) {
+            const event = handleFrame(frame);
+            if (event !== null) {
+              attempt = 0;
+              yield event;
+            }
+          }
+          streamEnded = true;
+        } catch (error) {
+          if (error instanceof SdkError) {
+            streamError = error;
+          } else {
+            streamError = new SdkError(
+              `Failed to read marketplace events: ${errorMessage(error)}`,
+            );
+          }
+        }
+      }
+
+      if (opts.signal?.aborted) {
+        return;
+      }
+      if (streamError !== null) {
+        if (!reconnect || attempt >= maxReconnects) {
+          throw streamError;
+        }
+        attempt += 1;
+        await waitMs(baseDelay * 2 ** Math.max(0, attempt - 1));
+        continue;
+      }
+      if (!streamEnded || !reconnect || attempt >= maxReconnects) {
+        return;
+      }
+      attempt += 1;
+      await waitMs(baseDelay * 2 ** Math.max(0, attempt - 1));
+    }
+  }
+
+  async adminStatus(): Promise<AdminStatus> {
+    const response = await this.request("/v1/admin/status", {
+      method: "GET",
+      headers: this.buildHeaders({ Accept: "application/json" }),
+    });
+    const data = await this.readJson(response, "admin status");
+    if (
+      typeof data.status !== "string" ||
+      typeof data.service !== "string" ||
+      typeof data.version !== "string" ||
+      typeof data.model !== "string" ||
+      typeof data.loaded_models !== "number" ||
+      typeof data.readiness !== "string" ||
+      typeof data.metrics_enabled !== "boolean"
+    ) {
+      throw new SdkError("Malformed admin status response");
+    }
+    return data as unknown as AdminStatus;
+  }
+
+  async adminModels(): Promise<ModelRuntimeStatus> {
+    const response = await this.request("/v1/admin/models", {
+      method: "GET",
+      headers: this.buildHeaders({ Accept: "application/json" }),
+    });
+    const data = await this.readJson(response, "admin models");
+    return parseModelRuntimeStatus(data, "admin models");
+  }
+
+  async adminLoadModel(
+    model: string,
+    loraAdapter?: string,
+  ): Promise<ModelRuntimeStatus> {
+    const body: AdminModelRequest = {
+      model: requireNonEmptyString(model, "model"),
+    };
+    if (loraAdapter !== undefined) {
+      body.lora_adapter = requireNonEmptyString(loraAdapter, "loraAdapter");
+    }
+    return this.adminModelOperation(
+      "/v1/admin/models/load",
+      body,
+      "admin model load",
+    );
+  }
+
+  async adminUnloadModel(model: string): Promise<ModelRuntimeStatus> {
+    return this.adminModelOperation(
+      "/v1/admin/models/unload",
+      { model: requireNonEmptyString(model, "model") },
+      "admin model unload",
+    );
+  }
+
+  async adminReloadModel(
+    model: string,
+    loraAdapter?: string,
+  ): Promise<ModelRuntimeStatus> {
+    const body: AdminModelRequest = {
+      model: requireNonEmptyString(model, "model"),
+    };
+    if (loraAdapter !== undefined) {
+      body.lora_adapter = requireNonEmptyString(loraAdapter, "loraAdapter");
+    }
+    return this.adminModelOperation(
+      "/v1/admin/models/reload",
+      body,
+      "admin model reload",
+    );
+  }
+
+  async adminAttachLora(
+    model: string,
+    loraAdapter: string,
+  ): Promise<ModelRuntimeStatus> {
+    const body: AdminModelRequest = {
+      model: requireNonEmptyString(model, "model"),
+      lora_adapter: requireNonEmptyString(loraAdapter, "loraAdapter"),
+    };
+    return this.adminModelOperation(
+      "/v1/admin/models/lora",
+      body,
+      "admin model lora",
+    );
+  }
+
+  private async adminModelOperation(
+    path: string,
+    body: AdminModelRequest,
+    context: string,
+  ): Promise<ModelRuntimeStatus> {
+    const response = await this.request(path, {
+      method: "POST",
+      headers: this.buildHeaders({
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: JSON.stringify(body),
+    });
+    const data = await this.readJson(response, context);
+    return parseModelRuntimeStatus(data, context);
   }
 
   async chat(messages: ChatMessage[] | string, options?: ChatOptions): Promise<ChatReply> {

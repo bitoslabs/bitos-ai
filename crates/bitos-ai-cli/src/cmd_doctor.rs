@@ -564,6 +564,37 @@ pub fn run_doctor(args: &DoctorArgs, config_path: &Path) -> Result<()> {
     checks.push(check_temp_files(&paths, args.fix, &mut fixed));
 
     let ok = checks.iter().all(|check| check.status != "fail");
+    if let Some(bundle_path) = &args.bundle {
+        let bundle_path = if bundle_path.as_os_str().is_empty() {
+            PathBuf::from("bitos-ai-support-bundle.tar.gz")
+        } else {
+            bundle_path.clone()
+        };
+        let store = Store::resolve();
+        let models = store.list_models().map_or_else(
+            |_| Vec::new(),
+            |entries| crate::support_bundle::model_summary(&entries),
+        );
+        let config_value = cfg_for_checks
+            .as_ref()
+            .and_then(crate::support_bundle::redacted_config_value);
+        crate::support_bundle::write_support_bundle(&crate::support_bundle::BundleInput {
+            output_path: &bundle_path,
+            config_path,
+            store_home: paths.home(),
+            checks: serde_json::to_value(&checks)?,
+            fixed: &fixed,
+            config: config_value,
+            environment: crate::support_bundle::current_environment(),
+            models,
+        })
+        .with_context(|| format!("failed to write support bundle {}", bundle_path.display()))?;
+        if args.json {
+            eprintln!("Wrote redacted support bundle to {}", bundle_path.display());
+        } else {
+            println!("Support bundle:   {}", bundle_path.display());
+        }
+    }
     if args.json {
         let value = json!({
             "ok": ok,

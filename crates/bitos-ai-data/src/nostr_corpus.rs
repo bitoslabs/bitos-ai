@@ -81,7 +81,11 @@ impl NostrNoteRecord {
             .ok_or_else(|| DataError::Source {
                 source_name: relay_url.to_owned(),
                 reason: "Nostr event missing integer `kind`".into(),
-            })? as u32;
+            })?;
+        let kind = u32::try_from(kind).map_err(|_| DataError::Source {
+            source_name: relay_url.to_owned(),
+            reason: "Nostr event `kind` exceeds u32".into(),
+        })?;
         let created_at = event_obj
             .get("created_at")
             .and_then(serde_json::Value::as_u64)
@@ -254,8 +258,20 @@ impl WebOfTrustGraph {
         self.hops.clear();
         self.scores.clear();
 
+        let hop_decay = if config.hop_decay.is_finite() && config.hop_decay >= 0.0 {
+            config.hop_decay
+        } else {
+            0.0
+        };
+        let zap_bonus = if config.zap_trust_bonus.is_finite() && config.zap_trust_bonus >= 0.0 {
+            config.zap_trust_bonus.min(1.0)
+        } else {
+            0.0
+        };
+        let mut seeds: Vec<&String> = self.seeds.iter().collect();
+        seeds.sort();
         let mut queue: VecDeque<(String, u8)> = VecDeque::new();
-        for seed in &self.seeds {
+        for seed in seeds {
             if !self.muted.contains(seed) {
                 self.hops.insert(seed.clone(), 0);
                 self.scores.insert(seed.clone(), 1.0);
@@ -263,16 +279,18 @@ impl WebOfTrustGraph {
             }
         }
 
-        // BFS up to `config.max_hops`.
+        // BFS up to `config.max_hops` in deterministic sorted order.
         while let Some((pk, depth)) = queue.pop_front() {
             if depth >= config.max_hops {
                 continue;
             }
-            let next_depth = depth + 1;
-            let hop_score = config.hop_decay.powi(i32::from(next_depth));
+            let next_depth = depth.saturating_add(1);
+            let hop_score = hop_decay.powi(i32::from(next_depth));
 
             if let Some(targets) = self.follows.get(&pk) {
-                for target in targets {
+                let mut sorted_targets: Vec<&String> = targets.iter().collect();
+                sorted_targets.sort();
+                for target in sorted_targets {
                     if self.muted.contains(target) {
                         continue;
                     }
@@ -291,12 +309,14 @@ impl WebOfTrustGraph {
         }
 
         // Apply Zap-verified bonus (allows Zap-backed creators to earn trust even outside follows).
-        for (pk, &sats) in &self.zap_sats {
+        let mut zap_entries: Vec<(&String, &u64)> = self.zap_sats.iter().collect();
+        zap_entries.sort_by(|a, b| a.0.cmp(b.0));
+        for (pk, &sats) in zap_entries {
             if self.muted.contains(pk) || sats < config.min_zap_sats {
                 continue;
             }
             let entry = self.scores.entry(pk.clone()).or_insert(0.0);
-            *entry = (*entry + config.zap_trust_bonus).min(1.0);
+            *entry = (*entry + zap_bonus).min(1.0);
         }
     }
 

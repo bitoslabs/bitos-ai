@@ -178,6 +178,16 @@ mod tests {
         .unwrap();
 
         check_grad(std::slice::from_ref(&x), cfg, |xs| {
+            xs[0].sigmoid()?.mul(&Var::constant(w.clone()))?.sum_all()
+        })
+        .unwrap();
+
+        check_grad(std::slice::from_ref(&x), cfg, |xs| {
+            xs[0].tanh()?.mul(&Var::constant(w.clone()))?.sum_all()
+        })
+        .unwrap();
+
+        check_grad(std::slice::from_ref(&x), cfg, |xs| {
             xs[0]
                 .neg()?
                 .add_scalar(3.0)?
@@ -263,6 +273,67 @@ mod tests {
             xs[0]
                 .log_softmax(1)?
                 .mul(&Var::constant(w23.clone()))?
+                .sum_all()
+        })
+        .unwrap();
+    }
+
+    #[test]
+    fn grad_check_embedding_repeat_interleave_and_rope() {
+        let cfg = GradCheckConfig::default();
+
+        // Embedding lookup with repeated indices accumulates duplicate rows.
+        let emb =
+            Tensor::from_slice(&[0.1, 0.2, 0.3, 0.4, 0.5, 0.6, 0.7, 0.8, 0.9], [3, 3]).unwrap();
+        let emb_w =
+            Tensor::from_slice(&[0.4, -0.3, 0.8, 1.1, -0.5, 0.2, 0.7, -0.9, 0.3], [3, 3]).unwrap();
+        check_grad(std::slice::from_ref(&emb), cfg, |xs| {
+            Var::embedding_lookup(&xs[0], &[1, 0, 1], [3])?
+                .mul(&Var::constant(emb_w.clone()))?
+                .sum_all()
+        })
+        .unwrap();
+
+        // repeat_interleave on axis 1 (GQA KV-head expansion).
+        let x = Tensor::from_slice(&[0.3, -0.7, 1.2, 0.5, -0.4, 0.9], [2, 3]).unwrap();
+        let w = Tensor::from_slice(
+            &[
+                0.2, -0.4, 0.6, 1.1, -0.5, 0.3, 0.8, -0.2, 0.7, 0.4, -0.9, 0.1,
+            ],
+            [2, 6],
+        )
+        .unwrap();
+        check_grad(std::slice::from_ref(&x), cfg, |xs| {
+            xs[0]
+                .repeat_interleave(1, 2)?
+                .mul(&Var::constant(w.clone()))?
+                .sum_all()
+        })
+        .unwrap();
+
+        // Half-split RoPE on [B, H, T, D] with fixed cos/sin tables.
+        let hx = Tensor::from_slice(
+            &[
+                0.2, -0.4, 0.7, 0.1, 0.5, -0.3, -0.6, 0.8, 0.2, 0.4, -0.1, 0.9, 0.3, 0.6, -0.2,
+                0.5, -0.8, 0.1, 0.4, 0.7, -0.3, 0.2, 0.9, -0.5,
+            ],
+            [1, 2, 3, 4],
+        )
+        .unwrap();
+        let hw = Tensor::from_slice(
+            &[
+                0.5, -0.3, 0.8, 1.2, -0.4, 0.6, 0.1, 0.9, -0.7, 0.2, 0.3, -0.5, 0.6, 0.4, -0.8,
+                0.7, 0.1, -0.2, 0.9, 0.5, -0.6, 0.3, 0.2, -0.1,
+            ],
+            [1, 2, 3, 4],
+        )
+        .unwrap();
+        let cos = Tensor::from_slice(&[1.0, 1.0, 0.5403, 0.8776, -0.4161, 0.9093], [3, 2]).unwrap();
+        let sin = Tensor::from_slice(&[0.0, 0.0, 0.8415, 0.4794, 0.9093, 0.4161], [3, 2]).unwrap();
+        check_grad(std::slice::from_ref(&hx), cfg, |xs| {
+            xs[0]
+                .apply_rope(&cos, &sin)?
+                .mul(&Var::constant(hw.clone()))?
                 .sum_all()
         })
         .unwrap();

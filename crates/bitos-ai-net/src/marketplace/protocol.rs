@@ -377,7 +377,10 @@ pub fn poll_settlements<R: RelayTransport>(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::marketplace::types::{JobRequirements, PaymentRail, TokenEstimate, WorkerStatus};
+    use crate::marketplace::types::{
+        JobRequirements, PaymentRail, SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing,
+        TokenEstimate, WorkerStatus,
+    };
     use crate::nostr::relay_pool::InMemoryRelayBus;
 
     fn test_pool() -> RelayPool<InMemoryRelayBus> {
@@ -423,6 +426,10 @@ mod tests {
             status: WorkerStatus::Available,
             updated_at_ms: 1_000,
             reliability_bps: 9_500,
+            service_types: vec![SERVICE_LLM_INFERENCE.to_owned()],
+            mode: ServiceMode::Paid,
+            pricing: ServicePricing::per_1k_tokens(250),
+            hardware_class: "cpu-x86".to_owned(),
         }
     }
 

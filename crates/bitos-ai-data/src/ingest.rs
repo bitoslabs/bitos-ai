@@ -174,15 +174,19 @@ impl DirStream {
             let Some(dir) = self.pending_dirs.pop() else {
                 break;
             };
-            let mut entries: Vec<PathBuf> = fs::read_dir(&dir)?
+            let mut entries: Vec<(PathBuf, fs::FileType)> = fs::read_dir(&dir)?
                 .filter_map(Result::ok)
-                .map(|e| e.path())
+                .filter_map(|entry| {
+                    let file_type = entry.file_type().ok()?;
+                    Some((entry.path(), file_type))
+                })
                 .collect();
             // Deterministic traversal order across OS filesystems.
-            entries.sort();
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
 
-            for path in entries {
-                if path.is_dir() {
+            for (path, file_type) in entries {
+                // Never follow directory symlinks (prevents cycles/escaping the root).
+                if file_type.is_dir() {
                     let skip = path
                         .file_name()
                         .and_then(|n| n.to_str())
@@ -190,7 +194,7 @@ impl DirStream {
                     if !skip {
                         self.pending_dirs.push(path);
                     }
-                } else if path.is_file() && self.matches_ext(&path) {
+                } else if file_type.is_file() && self.matches_ext(&path) {
                     self.pending_files.push(path);
                 }
             }

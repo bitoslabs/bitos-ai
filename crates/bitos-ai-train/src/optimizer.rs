@@ -94,7 +94,34 @@ pub struct AdamWState {
 impl AdamWState {
     /// Save optimizer state to a compact little-endian binary checkpoint file.
     pub fn save_to_file(&self, path: &Path) -> TrainResult<()> {
-        let file = File::create(path).map_err(|err| TrainError::Checkpoint {
+        if self.m.len() != self.v.len() {
+            return Err(TrainError::Checkpoint {
+                path: path.display().to_string(),
+                reason: format!(
+                    "AdamW state m/v parameter count mismatch: {} vs {}",
+                    self.m.len(),
+                    self.v.len()
+                ),
+            });
+        }
+        for (i, (m_vec, v_vec)) in self.m.iter().zip(self.v.iter()).enumerate() {
+            if m_vec.len() != v_vec.len() {
+                return Err(TrainError::Checkpoint {
+                    path: path.display().to_string(),
+                    reason: format!(
+                        "AdamW state m/v length mismatch at param {i}: {} vs {}",
+                        m_vec.len(),
+                        v_vec.len()
+                    ),
+                });
+            }
+        }
+        let file_name = path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("adamw-state.bin");
+        let tmp = path.with_file_name(format!(".{file_name}.tmp.{}", std::process::id()));
+        let file = File::create(&tmp).map_err(|err| TrainError::Checkpoint {
             path: path.display().to_string(),
             reason: err.to_string(),
         })?;
@@ -124,6 +151,14 @@ impl AdamWState {
         }
 
         w.flush().map_err(write_err)?;
+        drop(w);
+        if let Err(err) = std::fs::rename(&tmp, path) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(TrainError::Checkpoint {
+                path: path.display().to_string(),
+                reason: err.to_string(),
+            });
+        }
         Ok(())
     }
 
@@ -133,6 +168,14 @@ impl AdamWState {
             path: path.display().to_string(),
             reason: err.to_string(),
         })?;
+        let file_len = file
+            .metadata()
+            .map_err(|err| TrainError::Checkpoint {
+                path: path.display().to_string(),
+                reason: err.to_string(),
+            })?
+            .len();
+        let mut consumed_bytes = 24u64;
         let mut r = BufReader::new(file);
 
         let read_err = |err: std::io::Error| TrainError::Checkpoint {
@@ -164,15 +207,44 @@ impl AdamWState {
         let step = u64::from_le_bytes(u64_buf);
 
         r.read_exact(&mut u64_buf).map_err(read_err)?;
-        let count = u64::from_le_bytes(u64_buf) as usize;
+        let count_raw = u64::from_le_bytes(u64_buf);
+        let count = usize::try_from(count_raw).map_err(|_| TrainError::Checkpoint {
+            path: path.display().to_string(),
+            reason: "AdamW checkpoint parameter count exceeds usize".into(),
+        })?;
+        let checkpoint_err = |reason: String| TrainError::Checkpoint {
+            path: path.display().to_string(),
+            reason,
+        };
+        if count_raw
+            .checked_mul(8)
+            .is_none_or(|needed| needed > file_len.saturating_sub(consumed_bytes))
+        {
+            return Err(checkpoint_err(
+                "AdamW checkpoint parameter count exceeds file size".into(),
+            ));
+        }
 
         let mut m = Vec::with_capacity(count);
         let mut v = Vec::with_capacity(count);
         let mut f32_buf = [0u8; 4];
 
-        for _ in 0..count {
+        for param_idx in 0..count {
             r.read_exact(&mut u64_buf).map_err(read_err)?;
-            let len = u64::from_le_bytes(u64_buf) as usize;
+            consumed_bytes += 8;
+            let len_raw = u64::from_le_bytes(u64_buf);
+            let len = usize::try_from(len_raw)
+                .map_err(|_| checkpoint_err("AdamW checkpoint length exceeds usize".into()))?;
+            let values_bytes = len_raw.checked_mul(8).ok_or_else(|| {
+                checkpoint_err(format!(
+                    "AdamW checkpoint param {param_idx} length overflow"
+                ))
+            })?;
+            if values_bytes > file_len.saturating_sub(consumed_bytes) {
+                return Err(checkpoint_err(format!(
+                    "AdamW checkpoint param {param_idx} length {len_raw} exceeds file size"
+                )));
+            }
             let mut m_vec = Vec::with_capacity(len);
             let mut v_vec = Vec::with_capacity(len);
             for _ in 0..len {
@@ -183,8 +255,15 @@ impl AdamWState {
                 r.read_exact(&mut f32_buf).map_err(read_err)?;
                 v_vec.push(f32::from_le_bytes(f32_buf));
             }
+            consumed_bytes += values_bytes;
             m.push(m_vec);
             v.push(v_vec);
+        }
+        if consumed_bytes != file_len {
+            return Err(checkpoint_err(format!(
+                "AdamW checkpoint has {} trailing byte(s)",
+                file_len - consumed_bytes
+            )));
         }
 
         Ok(Self { step, m, v })
@@ -280,23 +359,49 @@ impl AdamW {
     /// Perform one AdamW update step using an explicit scheduled learning rate `lr`.
     ///
     /// Returns the pre-clip global L2 gradient norm.
+    #[allow(clippy::too_many_lines)]
     pub fn step_with_lr(
         &mut self,
         params: &mut [&mut Var],
         grads: &[Tensor],
         lr: f32,
     ) -> TrainResult<f32> {
-        if params.len() != grads.len() || params.len() != self.state.m.len() {
+        if !lr.is_finite() || lr <= 0.0 {
             return Err(TrainError::InvalidConfig(format!(
-                "AdamW step mismatch: params={}, grads={}, state={}",
+                "AdamW lr must be finite and > 0, got {lr}"
+            )));
+        }
+        if params.len() != grads.len()
+            || params.len() != self.state.m.len()
+            || self.state.m.len() != self.state.v.len()
+        {
+            return Err(TrainError::InvalidConfig(format!(
+                "AdamW step mismatch: params={}, grads={}, state_m={}, state_v={}",
                 params.len(),
                 grads.len(),
-                self.state.m.len()
+                self.state.m.len(),
+                self.state.v.len()
             )));
         }
 
         let mut grad_vecs: Vec<Vec<f32>> = Vec::with_capacity(grads.len());
-        for (i, g) in grads.iter().enumerate() {
+        let mut param_snapshots: Vec<(bitos_ai_core::Shape, Vec<f32>)> =
+            Vec::with_capacity(params.len());
+        for (i, (param, g)) in params.iter().zip(grads.iter()).enumerate() {
+            if self.state.m[i].len() != self.state.v[i].len() {
+                return Err(TrainError::InvalidConfig(format!(
+                    "AdamW state m/v length mismatch at param {i}: {} vs {}",
+                    self.state.m[i].len(),
+                    self.state.v[i].len()
+                )));
+            }
+            let param_numel = param.data().numel();
+            if param_numel != self.state.m[i].len() {
+                return Err(TrainError::InvalidConfig(format!(
+                    "param {i} numel mismatch: expected {}, got {param_numel}",
+                    self.state.m[i].len()
+                )));
+            }
             let v = g.to_vec_f32()?;
             if v.len() != self.state.m[i].len() {
                 return Err(TrainError::InvalidConfig(format!(
@@ -312,6 +417,16 @@ impl AdamW {
                 });
             }
             grad_vecs.push(v);
+            let shape = param.shape().clone();
+            let data = param.data().to_vec_f32()?;
+            if data.len() != self.state.m[i].len() {
+                return Err(TrainError::InvalidConfig(format!(
+                    "param {i} data length mismatch: expected {}, got {}",
+                    self.state.m[i].len(),
+                    data.len()
+                )));
+            }
+            param_snapshots.push((shape, data));
         }
 
         let grad_norm = if let Some(max_norm) = self.config.grad_clip {
@@ -335,17 +450,16 @@ impl AdamW {
 
         let bias_corr1 = 1.0 - b1.powi(step_i32);
         let bias_corr2 = 1.0 - b2.powi(step_i32);
+        let AdamWState { m, v, .. } = &mut self.state;
 
-        for (i, param) in params.iter_mut().enumerate() {
-            let shape = param.shape().clone();
+        for ((param, (shape, mut p_data)), (g_data, (m_data, v_data))) in params
+            .iter_mut()
+            .zip(param_snapshots)
+            .zip(grad_vecs.iter().zip(m.iter_mut().zip(v.iter_mut())))
+        {
             // Standard AdamW practice: apply decoupled weight decay to 2-D+ weight matrices,
             // skipping 1-D LayerNorm/RMSNorm scales and biases.
             let apply_wd = shape.rank() >= 2 && wd_f > 0.0;
-            let mut p_data = param.data().to_vec_f32()?;
-            let g_data = &grad_vecs[i];
-            let m_data = &mut self.state.m[i];
-            let v_data = &mut self.state.v[i];
-
             for idx in 0..p_data.len() {
                 let grad_val = f64::from(g_data[idx]);
                 let m_next = b1 * f64::from(m_data[idx]) + (1.0 - b1) * grad_val;

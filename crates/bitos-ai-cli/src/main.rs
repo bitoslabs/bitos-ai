@@ -1,8 +1,11 @@
 //! `bitos-ai` CLI binary composition root (T-08.4).
 
 mod agent;
+mod build_info;
 mod chat;
 mod cli;
+#[cfg_attr(not(feature = "p2p-quic"), allow(dead_code))]
+mod cluster;
 mod cmd_bench;
 mod cmd_blossom;
 mod cmd_config;
@@ -24,6 +27,7 @@ mod model_io;
 mod pem_io;
 #[cfg(feature = "http")]
 mod spec_service;
+mod support_bundle;
 mod tty;
 
 use anyhow::{Context, Result, bail};
@@ -33,7 +37,10 @@ use bitos_ai_model::ModelConfig;
 use bitos_ai_tokenizer::{BpeTrainer, BpeTrainerConfig, Tokenizer};
 use clap::{CommandFactory, FromArgMatches, parser::ValueSource};
 
-use crate::cli::{Cli, Commands, DataAction, HubAction, NostrAction, TokenizerAction};
+use crate::cli::{
+    Cli, Commands, CompletionArgs, CompletionShellArg, DataAction, HubAction, NostrAction,
+    TokenizerAction,
+};
 
 /// Environment variable selecting log format (`text` default or `json`).
 const LOG_FORMAT_ENV: &str = "BITOS_AI_LOG_FORMAT";
@@ -305,7 +312,14 @@ fn run_info(
     if json {
         let value = serde_json::json!({
             "name": "bitos-ai",
-            "version": env!("CARGO_PKG_VERSION"),
+            "version": build_info::VERSION,
+            "build": {
+                "commit": build_info::COMMIT,
+                "date": build_info::BUILD_DATE,
+                "target": build_info::TARGET,
+                "profile": build_info::PROFILE,
+                "features": build_info::FEATURES,
+            },
             "target": format!("{}-{}", std::env::consts::ARCH, std::env::consts::OS),
             "config": {
                 "path": config_path,
@@ -357,7 +371,7 @@ fn run_info(
 
     println!(
         "BitOS Intelligence (bitos-ai) v{}",
-        env!("CARGO_PKG_VERSION")
+        build_info::LONG_VERSION
     );
     println!(
         "Config:           {} ({})",
@@ -445,28 +459,135 @@ fn run_tokenizer_train(
 }
 
 #[cfg(feature = "http")]
+fn parse_scoped_api_key(entry: &str) -> Option<bitos_ai_api::NamedApiKey> {
+    use bitos_ai_api::{ApiScope, NamedApiKey};
+
+    let mut parts = entry.splitn(3, ':');
+    let (Some(name), Some(scope_spec), Some(secret)) = (parts.next(), parts.next(), parts.next())
+    else {
+        return None;
+    };
+    if name.is_empty() || secret.is_empty() {
+        return None;
+    }
+    if !name
+        .chars()
+        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    {
+        return None;
+    }
+    let mut scopes = Vec::new();
+    for token in scope_spec
+        .split('+')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        if token == "*" {
+            for scope in ApiScope::all_non_admin() {
+                if !scopes.contains(scope) {
+                    scopes.push(*scope);
+                }
+            }
+        } else {
+            // Not a recognizable scoped-key specification; treat as a plain secret.
+            let scope = ApiScope::parse(token)?;
+            if !scopes.contains(&scope) {
+                scopes.push(scope);
+            }
+        }
+    }
+    if scopes.is_empty() {
+        return None;
+    }
+    Some(NamedApiKey {
+        name: name.to_owned(),
+        key: secret.to_owned(),
+        scopes,
+    })
+}
+
+#[cfg(feature = "http")]
 fn build_serve_security(args: &cli::ServeArgs) -> Result<bitos_ai_api::SecurityConfig> {
     use bitos_ai_api::SecurityConfig;
 
     let mut bearer_api_keys = Vec::new();
+    let mut named_api_keys = Vec::new();
     if let Some(raw) = args.api_key.as_deref() {
-        for key in raw.split(',').map(str::trim).filter(|key| !key.is_empty()) {
-            if !bearer_api_keys
+        for entry in raw.split(',').map(str::trim).filter(|key| !key.is_empty()) {
+            if let Some(named) = parse_scoped_api_key(entry) {
+                if !named_api_keys
+                    .iter()
+                    .any(|existing: &bitos_ai_api::NamedApiKey| {
+                        existing.name == named.name && existing.key == named.key
+                    })
+                {
+                    named_api_keys.push(named);
+                }
+            } else if !bearer_api_keys
                 .iter()
-                .any(|existing: &String| existing.as_str() == key)
+                .any(|existing: &String| existing.as_str() == entry)
             {
-                bearer_api_keys.push(key.to_owned());
+                bearer_api_keys.push(entry.to_owned());
             }
         }
-        if bearer_api_keys.is_empty() {
+        if bearer_api_keys.is_empty() && named_api_keys.is_empty() {
             bail!("--api-key must contain at least one non-empty key when provided");
         }
     }
+
+    let mut admin_api_keys = Vec::new();
+    if let Some(raw) = args.admin_key.as_deref() {
+        for key in raw.split(',').map(str::trim).filter(|key| !key.is_empty()) {
+            if !admin_api_keys
+                .iter()
+                .any(|existing: &String| existing.as_str() == key)
+            {
+                admin_api_keys.push(key.to_owned());
+            }
+        }
+        if admin_api_keys.is_empty() {
+            bail!("--admin-key must contain at least one non-empty key when provided");
+        }
+    }
+
     if args.rate_limit_rpm == Some(0) {
         bail!("--rate-limit-rpm must be > 0 when provided");
     }
+    if args.queue_timeout_secs == Some(0) {
+        bail!("--queue-timeout-secs must be > 0 when provided");
+    }
+    if args.max_loaded_models == Some(0) {
+        bail!("--max-loaded-models must be > 0 when provided");
+    }
+    let mut cors_candidates = args.cors_allow_origins.clone();
+    if args.dashboard_dev_cors {
+        cors_candidates.push(bitos_ai_api::DASHBOARD_DEV_ORIGIN.to_owned());
+    }
+    cors_candidates.extend(args.dashboard_origins.iter().cloned());
+    let mut cors_allow_origins = Vec::new();
+    for raw in &cors_candidates {
+        let origin = raw.trim();
+        if origin.is_empty() {
+            continue;
+        }
+        if origin != "*" && !origin.starts_with("http://") && !origin.starts_with("https://") {
+            bail!(
+                "--cors-allow-origins/--dashboard-origins entries must be `*` or start with http:// or https:// (got `{origin}`)"
+            );
+        }
+        if !cors_allow_origins
+            .iter()
+            .any(|existing: &String| existing.eq_ignore_ascii_case(origin))
+        {
+            cors_allow_origins.push(origin.to_owned());
+        }
+    }
+
     Ok(SecurityConfig {
         bearer_api_keys,
+        named_api_keys,
+        admin_api_keys,
+        cors_allow_origins,
         enable_nip98_auth: args.nip98_auth,
         rate_limit_rpm: args.rate_limit_rpm,
         request_timeout_secs: args.request_timeout_secs,
@@ -523,25 +644,162 @@ fn build_serve_service(
     std::sync::Arc<dyn bitos_ai_api::InferenceService>,
     ServeServiceInfo,
 )> {
+    if !args.cluster_peers.is_empty() {
+        return build_cluster_serve_service(args);
+    }
+    build_serve_service_for(
+        args.model.as_deref(),
+        args.tokenizer.as_deref(),
+        args.draft_model.as_deref(),
+        args.draft_k,
+        "bitos-nano-demo",
+        args.lora_adapter.as_deref(),
+    )
+}
+
+#[cfg(feature = "http")]
+#[allow(clippy::too_many_lines)]
+fn build_cluster_serve_service(
+    args: &cli::ServeArgs,
+) -> Result<(
+    std::sync::Arc<dyn bitos_ai_api::InferenceService>,
+    ServeServiceInfo,
+)> {
+    #[cfg(not(feature = "p2p-quic"))]
+    {
+        let _ = args;
+        bail!("serve --cluster-peers requires rebuilding `bitos-ai` with `--features p2p-quic`");
+    }
+    #[cfg(feature = "p2p-quic")]
+    {
+        use crate::model_io::{LoadedLocalModel, load_local_model_with_adapter};
+        use bitos_ai_api::{InferenceService, LocalInferenceService};
+        use bitos_ai_net::p2p::{
+            ActivationCodec, PipelineStage, RemotePipeline, RemotePipelineModel,
+        };
+        use std::sync::Arc;
+
+        if !(1..=16).contains(&args.draft_k) {
+            bail!(
+                "`--draft-k` must be between 1 and 16 (got {})",
+                args.draft_k
+            );
+        }
+        if args.draft_model.is_some() {
+            bail!("`--draft-model` is not supported together with `--cluster-peers`");
+        }
+        let peers = cluster::parse_cluster_peers(&args.cluster_peers)?;
+        let loaded = load_local_model_with_adapter(
+            args.model.as_deref(),
+            args.tokenizer.as_deref(),
+            "bitos-nano-demo",
+            args.lora_adapter.as_deref(),
+        )?;
+        let LoadedLocalModel {
+            config,
+            model,
+            tokenizer,
+            model_name,
+        } = loaded;
+        let dense = model.dequantize_f32()?;
+        let total_layers = config.n_layers;
+        let local_id = format!("serve-{}", std::process::id());
+        let bind = args
+            .p2p_bind
+            .clone()
+            .unwrap_or_else(|| "127.0.0.1:0".to_owned());
+        let transport = cluster::bind_transport(
+            &local_id,
+            &bind,
+            &args.p2p_server_name,
+            &args.p2p_cert,
+            args.p2p_key.as_deref(),
+            &args.p2p_ca,
+            &[],
+        )?;
+        for peer in &peers {
+            transport
+                .register_ticket(&peer.ticket)
+                .with_context(|| format!("failed to register cluster peer `{}`", peer.node_id))?;
+        }
+        let local_end = peers
+            .iter()
+            .map(|peer| peer.layers.start)
+            .min()
+            .unwrap_or(total_layers);
+        if local_end == 0 || local_end >= total_layers {
+            bail!(
+                "invalid cluster layer split: local layers 0..{local_end} must be a non-empty prefix of the {total_layers}-layer model"
+            );
+        }
+        let local_stage =
+            PipelineStage::from_model(local_id.clone(), &dense, 0..local_end, true, false)
+                .map_err(anyhow::Error::from)?;
+        let remote_stages: Vec<(String, std::ops::Range<usize>)> = peers
+            .iter()
+            .map(|peer| (peer.node_id.clone(), peer.layers.clone()))
+            .collect();
+        let local_addr = transport
+            .local_addr()
+            .context("failed to read cluster QUIC bind address")?
+            .to_string();
+        let pipeline = RemotePipeline::new(
+            local_id,
+            local_addr,
+            local_stage,
+            remote_stages,
+            Arc::new(transport),
+            ActivationCodec::F32,
+            total_layers,
+        )
+        .map_err(anyhow::Error::from)?;
+        let remote_model: Arc<dyn bitos_ai_infer::InferenceModel> =
+            Arc::new(RemotePipelineModel::new(config, pipeline));
+        let tokenizer = Arc::new(tokenizer);
+        let tokenizer_kind = tokenizer.kind();
+        let service: Arc<dyn InferenceService> = Arc::new(LocalInferenceService::new(
+            model_name.clone(),
+            remote_model,
+            tokenizer,
+        ));
+        Ok((
+            service,
+            ServeServiceInfo {
+                target_model_name: model_name,
+                tokenizer_kind,
+                model_kind: "pipeline",
+                speculative: None,
+            },
+        ))
+    }
+}
+
+#[cfg(feature = "http")]
+#[allow(clippy::too_many_arguments)]
+fn build_serve_service_for(
+    model_path: Option<&std::path::Path>,
+    tokenizer_path: Option<&std::path::Path>,
+    draft_model_path: Option<&std::path::Path>,
+    draft_k: usize,
+    default_demo_name: &str,
+    lora_adapter: Option<&std::path::Path>,
+) -> Result<(
+    std::sync::Arc<dyn bitos_ai_api::InferenceService>,
+    ServeServiceInfo,
+)> {
     use std::sync::Arc;
 
     use bitos_ai_api::{InferenceService, LocalInferenceService};
 
-    use crate::model_io::{LoadedLocalModel, load_local_model};
+    use crate::model_io::{LoadedLocalModel, load_local_model, load_local_model_with_adapter};
     use crate::spec_service::SpeculativeInferenceService;
 
-    if !(1..=16).contains(&args.draft_k) {
-        bail!(
-            "`--draft-k` must be between 1 and 16 (got {})",
-            args.draft_k
-        );
+    if !(1..=16).contains(&draft_k) {
+        bail!("`--draft-k` must be between 1 and 16 (got {draft_k})");
     }
 
-    let loaded = load_local_model(
-        args.model.as_deref(),
-        args.tokenizer.as_deref(),
-        "bitos-nano-demo",
-    )?;
+    let loaded =
+        load_local_model_with_adapter(model_path, tokenizer_path, default_demo_name, lora_adapter)?;
     let target_model_name = loaded.model_name.clone();
     let tokenizer_kind = loaded.tokenizer.kind();
     let model_kind = loaded.model.kind();
@@ -555,13 +813,12 @@ fn build_serve_service(
     let model = loaded_model.inference_model();
 
     let (service, speculative): (Arc<dyn InferenceService>, Option<ServeSpeculativeInfo>) =
-        if let Some(draft_path) = args.draft_model.as_deref() {
-            let draft_loaded = load_local_model(
-                Some(draft_path),
-                args.tokenizer.as_deref(),
-                "bitos-nano-serve-draft",
-            )
-            .with_context(|| format!("failed to load draft model {}", draft_path.display()))?;
+        if let Some(draft_path) = draft_model_path {
+            let draft_loaded =
+                load_local_model(Some(draft_path), tokenizer_path, "bitos-nano-serve-draft")
+                    .with_context(|| {
+                        format!("failed to load draft model {}", draft_path.display())
+                    })?;
             let draft_vocab = draft_loaded.tokenizer.vocab_size();
             let target_vocab = tok.vocab_size();
             if draft_vocab != target_vocab {
@@ -576,11 +833,11 @@ fn build_serve_service(
                 model,
                 draft,
                 Arc::clone(&tok),
-                args.draft_k,
+                draft_k,
             )
             .context("failed to initialize speculative inference service")?;
             let info = ServeSpeculativeInfo {
-                draft_k: args.draft_k,
+                draft_k,
                 draft_model_name,
             };
             (Arc::new(speculative_service), Some(info))
@@ -602,7 +859,97 @@ fn build_serve_service(
     ))
 }
 
+/// CLI-side [`bitos_ai_api::ModelLoader`] that resolves models from the local
+/// store (or direct paths) and attaches optional `.btla` adapters.
 #[cfg(feature = "http")]
+struct ServeModelLoader {
+    tokenizer: Option<std::path::PathBuf>,
+    draft_model: Option<std::path::PathBuf>,
+    draft_k: usize,
+    default_demo_name: String,
+    default_model_was_demo: bool,
+}
+
+#[cfg(feature = "http")]
+impl bitos_ai_api::ModelLoader for ServeModelLoader {
+    fn load_model(
+        &self,
+        model_id: &str,
+        lora_adapter: Option<&std::path::Path>,
+    ) -> bitos_ai_api::ApiResult<std::sync::Arc<dyn bitos_ai_api::InferenceService>> {
+        use bitos_ai_api::{ApiError, InferenceService};
+
+        let path = std::path::Path::new(model_id);
+        let is_file = path.is_file();
+        let registered = bitos_ai_store::Store::resolve()
+            .get_model(model_id)
+            .ok()
+            .flatten()
+            .is_some();
+        let is_demo_default =
+            self.default_model_was_demo && model_id == self.default_demo_name.as_str();
+        if !is_file && !registered && !is_demo_default {
+            return Err(ApiError::ModelNotFound(model_id.to_owned()));
+        }
+        if let Some(adapter) = lora_adapter
+            && !adapter.is_file()
+        {
+            return Err(ApiError::BadRequest(format!(
+                "LoRA adapter file does not exist: {}",
+                adapter.display()
+            )));
+        }
+        let model_path = if is_demo_default && !is_file && !registered {
+            None
+        } else {
+            Some(path)
+        };
+        let (service, _info): (std::sync::Arc<dyn InferenceService>, ServeServiceInfo) =
+            build_serve_service_for(
+                model_path,
+                self.tokenizer.as_deref(),
+                self.draft_model.as_deref(),
+                self.draft_k,
+                &self.default_demo_name,
+                lora_adapter,
+            )
+            .map_err(|err| {
+                ApiError::Server(format!("failed to load model `{model_id}`: {err:#}"))
+            })?;
+        Ok(service)
+    }
+}
+
+#[cfg(feature = "http")]
+fn print_serve_security_summary(args: &cli::ServeArgs, security: &bitos_ai_api::SecurityConfig) {
+    let rate_limit_summary = security
+        .rate_limit_rpm
+        .map_or_else(|| "disabled".to_owned(), |rpm| rpm.to_string());
+    let concurrency_summary = args
+        .max_concurrent_requests
+        .map_or_else(|| "unlimited".to_owned(), |limit| limit.to_string());
+    let max_queue = args.max_queue.unwrap_or(0);
+    let queue_timeout_secs = args.queue_timeout_secs.unwrap_or(30);
+    let ws_summary = if args.enable_ws { "on" } else { "off" };
+    println!(
+        "Auth: bearer_keys={}, named_keys={}, admin_keys={}, nip98={}; cors_origins={}; rate_limit_rpm={}; request_timeout_secs={}; max_concurrent_requests={}; max_queue={}; queue_timeout_secs={}; max_body_bytes={}; shutdown_grace_secs={}; ws={ws_summary}",
+        security.bearer_api_keys.len(),
+        security.named_api_keys.len(),
+        security.admin_api_keys.len(),
+        security.enable_nip98_auth,
+        security.cors_allow_origins.len(),
+        rate_limit_summary,
+        security.request_timeout_secs,
+        concurrency_summary,
+        max_queue,
+        queue_timeout_secs,
+        args.max_body_bytes,
+        args.shutdown_grace_secs
+    );
+}
+
+#[cfg(feature = "http")]
+#[allow(clippy::too_many_lines)]
 fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     use bitos_ai_api::AppState;
 
@@ -629,33 +976,47 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
             args.bind
         );
     }
-    let rate_limit_summary = security
-        .rate_limit_rpm
-        .map_or_else(|| "disabled".to_owned(), |rpm| rpm.to_string());
-    let concurrency_summary = args
-        .max_concurrent_requests
-        .map_or_else(|| "unlimited".to_owned(), |limit| limit.to_string());
-    let ws_summary = if args.enable_ws { "on" } else { "off" };
+    let max_queue = args.max_queue.unwrap_or(0);
+    let queue_timeout_secs = args.queue_timeout_secs.unwrap_or(30);
+    let max_loaded_models = args.max_loaded_models.unwrap_or(1).max(1);
+    let keep_alive_secs = args.keep_alive_secs.unwrap_or(0);
+    print_serve_security_summary(args, &security);
     println!(
-        "Auth: bearer_keys={}, nip98={}; rate_limit_rpm={}; request_timeout_secs={}; max_concurrent_requests={}; max_body_bytes={}; shutdown_grace_secs={}; ws={ws_summary}",
-        security.bearer_api_keys.len(),
-        security.enable_nip98_auth,
-        rate_limit_summary,
-        security.request_timeout_secs,
-        concurrency_summary,
-        args.max_body_bytes,
-        args.shutdown_grace_secs
+        "Multi-model runtime: max_loaded_models={max_loaded_models}; keep_alive_secs={keep_alive_secs}; lora_adapter={}",
+        args.lora_adapter
+            .as_deref()
+            .map_or_else(|| "none".to_owned(), |path| path.display().to_string())
     );
-    let mut state = AppState::new(svc)
+    let mut state = AppState::new(std::sync::Arc::clone(&svc))
         .with_store(bitos_ai_store::Store::resolve())
         .with_ws_enabled(args.enable_ws)
         .with_readiness(bitos_ai_api::Readiness::Loading)
         .with_max_body_bytes(args.max_body_bytes)
+        .with_readiness_delay_ms(args.ready_delay_ms)
         .with_shutdown_grace_secs(args.shutdown_grace_secs)
         .with_metrics_enabled(args.enable_metrics);
     if let Some(limit) = args.max_concurrent_requests {
         state = state.with_max_concurrent_requests(limit);
     }
+    if max_queue > 0 {
+        state = state.with_bounded_queue(max_queue, queue_timeout_secs);
+    }
+    let loader = std::sync::Arc::new(ServeModelLoader {
+        tokenizer: args.tokenizer.clone(),
+        draft_model: args.draft_model.clone(),
+        draft_k: args.draft_k,
+        default_demo_name: "bitos-nano-demo".to_owned(),
+        default_model_was_demo: args.model.is_none(),
+    });
+    let runtime = std::sync::Arc::new(bitos_ai_api::ModelRuntime::new(
+        info.target_model_name.clone(),
+        svc,
+        loader,
+        max_loaded_models,
+        (keep_alive_secs > 0).then(|| std::time::Duration::from_secs(keep_alive_secs)),
+        state.metrics(),
+    ));
+    let state = state.with_model_runtime(runtime);
 
     let tls = build_serve_tls(args)?;
     let scheme = if tls.is_some() { "https" } else { "http" };
@@ -1011,9 +1372,21 @@ fn main() -> Result<()> {
         Commands::Agent(args) => agent::run_agent(args)?,
         Commands::Marketplace(args) => cmd_marketplace::run_marketplace(args)?,
         Commands::P2p { action } => cmd_p2p::run_p2p_action(action)?,
+        Commands::Completion(args) => run_completion(args),
     }
 
     Ok(())
+}
+
+fn run_completion(args: &CompletionArgs) {
+    let shell = match args.shell {
+        CompletionShellArg::Bash => clap_complete::Shell::Bash,
+        CompletionShellArg::Zsh => clap_complete::Shell::Zsh,
+        CompletionShellArg::Fish => clap_complete::Shell::Fish,
+        CompletionShellArg::Powershell => clap_complete::Shell::PowerShell,
+    };
+    let mut command = Cli::command();
+    clap_complete::generate(shell, &mut command, "bitos-ai", &mut std::io::stdout());
 }
 
 #[cfg(test)]
@@ -1111,7 +1484,22 @@ mod serve_security_tests {
             bind: "127.0.0.1:8080".to_owned(),
             model: None,
             tokenizer: None,
+            cluster_peers: Vec::new(),
+            p2p_bind: None,
+            p2p_cert: Vec::new(),
+            p2p_key: None,
+            p2p_ca: Vec::new(),
+            p2p_server_name: "localhost".to_owned(),
             api_key: api_key.map(str::to_owned),
+            admin_key: None,
+            cors_allow_origins: Vec::new(),
+            dashboard_origins: Vec::new(),
+            dashboard_dev_cors: false,
+            max_queue: None,
+            queue_timeout_secs: None,
+            max_loaded_models: None,
+            keep_alive_secs: None,
+            lora_adapter: None,
             nip98_auth: false,
             rate_limit_rpm: None,
             request_timeout_secs: 120,
@@ -1124,6 +1512,7 @@ mod serve_security_tests {
             max_body_bytes: 1_048_576,
             shutdown_grace_secs: 30,
             enable_metrics: false,
+            ready_delay_ms: 0,
         }
     }
 
@@ -1140,6 +1529,92 @@ mod serve_security_tests {
     fn parses_csv_keys_trims_and_deduplicates() {
         let cfg = build_serve_security(&serve_args(Some(" key1 , key2 , , key1 "))).unwrap();
         assert_eq!(cfg.bearer_api_keys, vec!["key1", "key2"]);
+    }
+
+    #[test]
+    fn parses_named_scoped_and_admin_keys() {
+        let mut args = serve_args(Some(
+            "legacy-key, ci:chat+models:ci-secret, wild: *:wild-secret, root:admin:root-secret",
+        ));
+        args.admin_key = Some(" admin-a , admin-b , admin-a ".to_owned());
+        let cfg = build_serve_security(&args).unwrap();
+        assert_eq!(cfg.bearer_api_keys, vec!["legacy-key"]);
+        assert_eq!(cfg.named_api_keys.len(), 3);
+        assert_eq!(cfg.named_api_keys[0].name, "ci");
+        assert_eq!(cfg.named_api_keys[0].key, "ci-secret");
+        assert_eq!(
+            cfg.named_api_keys[0].scopes,
+            vec![bitos_ai_api::ApiScope::Chat, bitos_ai_api::ApiScope::Models]
+        );
+        assert!(
+            cfg.named_api_keys[1]
+                .scopes
+                .contains(&bitos_ai_api::ApiScope::Chat)
+        );
+        assert_eq!(
+            cfg.named_api_keys[2].scopes,
+            vec![bitos_ai_api::ApiScope::Admin]
+        );
+        assert_eq!(cfg.admin_api_keys, vec!["admin-a", "admin-b"]);
+        assert!(cfg.auth_enabled());
+        let debug = format!("{cfg:?}");
+        assert!(!debug.contains("ci-secret"));
+        assert!(!debug.contains("root-secret"));
+        assert!(!debug.contains("admin-a"));
+
+        let mut blank_admin = serve_args(None);
+        blank_admin.admin_key = Some(" , ".to_owned());
+        assert!(build_serve_security(&blank_admin).is_err());
+
+        // A colon-containing legacy secret that does not parse as scoped stays plain.
+        let plain = build_serve_security(&serve_args(Some("https://token.example"))).unwrap();
+        assert_eq!(plain.bearer_api_keys, vec!["https://token.example"]);
+        assert!(plain.named_api_keys.is_empty());
+    }
+
+    #[test]
+    fn validates_cors_allowlist_and_queue_timeout() {
+        let mut args = serve_args(None);
+        args.cors_allow_origins = vec![
+            " https://app.example ".to_owned(),
+            "https://app.example".to_owned(),
+            "http://localhost:3000".to_owned(),
+        ];
+        let cfg = build_serve_security(&args).unwrap();
+        assert_eq!(
+            cfg.cors_allow_origins,
+            vec!["https://app.example", "http://localhost:3000"]
+        );
+
+        let mut invalid = serve_args(None);
+        invalid.cors_allow_origins = vec!["app.example".to_owned()];
+        assert!(build_serve_security(&invalid).is_err());
+
+        let mut dashboard = serve_args(None);
+        dashboard.dashboard_dev_cors = true;
+        dashboard.dashboard_origins = vec![
+            "https://dash.example".to_owned(),
+            "http://localhost:5173".to_owned(),
+        ];
+        let cfg = build_serve_security(&dashboard).unwrap();
+        assert_eq!(
+            cfg.cors_allow_origins,
+            vec!["http://localhost:5173", "https://dash.example"]
+        );
+
+        let mut zero_timeout = serve_args(None);
+        zero_timeout.queue_timeout_secs = Some(0);
+        assert!(build_serve_security(&zero_timeout).is_err());
+
+        let mut with_queue = serve_args(None);
+        with_queue.max_queue = Some(64);
+        with_queue.queue_timeout_secs = Some(15);
+        let cfg = build_serve_security(&with_queue).unwrap();
+        assert_eq!(cfg.request_timeout_secs, 120);
+
+        let mut zero_models = serve_args(None);
+        zero_models.max_loaded_models = Some(0);
+        assert!(build_serve_security(&zero_models).is_err());
     }
 
     #[test]
@@ -1536,5 +2011,39 @@ mod cli_config_tests {
         let err = resolve_cli(&matches).unwrap_err();
         assert!(err.to_string().contains("failed to load config"));
         let _ = std::fs::remove_file(invalid);
+    }
+
+    #[test]
+    fn completion_scripts_generate_for_all_supported_shells() {
+        for shell in [
+            clap_complete::Shell::Bash,
+            clap_complete::Shell::Zsh,
+            clap_complete::Shell::Fish,
+            clap_complete::Shell::PowerShell,
+        ] {
+            let mut command = Cli::command();
+            let mut buffer = Vec::new();
+            clap_complete::generate(shell, &mut command, "bitos-ai", &mut buffer);
+            let text = String::from_utf8(buffer).expect("completion script is UTF-8");
+            assert!(
+                text.contains("bitos-ai"),
+                "completion script for {shell:?} must reference the binary name"
+            );
+            assert!(
+                text.contains("serve"),
+                "completion script for {shell:?} must include subcommands"
+            );
+        }
+    }
+
+    #[test]
+    fn long_version_includes_build_provenance() {
+        let command = Cli::command();
+        let version = command.get_long_version();
+        let version = version.expect("long version configured");
+        assert!(version.contains(build_info::VERSION));
+        assert!(version.contains(build_info::TARGET));
+        assert!(version.contains("commit "));
+        assert!(version.contains("features:"));
     }
 }

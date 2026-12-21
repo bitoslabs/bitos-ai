@@ -64,6 +64,14 @@ enable_ws = true
 enable_nip98_auth = false
 rate_limit_rpm = 60
 max_concurrent_requests = 16
+max_queue = 0
+queue_timeout_secs = 30
+cors_allow_origins = []
+dashboard_origins = []
+dashboard_dev_cors = false
+max_loaded_models = 1
+keep_alive_secs = 0
+lora_adapter = ""
 
 [network.nostr]
 enabled = false

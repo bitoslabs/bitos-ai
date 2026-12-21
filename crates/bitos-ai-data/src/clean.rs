@@ -35,14 +35,14 @@ pub fn detect_language(text: &str) -> Language {
         return Language::Other;
     }
 
-    let threshold = (total * 60) / 100;
-    if thai >= threshold {
+    let is_dominant = |count: usize| count * 100 >= total * 60;
+    if is_dominant(thai) {
         Language::Thai
-    } else if lao >= threshold {
+    } else if is_dominant(lao) {
         Language::Lao
-    } else if latin >= threshold {
+    } else if is_dominant(latin) {
         Language::English
-    } else if latin + thai + lao >= threshold {
+    } else if is_dominant(latin + thai + lao) {
         Language::Mixed
     } else {
         Language::Other
@@ -53,18 +53,34 @@ pub fn detect_language(text: &str) -> Language {
 #[must_use]
 pub fn strip_html_and_normalize(input: &str) -> String {
     let mut no_tags = String::with_capacity(input.len());
-    let mut in_tag = false;
-
-    for ch in input.chars() {
-        match ch {
-            '<' => in_tag = true,
-            '>' => {
-                in_tag = false;
-                no_tags.push(' ');
+    let chars: Vec<char> = input.chars().collect();
+    let mut idx = 0usize;
+    while idx < chars.len() {
+        if chars[idx] == '<' {
+            let mut end = None;
+            for (offset, &candidate) in chars.iter().enumerate().skip(idx + 1) {
+                if candidate == '>' {
+                    end = Some(offset);
+                    break;
+                }
+                if candidate == '<' {
+                    break;
+                }
             }
-            _ if !in_tag => no_tags.push(ch),
-            _ => {}
+            let looks_like_tag = end.is_some_and(|end_idx| {
+                chars
+                    .get(idx + 1)
+                    .is_some_and(|c| c.is_ascii_alphabetic() || matches!(c, '/' | '!' | '?'))
+                    && end_idx > idx + 1
+            });
+            if looks_like_tag {
+                no_tags.push(' ');
+                idx = end.unwrap_or(idx) + 1;
+                continue;
+            }
         }
+        no_tags.push(chars[idx]);
+        idx += 1;
     }
 
     let decoded = no_tags

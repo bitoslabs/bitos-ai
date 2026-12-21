@@ -126,6 +126,13 @@ impl Tokenizer for LoadedTokenizer {
             Self::Bpe(tokenizer) => tokenizer.token_raw_bytes(id),
         }
     }
+
+    fn special_token_id(&self, token: &str) -> Option<u32> {
+        match self {
+            Self::Byte(tokenizer) => ByteLevelTokenizer::special_token_id(tokenizer, token),
+            Self::Bpe(tokenizer) => BpeTokenizer::special_token_id(tokenizer, token),
+        }
+    }
 }
 
 impl SpecialTokenLookup for LoadedTokenizer {
@@ -291,11 +298,13 @@ fn has_btq_extension(path: &Path) -> bool {
 }
 
 fn load_btq_model(model_path: &Path) -> Result<(ModelConfig, LoadedModel)> {
-    let artifact = crate::cmd_quantize::read_artifact(model_path)
-        .with_context(|| format!("failed to load .btq artifact {}", model_path.display()))?;
-    let config = crate::cmd_quantize::artifact_model_config(&artifact)
+    let artifact = crate::cmd_quantize::MappedArtifact::open(model_path)
+        .with_context(|| format!("failed to map .btq artifact {}", model_path.display()))?;
+    let config = artifact
+        .model_config()
         .with_context(|| format!("failed to read model config from {}", model_path.display()))?;
-    let tensors = crate::cmd_quantize::decode_artifact_quantized_tensors(&artifact)
+    let tensors = artifact
+        .decode_quantized_tensors()
         .with_context(|| format!("failed to decode tensors from {}", model_path.display()))?;
     let model = QuantizedTransformer::from_tensors(config.clone(), &tensors)
         .map_err(anyhow::Error::from)
@@ -348,6 +357,73 @@ pub fn resolve_model_spec(spec: &Path) -> Result<ResolvedModelSpec> {
 }
 
 pub fn load_local_model(
+    model_path: Option<&Path>,
+    tokenizer_path: Option<&Path>,
+    default_demo_name: &str,
+) -> Result<LoadedLocalModel> {
+    load_local_model_with_adapter(model_path, tokenizer_path, default_demo_name, None)
+}
+
+/// Load a local model and optionally merge a `.btla` LoRA adapter into its
+/// dense weights before returning the service-ready model bundle.
+pub fn load_local_model_with_adapter(
+    model_path: Option<&Path>,
+    tokenizer_path: Option<&Path>,
+    default_demo_name: &str,
+    lora_adapter: Option<&Path>,
+) -> Result<LoadedLocalModel> {
+    let loaded = load_local_model_base(model_path, tokenizer_path, default_demo_name)?;
+    let Some(adapter_path) = lora_adapter else {
+        return Ok(loaded);
+    };
+    let dense = loaded.dequantize_f32()?;
+    let merged = apply_lora_adapter_to_model(dense, adapter_path, Some(&loaded.model_name))?;
+    Ok(LoadedLocalModel {
+        config: loaded.config,
+        model: LoadedModel::f32(merged),
+        tokenizer: loaded.tokenizer,
+        model_name: loaded.model_name,
+    })
+}
+
+/// Decode a `.btla` LoRA adapter and merge it into `model`'s attention projections.
+pub fn apply_lora_adapter_to_model(
+    mut model: TransformerLM,
+    adapter_path: &Path,
+    base_model_name: Option<&str>,
+) -> Result<TransformerLM> {
+    use bitos_ai_net::p2p::{LinearMergeConfig, LoraAdapter, LoraMergeMethod, merge_lora_adapters};
+
+    let bytes = std::fs::read(adapter_path)
+        .with_context(|| format!("failed to read LoRA adapter {}", adapter_path.display()))?;
+    if bytes.is_empty() {
+        bail!("LoRA adapter file {} is empty", adapter_path.display());
+    }
+    let adapter = LoraAdapter::decode(&bytes)
+        .with_context(|| format!("failed to decode LoRA adapter {}", adapter_path.display()))?;
+    if let (Some(declared), Some(actual)) = (adapter.base_model.as_deref(), base_model_name)
+        && declared != actual
+    {
+        bail!(
+            "LoRA adapter `{}` targets base model `{declared}`, but loaded model is `{actual}`",
+            adapter.id
+        );
+    }
+    let merged = merge_lora_adapters(
+        &[adapter],
+        &LoraMergeMethod::Linear(LinearMergeConfig::default()),
+    )
+    .with_context(|| {
+        format!(
+            "failed to merge LoRA adapter {} into model weights",
+            adapter_path.display()
+        )
+    })?;
+    crate::cmd_lora::apply_deltas_to_model(&mut model, &merged.deltas)?;
+    Ok(model)
+}
+
+fn load_local_model_base(
     model_path: Option<&Path>,
     tokenizer_path: Option<&Path>,
     default_demo_name: &str,

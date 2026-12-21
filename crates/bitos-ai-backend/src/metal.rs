@@ -23,6 +23,8 @@ mod macos_ffi {
         TensorStorage,
     };
 
+    // SAFETY: These extern declarations match the C ABI implemented in
+    // `src/metal_bridge.m`; callers uphold each function's pointer/ownership contract.
     unsafe extern "C" {
         fn bitos_metal_create_context() -> *mut c_void;
         fn bitos_metal_destroy_context(ctx: *mut c_void);
@@ -213,6 +215,23 @@ mod macos_ffi {
         bytes: usize,
     }
 
+    /// Borrowed or newly-uploaded Metal buffer for a kernel call.
+    pub enum MetalBufferRef<'a> {
+        Borrowed(&'a MetalBuffer),
+        Owned(MetalBuffer),
+    }
+
+    impl std::ops::Deref for MetalBufferRef<'_> {
+        type Target = MetalBuffer;
+
+        fn deref(&self) -> &Self::Target {
+            match self {
+                Self::Borrowed(buf) => buf,
+                Self::Owned(buf) => buf,
+            }
+        }
+    }
+
     // SAFETY: Retained `MTLBuffer` handles are reference-counted and safe to transfer across threads;
     // GPU dispatches synchronize via `waitUntilCompleted` before CPU reads.
     unsafe impl Send for MetalBuffer {}
@@ -303,14 +322,63 @@ mod macos_ffi {
         })
     }
 
+    pub fn validate_metal_f32_view(tensor: &Tensor) -> BackendResult<&MetalBuffer> {
+        if tensor.dtype() != DType::F32 {
+            return Err(BackendError::UnsupportedDType {
+                device: tensor.device(),
+                dtype: tensor.dtype(),
+            });
+        }
+        if tensor.offset() != 0 || !tensor.is_contiguous() {
+            return Err(BackendError::InvalidShape {
+                reason: "Metal kernels require a contiguous F32 tensor with zero offset".into(),
+            });
+        }
+        let TensorStorage::Device(dev) = tensor.storage() else {
+            return Err(BackendError::DeviceMismatch {
+                expected: Device::Metal { index: 0 },
+                actual: tensor.device(),
+            });
+        };
+        let buf =
+            dev.downcast_ref::<MetalBuffer>()
+                .ok_or_else(|| BackendError::TransferFailed {
+                    from: tensor.device(),
+                    to: Device::Metal { index: 0 },
+                    reason: "device storage is not a MetalBuffer".into(),
+                })?;
+        let needed = tensor
+            .numel()
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| BackendError::InvalidShape {
+                reason: "Metal tensor byte size overflow".into(),
+            })?;
+        if buf.bytes < needed {
+            return Err(BackendError::TransferFailed {
+                from: tensor.device(),
+                to: Device::Cpu,
+                reason: format!(
+                    "Metal buffer too small: need {needed} bytes, have {}",
+                    buf.bytes
+                ),
+            });
+        }
+        Ok(buf)
+    }
+
     pub fn ensure_metal_f32_buffer<'a>(
         ctx: &Arc<MetalContext>,
         tensor: &'a Tensor,
-    ) -> BackendResult<(std::borrow::Cow<'a, MetalBuffer>, bool)> {
-        if let TensorStorage::Device(dev) = tensor.storage()
-            && let Some(buf) = dev.downcast_ref::<MetalBuffer>()
-        {
-            return Ok((std::borrow::Cow::Borrowed(buf), true));
+    ) -> BackendResult<(MetalBufferRef<'a>, bool)> {
+        if matches!(tensor.storage(), TensorStorage::Device(_)) {
+            let buf = validate_metal_f32_view(tensor)?;
+            return Ok((MetalBufferRef::Borrowed(buf), true));
+        }
+        if tensor.dtype() != DType::F32 {
+            return Err(BackendError::UnsupportedDType {
+                device: tensor.device(),
+                dtype: tensor.dtype(),
+            });
         }
         let vals = tensor
             .to_vec_f32()
@@ -319,19 +387,15 @@ mod macos_ffi {
                 to: Device::Metal { index: 0 },
                 reason: e.to_string(),
             })?;
-        let buf = ctx.alloc_buffer(vals.len() * std::mem::size_of::<f32>())?;
+        let bytes = vals
+            .len()
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or_else(|| BackendError::InvalidShape {
+                reason: "Metal upload byte size overflow".into(),
+            })?;
+        let buf = ctx.alloc_buffer(bytes)?;
         buf.copy_from_f32_slice(&vals)?;
-        Ok((std::borrow::Cow::Owned(buf), false))
-    }
-
-    impl Clone for MetalBuffer {
-        fn clone(&self) -> Self {
-            // `Cow::Borrowed` never invokes clone; unreachable in normal paths.
-            Self {
-                raw: self.raw,
-                bytes: self.bytes,
-            }
-        }
+        Ok((MetalBufferRef::Owned(buf), false))
     }
 }
 
@@ -483,6 +547,12 @@ impl Backend for MetalBackend {
     fn allocate(&self, shape: &Shape, dtype: DType) -> BackendResult<Tensor> {
         #[cfg(target_os = "macos")]
         {
+            if dtype != DType::F32 {
+                return Err(BackendError::UnsupportedDType {
+                    device: Device::Metal { index: 0 },
+                    dtype,
+                });
+            }
             let numel = shape.numel().map_err(|e| BackendError::InvalidShape {
                 reason: e.to_string(),
             })?;
@@ -532,25 +602,43 @@ impl Backend for MetalBackend {
                     ),
                 });
             }
-            let batch: usize = batch_dims.iter().product::<usize>().max(1);
+            let batch: usize = batch_dims
+                .iter()
+                .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+                .ok_or_else(|| BackendError::InvalidShape {
+                    reason: "metal::matmul batch size overflow".into(),
+                })?
+                .max(1);
             let mut out_dims = batch_dims.to_vec();
             out_dims.push(m);
             out_dims.push(n);
             let out_shape = Shape::new(out_dims);
-            let out_numel = batch * m * n;
+            let out_numel = out_shape.numel().map_err(|e| BackendError::InvalidShape {
+                reason: e.to_string(),
+            })?;
+            let out_bytes = out_numel
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| BackendError::InvalidShape {
+                    reason: "metal::matmul output byte size overflow".into(),
+                })?;
+            let to_u32 = |value: usize, label: &str| {
+                u32::try_from(value).map_err(|_| BackendError::InvalidShape {
+                    reason: format!("metal::matmul {label} exceeds u32"),
+                })
+            };
+            let dims = [
+                to_u32(batch, "batch")?,
+                to_u32(m, "m")?,
+                to_u32(k, "k")?,
+                to_u32(n, "n")?,
+            ];
 
             let (l_buf, l_metal) = macos_ffi::ensure_metal_f32_buffer(&self.ctx, lhs)?;
             let (r_buf, r_metal) = macos_ffi::ensure_metal_f32_buffer(&self.ctx, rhs)?;
-            let out_buf = self
-                .ctx
-                .alloc_buffer(out_numel * std::mem::size_of::<f32>())?;
+            let out_buf = self.ctx.alloc_buffer(out_bytes)?;
 
-            self.ctx.dispatch_matmul_f32(
-                &l_buf,
-                &r_buf,
-                &out_buf,
-                [batch as u32, m as u32, k as u32, n as u32],
-            )?;
+            self.ctx
+                .dispatch_matmul_f32(&l_buf, &r_buf, &out_buf, dims)?;
 
             if l_metal && r_metal {
                 macos_ffi::wrap_metal_tensor(out_shape, DType::F32, out_buf)
@@ -577,6 +665,16 @@ impl Backend for MetalBackend {
         {
             match target {
                 Device::Metal { index: 0 } => {
+                    if matches!(tensor.storage(), TensorStorage::Device(_)) {
+                        macos_ffi::validate_metal_f32_view(tensor)?;
+                        return Ok(tensor.clone());
+                    }
+                    if tensor.dtype() != DType::F32 {
+                        return Err(BackendError::UnsupportedDType {
+                            device: Device::Metal { index: 0 },
+                            dtype: tensor.dtype(),
+                        });
+                    }
                     let vals = tensor
                         .to_vec_f32()
                         .map_err(|e| BackendError::TransferFailed {
@@ -584,16 +682,19 @@ impl Backend for MetalBackend {
                             to: target,
                             reason: e.to_string(),
                         })?;
-                    let buf = self
-                        .ctx
-                        .alloc_buffer(vals.len() * std::mem::size_of::<f32>())?;
+                    let bytes = vals
+                        .len()
+                        .checked_mul(std::mem::size_of::<f32>())
+                        .ok_or_else(|| BackendError::InvalidShape {
+                            reason: "Metal copy byte size overflow".into(),
+                        })?;
+                    let buf = self.ctx.alloc_buffer(bytes)?;
                     buf.copy_from_f32_slice(&vals)?;
                     macos_ffi::wrap_metal_tensor(tensor.shape().clone(), DType::F32, buf)
                 }
                 Device::Cpu => {
-                    if let TensorStorage::Device(dev) = tensor.storage()
-                        && let Some(buf) = dev.downcast_ref::<macos_ffi::MetalBuffer>()
-                    {
+                    if matches!(tensor.storage(), TensorStorage::Device(_)) {
+                        let buf = macos_ffi::validate_metal_f32_view(tensor)?;
                         let data = buf.to_f32_vec(tensor.numel())?;
                         return Tensor::from_storage(
                             tensor.shape().clone(),

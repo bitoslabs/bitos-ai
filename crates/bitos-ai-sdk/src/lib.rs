@@ -48,7 +48,9 @@ pub use local::LocalClient;
 pub use marketplace::{
     EscrowEntry, EscrowState, JobAssignment, JobRequirements, MarketplaceDeposit,
     MarketplaceJobReceipt, MarketplaceJobRequest, MarketplaceJobs, MarketplaceTick, PaymentRail,
-    SettlementRecord, TokenEstimate, WorkerProfile, WorkerStatus,
+    PricingUnit, SERVICE_DATA_RELAY, SERVICE_GENERAL_COMPUTE, SERVICE_IMAGE_GEN,
+    SERVICE_IOT_SENSOR, SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing, SettlementRecord,
+    SplitParticipant, SplitSettlement, SplitShare, TokenEstimate, WorkerProfile, WorkerStatus,
 };
 pub use nostr::{DEFAULT_NOSTR_MAX_POLLS, DEFAULT_NOSTR_POLL_DELAY_MS, NostrClient};
 pub use types::{

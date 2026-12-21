@@ -111,6 +111,10 @@ impl Tokenizer for ByteLevelTokenizer {
             None
         }
     }
+
+    fn special_token_id(&self, token: &str) -> Option<u32> {
+        ByteLevelTokenizer::special_token_id(self, token)
+    }
 }
 
 #[cfg(test)]

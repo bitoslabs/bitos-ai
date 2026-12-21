@@ -57,8 +57,8 @@ CHAT_ARGS ?=
 SERVE_ARGS ?=
 ARGS ?=
 
-.PHONY: help build build-release build-metal build-edge build-full info check \
-	fmt fmt-check clippy test test-backend test-chat test-e2e all-features \
+.PHONY: help package-support package-release build build-release build-metal build-edge build-full info check \
+	fmt fmt-check clippy test test-backend test-chat test-e2e test-multi-e2e e2e-verify all-features \
 	edge-check e2e e2e-local pipeline tokenizer data data-nostr-sync train \
 	bench-m1 eval chat chat-demo chat-model hello hello-lao serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
@@ -83,6 +83,8 @@ help:
 	@echo "  make test-backend      CPU + SIMD backend tests"
 	@echo "  make test-chat         Chat unit tests"
 	@echo "  make test-e2e          CLI e2e tests"
+	@echo "  make test-multi-e2e    Multi-process E2E suite (serve/blossom/chat/marketplace/worker/p2p)"
+	@echo "  make e2e-verify        Full E2E harness with JSON telemetry report (docs/E2E_MULTI_DEVICE.md)"
 	@echo "  make all-features      cargo check --workspace --all-features"
 	@echo "  make edge-check        Raspberry Pi / edge feature-profile check"
 	@echo "  make check             Full CI verification suite"
@@ -120,6 +122,8 @@ help:
 	@echo "  make marketplace ARGS=\"...\" Marketplace API client"
 	@echo "  make p2p ARGS=\"...\"         p2p keygen|signal|discover"
 	@echo "  make cli ARGS=\"...\"         Run any bitos-ai command directly"
+	@echo "  make package-release        Package release tarball into dist/"
+	@echo "  make package-support        Write redacted doctor support bundle"
 	@echo ""
 	@echo "Cleanup:"
 	@echo "  make clean             cargo clean"
@@ -190,6 +194,12 @@ test-chat:
 
 test-e2e:
 	$(CARGO) test -p bitos-ai-cli e2e
+
+test-multi-e2e:
+	$(CARGO) test -p bitos-ai-cli --test multi_process_e2e
+
+e2e-verify: $(BUILD_TARGET)
+	python3 scripts/e2e_verify.py --binary "$(abspath $(BIN))" --report e2e-telemetry-report.json
 
 all-features:
 	$(CARGO) check --workspace --all-features
@@ -320,6 +330,12 @@ marketplace: $(BUILD_TARGET)
 
 p2p: $(BUILD_TARGET)
 	$(BIN) p2p $(ARGS)
+
+package-support: $(BUILD_TARGET)
+	$(BIN) doctor --bundle $(ARGS)
+
+package-release:
+	TARGET="$(shell rustc -vV | awk '/^host:/ {print $$2}')" OUT_DIR=dist scripts/package-release.sh
 
 cli: $(BUILD_TARGET)
 	$(BIN) $(ARGS)

@@ -11,7 +11,7 @@ use bitos_ai_tokenizer::{SpecialTokenLookup, SpecialTokens, Tokenizer};
 use futures_util::Stream;
 use tokio::sync::mpsc;
 
-use crate::engine::StopReason;
+use crate::engine::{StopReason, find_earliest_stop};
 use crate::error::{InferError, InferResult};
 use crate::inference_model::InferenceModel;
 use crate::sampler::{Sampler, SamplingConfig, StandardSampler};
@@ -141,6 +141,7 @@ where
     TokenStream { rx }
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_stream_worker<T>(
     model: &dyn InferenceModel,
     tokenizer: &T,
@@ -178,6 +179,13 @@ where
     let mut sampler = StandardSampler::new(config.clone())?;
     let eos_id = tokenizer.lookup_special_token(SpecialTokens::EOS);
     let vocab = model.config().vocab_size;
+    let max_stop_len = config
+        .stop_sequences
+        .iter()
+        .filter(|stop| !stop.is_empty())
+        .map(String::len)
+        .max()
+        .unwrap_or(0);
 
     let mut cache = model.new_kv_cache();
     let prompt_usize: Vec<usize> = prompt_ids.iter().map(|&id| id as usize).collect();
@@ -189,13 +197,27 @@ where
 
     let mut history = prompt_ids;
     let mut utf8 = Utf8StreamDecoder::new();
+    // Decoded text withheld so a stop sequence spanning token boundaries is never
+    // partially emitted to the client.
+    let mut pending_text = String::new();
     let mut emitted = 0usize;
 
     for _ in 0..config.max_new_tokens {
+        if cache.seq_len() >= max_seq_len {
+            let mut tail = std::mem::take(&mut pending_text);
+            tail.push_str(&utf8.flush());
+            let _ = tx.blocking_send(Ok(StreamChunk {
+                token_id: None,
+                text_delta: tail,
+                stop_reason: Some(StopReason::ContextLimit),
+            }));
+            return Ok(());
+        }
         let next_tok = sampler.sample(&next_logits, &history)?;
 
         if eos_id == Some(next_tok) {
-            let tail = utf8.flush();
+            let mut tail = std::mem::take(&mut pending_text);
+            tail.push_str(&utf8.flush());
             let _ = tx.blocking_send(Ok(StreamChunk {
                 token_id: None,
                 text_delta: tail,
@@ -215,18 +237,40 @@ where
             piece.push_str(&tokenizer.decode(&[next_tok])?);
             piece
         };
+        pending_text.push_str(&delta);
 
-        let is_last = emitted >= config.max_new_tokens || cache.seq_len() >= max_seq_len;
+        // Check custom stop sequences across the full withheld suffix.
+        if max_stop_len > 0
+            && let Some((pos, matched)) = find_earliest_stop(&pending_text, &config.stop_sequences)
+        {
+            let text_delta: String = pending_text.drain(..pos).collect();
+            pending_text.clear();
+            let _ = tx.blocking_send(Ok(StreamChunk {
+                token_id: Some(next_tok),
+                text_delta,
+                stop_reason: Some(StopReason::StopSequence(matched)),
+            }));
+            return Ok(());
+        }
+
+        let context_limit = cache.seq_len() + 1 >= max_seq_len;
+        let is_last = emitted >= config.max_new_tokens || context_limit;
         let stop_reason = if emitted >= config.max_new_tokens {
             Some(StopReason::MaxNewTokens)
-        } else if cache.seq_len() >= max_seq_len {
+        } else if context_limit {
             Some(StopReason::ContextLimit)
         } else {
             None
         };
 
-        let mut text_delta = delta;
+        let mut text_delta = if max_stop_len > 0 {
+            take_stop_safe_prefix(&mut pending_text, max_stop_len)
+        } else {
+            std::mem::take(&mut pending_text)
+        };
         if is_last {
+            text_delta.push_str(&pending_text);
+            pending_text.clear();
             text_delta.push_str(&utf8.flush());
         }
 
@@ -251,6 +295,17 @@ where
     }
 
     Ok(())
+}
+
+/// Emit all but a trailing `max_stop_len - 1` byte window of `pending`, rounding down
+/// to a UTF-8 character boundary so no multi-byte character is split.
+pub(crate) fn take_stop_safe_prefix(pending: &mut String, max_stop_len: usize) -> String {
+    let keep = max_stop_len.saturating_sub(1);
+    let mut emit_len = pending.len().saturating_sub(keep);
+    while emit_len > 0 && !pending.is_char_boundary(emit_len) {
+        emit_len -= 1;
+    }
+    pending.drain(..emit_len).collect()
 }
 
 #[cfg(test)]
@@ -279,6 +334,95 @@ mod tests {
         }
         assembled.push_str(&dec.flush());
         assert_eq!(assembled, text);
+    }
+
+    struct ScriptedTokenizerModel {
+        config: ModelConfig,
+        tokens: std::sync::Mutex<std::collections::VecDeque<usize>>,
+    }
+
+    impl InferenceModel for ScriptedTokenizerModel {
+        fn config(&self) -> &ModelConfig {
+            &self.config
+        }
+
+        fn forward_logits(
+            &self,
+            _token_ids: &[usize],
+            batch_size: usize,
+            seq_len: usize,
+            _cache: &mut bitos_ai_model::ModelKvCache,
+        ) -> InferResult<bitos_ai_core::Tensor> {
+            let vocab = self.config.vocab_size;
+            let mut data = vec![0.0f32; batch_size * seq_len * vocab];
+            let next = self
+                .tokens
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .pop_front()
+                .unwrap_or(0);
+            let last = data.len() - vocab + next.min(vocab.saturating_sub(1));
+            data[last] = 10.0;
+            Ok(bitos_ai_core::Tensor::from_slice(
+                &data,
+                [batch_size, seq_len, vocab],
+            )?)
+        }
+    }
+
+    #[tokio::test]
+    async fn async_token_stream_applies_stop_sequences_without_partial_emission() {
+        let tok = Arc::new(ByteLevelTokenizer::new());
+        let vocab = tok.vocab_size();
+        let config = ModelConfig {
+            vocab_size: vocab,
+            d_model: 32,
+            n_layers: 1,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 64,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let ids: Vec<usize> = "Hello"
+            .chars()
+            .flat_map(|ch| tok.encode(&ch.to_string()).unwrap())
+            .map(|id| id as usize)
+            .collect();
+        let model: Arc<dyn InferenceModel> = Arc::new(ScriptedTokenizerModel {
+            config,
+            tokens: std::sync::Mutex::new(ids.into_iter().collect()),
+        });
+        let sampling = SamplingConfig {
+            temperature: 0.0,
+            top_k: 0,
+            top_p: 1.0,
+            min_p: 0.0,
+            repetition_penalty: 1.0,
+            frequency_penalty: 0.0,
+            presence_penalty: 0.0,
+            max_new_tokens: 8,
+            seed: 0,
+            stop_sequences: vec!["llo".to_owned()],
+        };
+
+        let mut stream = generate_stream(model, tok, "x".to_owned(), sampling);
+        let mut text = String::new();
+        let mut stop_reason = None;
+        while let Some(item) = stream.next().await {
+            let chunk = item.unwrap();
+            text.push_str(&chunk.text_delta);
+            if let Some(reason) = chunk.stop_reason {
+                stop_reason = Some(reason);
+            }
+        }
+        assert_eq!(text, "He");
+        assert_eq!(
+            stop_reason,
+            Some(StopReason::StopSequence("llo".to_owned()))
+        );
     }
 
     #[tokio::test]

@@ -9,6 +9,7 @@ use std::collections::HashMap;
 use serde::{Deserialize, Serialize};
 
 use crate::error::{NetError, NetResult};
+use crate::marketplace::types::{PricingUnit, ServiceMode, ServicePricing, default_service_types};
 use crate::nostr::event::{NostrEvent, NostrFilter};
 use crate::nostr::keys::NostrKeypair;
 use crate::nostr::relay_pool::{RelayPool, RelayTransport};
@@ -55,6 +56,18 @@ pub struct NodeCapability {
     pub x25519_pubkey_hex: Option<String>,
     pub status: NodeStatus,
     pub updated_at: u64,
+    /// General service types advertised by this node (e.g. `llm-inference`, `iot-sensor`).
+    #[serde(default = "default_service_types")]
+    pub service_types: Vec<String>,
+    /// Commercial mode (`paid`, `free`, or `pool`).
+    #[serde(default)]
+    pub mode: ServiceMode,
+    /// Generalized `(amount_msats, unit)` price.
+    #[serde(default)]
+    pub pricing: ServicePricing,
+    /// Coarse hardware class (e.g. `esp32`, `rpi5-8gb`, `apple-m1`, `gpu-cuda`).
+    #[serde(default)]
+    pub hardware_class: String,
 }
 
 /// Filter criteria for discovering matching AI providers from relays.
@@ -65,9 +78,52 @@ pub struct CapabilityQuery {
     pub max_price_msats: Option<u64>,
     pub min_vram_mb: Option<u64>,
     pub only_available: bool,
+    /// Required service type (e.g. `llm-inference`, `iot-sensor`).
+    pub service: Option<String>,
+    /// Required commercial mode.
+    pub mode: Option<ServiceMode>,
+    /// Required hardware class (e.g. `esp32`, `rpi5-8gb`, `gpu-cuda`).
+    pub hardware_class: Option<String>,
 }
 
 impl NodeCapability {
+    /// Fill generalized fields for legacy LLM-only announcements.
+    pub fn normalize_legacy(&mut self) {
+        if self.service_types.is_empty() {
+            self.service_types = default_service_types();
+        }
+        if self.hardware_class.trim().is_empty() {
+            self.hardware_class = if self.vram_mb > 0 {
+                "gpu-cuda".to_owned()
+            } else if (16_384..32_768).contains(&self.ram_mb) {
+                "rpi5-8gb".to_owned()
+            } else {
+                "cpu-x86".to_owned()
+            };
+        }
+        if self.pricing == ServicePricing::default() {
+            if self.price_msats_per_1k_tokens > 0 {
+                self.pricing = ServicePricing::per_1k_tokens(self.price_msats_per_1k_tokens);
+            } else {
+                self.pricing = ServicePricing::free();
+                self.mode = ServiceMode::Free;
+            }
+        }
+        if self.mode == ServiceMode::Free {
+            self.pricing = ServicePricing::free();
+        }
+    }
+
+    /// Effective pricing, normalizing legacy price-only announcements on the fly.
+    #[must_use]
+    pub fn effective_pricing(&self) -> ServicePricing {
+        if self.pricing == ServicePricing::default() && self.price_msats_per_1k_tokens > 0 {
+            ServicePricing::per_1k_tokens(self.price_msats_per_1k_tokens)
+        } else {
+            self.pricing
+        }
+    }
+
     /// Build and sign a replaceable `kind: 31990` Nostr announcement event.
     pub fn to_signed_event(&self, keys: &NostrKeypair) -> NetResult<NostrEvent> {
         let content = serde_json::to_string(self)
@@ -82,6 +138,18 @@ impl NodeCapability {
         }
         for q in &self.quantizations {
             tags.push(vec!["quant".to_owned(), q.clone()]);
+        }
+        for service in &self.service_types {
+            tags.push(vec!["service".to_owned(), service.clone()]);
+        }
+        tags.push(vec!["mode".to_owned(), self.mode.as_str().to_owned()]);
+        let pricing = self.effective_pricing();
+        tags.push(vec![
+            "pricing".to_owned(),
+            format!("{}:{}", pricing.amount_msats, pricing.unit.as_str()),
+        ]);
+        if !self.hardware_class.trim().is_empty() {
+            tags.push(vec!["hardware".to_owned(), self.hardware_class.clone()]);
         }
 
         NostrEvent::new_signed(keys, KIND_NODE_CAPABILITY, tags, content)
@@ -100,6 +168,7 @@ impl NodeCapability {
         // Bind the capability record authoritatively to the signed event pubkey/timestamp.
         cap.node_pubkey.clone_from(&event.pubkey);
         cap.updated_at = event.created_at;
+        cap.normalize_legacy();
         Ok(cap)
     }
 
@@ -120,8 +189,25 @@ impl NodeCapability {
         {
             return false;
         }
+        if let Some(ref service) = query.service
+            && !self.service_types.iter().any(|s| s == service)
+        {
+            return false;
+        }
+        if let Some(mode) = query.mode
+            && self.mode != mode
+        {
+            return false;
+        }
+        if let Some(ref hardware) = query.hardware_class
+            && !self.hardware_class.eq_ignore_ascii_case(hardware)
+        {
+            return false;
+        }
+        let pricing = self.effective_pricing();
         if let Some(max_price) = query.max_price_msats
-            && self.price_msats_per_1k_tokens > max_price
+            && pricing.unit != PricingUnit::Free
+            && pricing.amount_msats > max_price
         {
             return false;
         }
@@ -181,8 +267,9 @@ impl<T: RelayTransport> CapabilityRegistry<T> {
             .collect();
 
         matched.sort_by(|a, b| {
-            a.price_msats_per_1k_tokens
-                .cmp(&b.price_msats_per_1k_tokens)
+            a.effective_pricing()
+                .amount_msats
+                .cmp(&b.effective_pricing().amount_msats)
                 .then_with(|| b.vram_mb.cmp(&a.vram_mb))
                 .then_with(|| a.node_pubkey.cmp(&b.node_pubkey))
         });

@@ -401,6 +401,7 @@ impl<'a> SpeculativeDecoder<'a> {
         Ok(prompt_ids)
     }
 
+    #[allow(clippy::too_many_lines)]
     fn generate_stream_core(
         &self,
         prompt_ids: &[usize],
@@ -412,9 +413,19 @@ impl<'a> SpeculativeDecoder<'a> {
 
         let eos_id = self
             .tokenizer
-            .encode(SpecialTokens::EOS)
-            .ok()
-            .and_then(|v| (v.len() == 1).then_some(v[0]));
+            .special_token_id(SpecialTokens::EOS)
+            .or_else(|| {
+                self.tokenizer
+                    .encode(SpecialTokens::EOS)
+                    .ok()
+                    .and_then(|v| (v.len() == 1).then_some(v[0]))
+            });
+        let max_seq_len = self
+            .draft_model
+            .config()
+            .max_seq_len
+            .min(self.target_model.config().max_seq_len);
+        let max_context_new = max_seq_len.saturating_sub(prompt_ids.len());
 
         let mut rng = SeededRng::new(config.seed);
         let mut draft_cache = self.draft_model.new_kv_cache();
@@ -432,8 +443,11 @@ impl<'a> SpeculativeDecoder<'a> {
         let mut generated: Vec<u32> = Vec::with_capacity(config.max_new_tokens);
         let greedy = config.temperature == 0.0;
 
-        while generated.len() < config.max_new_tokens {
-            let k = config.draft_k.min(config.max_new_tokens - generated.len());
+        while generated.len() < config.max_new_tokens && generated.len() < max_context_new {
+            let k = config
+                .draft_k
+                .min(config.max_new_tokens - generated.len())
+                .min(max_context_new - generated.len());
             let base_seq_len = target_cache.seq_len();
 
             let (draft_tokens, draft_probs) = self.propose_draft_tokens(
@@ -471,11 +485,14 @@ impl<'a> SpeculativeDecoder<'a> {
                 }
                 generated.push(tok);
                 self.emit_token_delta(tok, &mut utf8, &mut text, on_delta)?;
-                if generated.len() >= config.max_new_tokens {
+                if generated.len() >= config.max_new_tokens || generated.len() >= max_context_new {
                     break;
                 }
             }
-            if hit_eos || generated.len() >= config.max_new_tokens {
+            if hit_eos
+                || generated.len() >= config.max_new_tokens
+                || generated.len() >= max_context_new
+            {
                 break;
             }
 
@@ -491,7 +508,7 @@ impl<'a> SpeculativeDecoder<'a> {
             }
             generated.push(next_tok);
             self.emit_token_delta(next_tok, &mut utf8, &mut text, on_delta)?;
-            if generated.len() >= config.max_new_tokens {
+            if generated.len() >= config.max_new_tokens || generated.len() >= max_context_new {
                 break;
             }
 
@@ -820,5 +837,29 @@ mod tests {
         assert_eq!(output.text, "");
         assert_eq!(chunks, Vec::<String>::new());
         assert_eq!(output.metrics.total_tokens, 0);
+    }
+    #[test]
+    fn speculative_generation_never_exceeds_model_context_window() {
+        let tok = ByteLevelTokenizer::new();
+        let cfg = tiny_cfg(1, tok.vocab_size());
+        let draft = zero_logits_model(&cfg, 1);
+        let target = zero_logits_model(&cfg, 2);
+        let decoder = SpeculativeDecoder::new(&draft, &target, &tok).unwrap();
+        let config = SpeculativeConfig {
+            draft_k: 4,
+            max_new_tokens: 8,
+            temperature: 0.0,
+            seed: 7,
+        };
+
+        // Prompt leaves room for exactly one new token before max_seq_len = 128.
+        let mut prompt = vec![1usize; cfg.max_seq_len - 1];
+        let out = decoder.generate_from_ids(&prompt, config).unwrap();
+        assert_eq!(out.generated_tokens.len(), 1);
+
+        // Prompt already at max_seq_len must return cleanly with zero new tokens.
+        prompt.push(2);
+        let out = decoder.generate_from_ids(&prompt, config).unwrap();
+        assert_eq!(out.generated_tokens, Vec::<u32>::new());
     }
 }

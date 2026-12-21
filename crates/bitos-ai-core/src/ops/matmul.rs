@@ -152,8 +152,9 @@ fn fma_row(a: f32, rhs: &[f32], out: &mut [f32]) {
     #[cfg(target_arch = "x86_64")]
     {
         if std::is_x86_feature_detected!("avx2") && std::is_x86_feature_detected!("fma") {
-            // SAFETY: Runtime check above verified AVX2 and FMA support on this CPU,
-            // and `rhs.len() == out.len()` is validated by `debug_assert_eq!` above.
+            // SAFETY: Runtime check above verified AVX2 and FMA support on this CPU;
+            // `fma_row_avx2` clamps to the shorter slice length and `rhs`/`out` are
+            // non-overlapping immutable/mutable borrows.
             unsafe { fma_row_avx2(a, rhs, out) };
             return;
         }
@@ -208,6 +209,11 @@ fn fma_row_neon(a: f32, rhs: &[f32], out: &mut [f32]) {
 
 #[cfg(target_arch = "x86_64")]
 #[allow(unsafe_code)]
+/// # Safety
+///
+/// Caller must ensure the CPU supports AVX2 and FMA (checked at runtime by
+/// `is_x86_feature_detected!`). Bounds are clamped with `.min()` below, so any
+/// slice lengths and non-overlapping `rhs`/`out` borrows are safe.
 #[target_feature(enable = "avx2,fma")]
 unsafe fn fma_row_avx2(a: f32, rhs: &[f32], out: &mut [f32]) {
     use std::arch::x86_64::{_mm256_fmadd_ps, _mm256_loadu_ps, _mm256_set1_ps, _mm256_storeu_ps};

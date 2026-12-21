@@ -120,7 +120,9 @@ impl BpeTokenizer {
             for entry in hf_merges {
                 let (left_str, right_str) = if let Some(s) = entry.as_str() {
                     let Some((l, r)) = s.split_once(' ') else {
-                        continue;
+                        return Err(TokenizerError::Serialization(format!(
+                            "malformed HuggingFace BPE merge entry `{s}`"
+                        )));
                     };
                     (l, r)
                 } else if let Some(arr) = entry.as_array()
@@ -129,22 +131,33 @@ impl BpeTokenizer {
                 {
                     (l, r)
                 } else {
-                    continue;
+                    return Err(TokenizerError::Serialization(
+                        "malformed HuggingFace BPE merge entry (expected string or [left, right])"
+                            .into(),
+                    ));
                 };
 
                 let left_bytes = decode_hf_token_bytes(left_str, &u2b);
                 let right_bytes = decode_hf_token_bytes(right_str, &u2b);
 
-                if let (Some(&left_id), Some(&right_id)) =
+                let (Some(&left_id), Some(&right_id)) =
                     (bytes_to_id.get(&left_bytes), bytes_to_id.get(&right_bytes))
-                {
-                    let new_id = (BASE_BYTE_VOCAB_SIZE + merges.len()) as u32;
-                    let mut combined = Vec::with_capacity(left_bytes.len() + right_bytes.len());
-                    combined.extend_from_slice(&left_bytes);
-                    combined.extend_from_slice(&right_bytes);
-                    merges.push((left_id, right_id));
-                    bytes_to_id.insert(combined, new_id);
+                else {
+                    return Err(TokenizerError::Serialization(format!(
+                        "HuggingFace BPE merge references unknown token `{left_str}` + `{right_str}`"
+                    )));
+                };
+                let new_id = (BASE_BYTE_VOCAB_SIZE + merges.len()) as u32;
+                let mut combined = Vec::with_capacity(left_bytes.len() + right_bytes.len());
+                combined.extend_from_slice(&left_bytes);
+                combined.extend_from_slice(&right_bytes);
+                if bytes_to_id.contains_key(&combined) {
+                    return Err(TokenizerError::Serialization(format!(
+                        "HuggingFace BPE merge produces duplicate token bytes for `{left_str}` + `{right_str}`"
+                    )));
                 }
+                merges.push((left_id, right_id));
+                bytes_to_id.insert(combined, new_id);
             }
         }
 

@@ -43,4 +43,8 @@ pub enum InferError {
     /// Underlying quantization error.
     #[error(transparent)]
     Quant(#[from] QuantError),
+
+    /// Distributed pipeline/worker transport error.
+    #[error("distributed inference error: {0}")]
+    Distributed(String),
 }

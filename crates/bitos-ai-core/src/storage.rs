@@ -90,11 +90,73 @@ impl fmt::Debug for OpaqueDeviceStorage {
     }
 }
 
+/// Read-only `f32` storage backed by a shared immutable byte buffer (e.g. mmap).
+///
+/// The backing buffer is validated for alignment, bounds, and native little-endian
+/// layout in [`TensorStorage::from_mapped_f32`], so slicing is zero-copy and safe.
+#[derive(Clone)]
+pub struct MappedF32Storage {
+    bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+    byte_offset: usize,
+    len: usize,
+}
+
+impl fmt::Debug for MappedF32Storage {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MappedF32Storage")
+            .field("byte_offset", &self.byte_offset)
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MappedF32Storage {
+    /// Number of `f32` elements exposed by this view.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when the view contains no elements.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Byte range within the backing buffer.
+    #[must_use]
+    pub const fn byte_range(&self) -> (usize, usize) {
+        (
+            self.byte_offset,
+            self.byte_offset + self.len * std::mem::size_of::<f32>(),
+        )
+    }
+
+    /// Borrow the mapped bytes as a native little-endian `f32` slice.
+    #[must_use]
+    #[allow(clippy::cast_ptr_alignment)]
+    pub fn as_f32_slice(&self) -> &[f32] {
+        let bytes: &[u8] = AsRef::<[u8]>::as_ref(self.bytes.as_ref());
+        let (start, end) = self.byte_range();
+        let slice = &bytes[start..end];
+        // SAFETY: The constructor validated that `start` is 4-byte aligned within
+        // the immutable backing buffer and `end - start == len * size_of::<f32>()`.
+        // The returned slice borrows from `self` (which keeps the backing `Arc`
+        // alive), and mapped backing memory is never mutated while shared.
+        #[allow(unsafe_code)]
+        unsafe {
+            std::slice::from_raw_parts(slice.as_ptr().cast::<f32>(), self.len)
+        }
+    }
+}
+
 /// Contiguous storage backing a [`crate::Tensor`].
 #[derive(Debug, Clone)]
 pub enum TensorStorage {
     /// Host CPU `f32` buffer.
     CpuF32(Vec<f32>),
+    /// Read-only `f32` view into a shared immutable byte buffer (zero-copy mmap).
+    MappedF32(MappedF32Storage),
     /// Host CPU IEEE 754 `f16` bit buffer.
     CpuF16(Vec<u16>),
     /// Host CPU `bf16` bit buffer.
@@ -174,6 +236,57 @@ impl TensorStorage {
         Self::CpuF32(data)
     }
 
+    /// Create a zero-copy read-only `f32` view into a shared immutable byte buffer.
+    ///
+    /// Validates native little-endian layout, 4-byte alignment, and bounds.
+    pub fn from_mapped_f32(
+        bytes: Arc<dyn AsRef<[u8]> + Send + Sync>,
+        byte_offset: usize,
+        len: usize,
+    ) -> CoreResult<Self> {
+        if !cfg!(target_endian = "little") {
+            return Err(CoreError::InvalidShape {
+                shape: vec![len],
+                reason: "mapped f32 storage requires a little-endian target".into(),
+            });
+        }
+        let byte_len = len
+            .checked_mul(std::mem::size_of::<f32>())
+            .ok_or(CoreError::Overflow {
+                context: "mapped f32 byte length",
+            })?;
+        let end = byte_offset
+            .checked_add(byte_len)
+            .ok_or(CoreError::Overflow {
+                context: "mapped f32 byte range",
+            })?;
+        let raw = AsRef::<[u8]>::as_ref(bytes.as_ref());
+        if end > raw.len() {
+            return Err(CoreError::DataLengthMismatch {
+                expected: end,
+                actual: raw.len(),
+            });
+        }
+        let start_ptr = raw[byte_offset..].as_ptr();
+        if start_ptr.align_offset(std::mem::align_of::<f32>()) != 0 {
+            return Err(CoreError::InvalidShape {
+                shape: vec![len],
+                reason: "mapped f32 byte offset is not 4-byte aligned".into(),
+            });
+        }
+        Ok(Self::MappedF32(MappedF32Storage {
+            bytes,
+            byte_offset,
+            len,
+        }))
+    }
+
+    /// Returns `true` when this storage is a zero-copy mapped `f32` view.
+    #[must_use]
+    pub const fn is_mapped(&self) -> bool {
+        matches!(self, Self::MappedF32(_))
+    }
+
     /// Create a CPU `i8` storage buffer from an owned `Vec<i8>`.
     #[must_use]
     pub const fn from_i8_vec(data: Vec<i8>) -> Self {
@@ -196,7 +309,7 @@ impl TensorStorage {
     #[must_use]
     pub const fn dtype(&self) -> DType {
         match self {
-            Self::CpuF32(_) => DType::F32,
+            Self::CpuF32(_) | Self::MappedF32(_) => DType::F32,
             Self::CpuF16(_) => DType::F16,
             Self::CpuBF16(_) => DType::BF16,
             Self::CpuI8(_) => DType::I8,
@@ -208,7 +321,11 @@ impl TensorStorage {
     #[must_use]
     pub const fn device(&self) -> Device {
         match self {
-            Self::CpuF32(_) | Self::CpuF16(_) | Self::CpuBF16(_) | Self::CpuI8(_) => Device::Cpu,
+            Self::CpuF32(_)
+            | Self::MappedF32(_)
+            | Self::CpuF16(_)
+            | Self::CpuBF16(_)
+            | Self::CpuI8(_) => Device::Cpu,
             Self::Device(dev) => dev.device(),
         }
     }
@@ -218,6 +335,7 @@ impl TensorStorage {
     pub const fn len(&self) -> usize {
         match self {
             Self::CpuF32(v) => v.len(),
+            Self::MappedF32(mapped) => mapped.len(),
             Self::CpuF16(v) | Self::CpuBF16(v) => v.len(),
             Self::CpuI8(v) => v.len(),
             Self::Device(dev) => dev.len(),
@@ -243,6 +361,7 @@ impl TensorStorage {
     pub fn as_f32_slice(&self) -> CoreResult<&[f32]> {
         match self {
             Self::CpuF32(v) => Ok(v.as_slice()),
+            Self::MappedF32(mapped) => Ok(mapped.as_f32_slice()),
             Self::CpuF16(_) | Self::CpuBF16(_) | Self::CpuI8(_) => Err(CoreError::DTypeMismatch {
                 expected: DType::F32,
                 actual: self.dtype(),
@@ -258,10 +377,12 @@ impl TensorStorage {
     pub fn as_f16_bits_slice(&self) -> CoreResult<&[u16]> {
         match self {
             Self::CpuF16(v) => Ok(v.as_slice()),
-            Self::CpuF32(_) | Self::CpuBF16(_) | Self::CpuI8(_) => Err(CoreError::DTypeMismatch {
-                expected: DType::F16,
-                actual: self.dtype(),
-            }),
+            Self::CpuF32(_) | Self::MappedF32(_) | Self::CpuBF16(_) | Self::CpuI8(_) => {
+                Err(CoreError::DTypeMismatch {
+                    expected: DType::F16,
+                    actual: self.dtype(),
+                })
+            }
             Self::Device(dev) => Err(CoreError::DeviceMismatch {
                 expected: Device::Cpu,
                 actual: dev.device(),
@@ -273,10 +394,12 @@ impl TensorStorage {
     pub fn as_bf16_bits_slice(&self) -> CoreResult<&[u16]> {
         match self {
             Self::CpuBF16(v) => Ok(v.as_slice()),
-            Self::CpuF32(_) | Self::CpuF16(_) | Self::CpuI8(_) => Err(CoreError::DTypeMismatch {
-                expected: DType::BF16,
-                actual: self.dtype(),
-            }),
+            Self::CpuF32(_) | Self::MappedF32(_) | Self::CpuF16(_) | Self::CpuI8(_) => {
+                Err(CoreError::DTypeMismatch {
+                    expected: DType::BF16,
+                    actual: self.dtype(),
+                })
+            }
             Self::Device(dev) => Err(CoreError::DeviceMismatch {
                 expected: Device::Cpu,
                 actual: dev.device(),
@@ -288,14 +411,47 @@ impl TensorStorage {
     pub fn as_i8_slice(&self) -> CoreResult<&[i8]> {
         match self {
             Self::CpuI8(v) => Ok(v.as_slice()),
-            Self::CpuF32(_) | Self::CpuF16(_) | Self::CpuBF16(_) => Err(CoreError::DTypeMismatch {
-                expected: DType::I8,
-                actual: self.dtype(),
-            }),
+            Self::CpuF32(_) | Self::MappedF32(_) | Self::CpuF16(_) | Self::CpuBF16(_) => {
+                Err(CoreError::DTypeMismatch {
+                    expected: DType::I8,
+                    actual: self.dtype(),
+                })
+            }
             Self::Device(dev) => Err(CoreError::DeviceMismatch {
                 expected: Device::Cpu,
                 actual: dev.device(),
             }),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn mapped_f32_storage_validates_alignment_bounds_and_slices_zero_copy() {
+        let raw: Vec<u8> = [1.0f32, -2.5, 3.25]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect();
+        let base = raw.as_ptr() as usize;
+        let backing: Arc<dyn AsRef<[u8]> + Send + Sync> = Arc::new(raw);
+        let storage = TensorStorage::from_mapped_f32(Arc::clone(&backing), 0, 3).unwrap();
+        assert!(storage.is_mapped());
+        assert_eq!(storage.dtype(), DType::F32);
+        assert_eq!(storage.device(), Device::Cpu);
+        assert_eq!(storage.len(), 3);
+        assert_eq!(storage.as_f32_slice().unwrap(), &[1.0, -2.5, 3.25]);
+        let ptr = storage.as_f32_slice().unwrap().as_ptr() as usize;
+        assert_eq!(ptr, base);
+
+        let unaligned = TensorStorage::from_mapped_f32(Arc::clone(&backing), 1, 1);
+        assert!(matches!(unaligned, Err(CoreError::InvalidShape { .. })));
+        let out_of_bounds = TensorStorage::from_mapped_f32(backing, 0, 4);
+        assert!(matches!(
+            out_of_bounds,
+            Err(CoreError::DataLengthMismatch { .. })
+        ));
     }
 }

@@ -3,7 +3,8 @@
 use std::collections::HashMap;
 
 use crate::error::{NetError, NetResult};
-use crate::marketplace::types::{JobRequirements, WorkerProfile, WorkerStatus};
+use crate::marketplace::reputation::{ReputationMetrics, ReputationPolicy};
+use crate::marketplace::types::{JobRequirements, ServiceMode, WorkerProfile, WorkerStatus};
 
 /// Weight applied to the previous latency estimate in the EMA update.
 const LATENCY_EMA_OLD_WEIGHT: f64 = 0.7;
@@ -19,7 +20,9 @@ const RELIABILITY_MAX_BPS: u32 = 10_000;
 /// Registry of compute marketplace workers keyed by `worker_id`.
 #[derive(Debug, Clone, Default)]
 pub struct WorkerRegistry {
-    workers: HashMap<String, WorkerProfile>,
+    pub(crate) workers: HashMap<String, WorkerProfile>,
+    pub(crate) reputation_policy: ReputationPolicy,
+    pub(crate) reputation: HashMap<String, ReputationMetrics>,
 }
 
 impl WorkerRegistry {
@@ -30,9 +33,19 @@ impl WorkerRegistry {
     }
 
     /// Validate `profile` and insert or replace it by `worker_id` (upsert).
-    pub fn register(&mut self, profile: WorkerProfile) -> NetResult<()> {
+    pub fn register(&mut self, mut profile: WorkerProfile) -> NetResult<()> {
+        profile.normalize_legacy();
         profile.validate()?;
-        self.workers.insert(profile.worker_id.clone(), profile);
+        if self
+            .reputation
+            .get(&profile.worker_id)
+            .is_some_and(|metrics| metrics.quarantined)
+        {
+            profile.status = WorkerStatus::Quarantined;
+        }
+        let worker_id = profile.worker_id.clone();
+        self.workers.insert(worker_id.clone(), profile);
+        self.ensure_metrics(&worker_id);
         Ok(())
     }
 
@@ -40,9 +53,11 @@ impl WorkerRegistry {
     ///
     /// Returns an error if `worker_id` is not registered.
     pub fn deregister(&mut self, worker_id: &str) -> NetResult<WorkerProfile> {
-        self.workers
-            .remove(worker_id)
-            .ok_or_else(|| NetError::Marketplace(format!("worker `{worker_id}` is not registered")))
+        let removed = self.workers.remove(worker_id).ok_or_else(|| {
+            NetError::Marketplace(format!("worker `{worker_id}` is not registered"))
+        })?;
+        self.reputation.remove(worker_id);
+        Ok(removed)
     }
 
     /// Update a registered worker's status and `updated_at_ms = now_ms`.
@@ -105,6 +120,27 @@ impl WorkerRegistry {
                 .reliability_bps
                 .saturating_sub(RELIABILITY_FAILURE_LOSS_BPS)
         };
+        let free_mode = profile.mode == ServiceMode::Free;
+        let sla_ms = self.reputation_policy.latency_sla_ms;
+        let metrics = self.ensure_metrics(worker_id);
+        metrics.chunks_attempted = metrics.chunks_attempted.saturating_add(1);
+        if success {
+            metrics.chunks_verified = metrics.chunks_verified.saturating_add(1);
+            metrics.latency_samples = metrics.latency_samples.saturating_add(1);
+            if latency_ms <= sla_ms {
+                metrics.latency_within_sla = metrics.latency_within_sla.saturating_add(1);
+            }
+            if free_mode {
+                metrics.free_contributions = metrics.free_contributions.saturating_add(1);
+            }
+            metrics.consecutive_invalid_outputs = 0;
+            metrics.consecutive_timeouts = 0;
+        } else {
+            metrics.timeouts = metrics.timeouts.saturating_add(1);
+            metrics.consecutive_timeouts = metrics.consecutive_timeouts.saturating_add(1);
+            metrics.consecutive_invalid_outputs = 0;
+        }
+        self.enforce_quarantine(worker_id);
         Ok(())
     }
 
@@ -170,8 +206,10 @@ impl WorkerRegistry {
             .workers
             .values()
             .filter(|profile| {
-                profile.status != WorkerStatus::Offline
-                    && now_ms.saturating_sub(profile.updated_at_ms) > timeout_ms
+                !matches!(
+                    profile.status,
+                    WorkerStatus::Offline | WorkerStatus::Quarantined
+                ) && now_ms.saturating_sub(profile.updated_at_ms) > timeout_ms
             })
             .map(|profile| profile.worker_id.clone())
             .collect();
@@ -188,7 +226,9 @@ impl WorkerRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::marketplace::types::PaymentRail;
+    use crate::marketplace::types::{
+        PaymentRail, SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing,
+    };
 
     fn sample_profile(worker_id: &str) -> WorkerProfile {
         WorkerProfile {
@@ -204,6 +244,10 @@ mod tests {
             status: WorkerStatus::Available,
             updated_at_ms: 1_000,
             reliability_bps: 5_000,
+            service_types: vec![SERVICE_LLM_INFERENCE.to_owned()],
+            mode: ServiceMode::Paid,
+            pricing: ServicePricing::per_1k_tokens(1_000),
+            hardware_class: "cpu-x86".to_owned(),
         }
     }
 

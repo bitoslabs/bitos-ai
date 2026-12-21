@@ -177,6 +177,12 @@ impl Strides {
 
     /// Compute the flat storage offset for a multi-dimensional index.
     pub fn flat_offset(&self, indices: &[usize], shape: &Shape) -> CoreResult<usize> {
+        if self.strides.len() != shape.rank() {
+            return Err(CoreError::RankMismatch {
+                expected: shape.rank(),
+                actual: self.strides.len(),
+            });
+        }
         if indices.len() != shape.rank() {
             return Err(CoreError::RankMismatch {
                 expected: shape.rank(),
@@ -210,6 +216,12 @@ impl Strides {
     /// Broadcast axes (leading prepended axes or dimensions of size 1 expanded to > 1)
     /// receive a stride of `0`.
     pub fn broadcast_to(&self, from_shape: &Shape, target_shape: &Shape) -> CoreResult<Self> {
+        if self.strides.len() != from_shape.rank() {
+            return Err(CoreError::RankMismatch {
+                expected: from_shape.rank(),
+                actual: self.strides.len(),
+            });
+        }
         if from_shape.rank() > target_shape.rank() {
             return Err(CoreError::ShapeMismatch {
                 expected: target_shape.dims().to_vec(),

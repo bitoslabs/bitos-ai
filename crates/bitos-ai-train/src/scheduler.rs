@@ -42,6 +42,11 @@ impl LrScheduler {
                 "max_steps must be greater than 0".into(),
             ));
         }
+        if warmup_steps > max_steps {
+            return Err(TrainError::InvalidConfig(format!(
+                "warmup_steps ({warmup_steps}) must not exceed max_steps ({max_steps})"
+            )));
+        }
         match schedule {
             LrSchedule::Constant => {}
             LrSchedule::CosineDecay { min_lr } => {

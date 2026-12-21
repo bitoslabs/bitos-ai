@@ -48,4 +48,12 @@ pub trait Tokenizer: Send + Sync {
     fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
         self.decode(&[id]).ok().map(String::into_bytes)
     }
+
+    /// Look up a registered special token ID by exact string (e.g. `<|eos|>`).
+    ///
+    /// Defaults to `None`; tokenizers that register special tokens should override
+    /// this so object-safe `&dyn Tokenizer` callers can resolve boundaries.
+    fn special_token_id(&self, _token: &str) -> Option<u32> {
+        None
+    }
 }

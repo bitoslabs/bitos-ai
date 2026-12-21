@@ -8,17 +8,19 @@ use std::io::{self, Write};
 use std::path::Path;
 
 use anyhow::{Context, Result, bail};
+use std::collections::BTreeMap;
+
 use bitos_ai_sdk::{
     EscrowEntry, EscrowState, JobAssignment, MarketplaceDeposit, MarketplaceJobReceipt,
     MarketplaceJobRequest, MarketplaceJobs, MarketplaceTick, PaymentRail, ServerClient,
-    SettlementRecord, WorkerProfile,
+    SettlementRecord, SplitParticipant, SplitSettlement, WorkerProfile,
 };
 use serde::de::DeserializeOwned;
 
 use crate::cli::{
     MarketplaceAction, MarketplaceArgs, MarketplaceCancelArgs, MarketplaceCompleteArgs,
-    MarketplaceDepositArgs, MarketplaceFailArgs, MarketplaceJobsAction, MarketplaceTickArgs,
-    MarketplaceWorkersAction,
+    MarketplaceDepositArgs, MarketplaceFailArgs, MarketplaceJobsAction, MarketplaceSplitSettleArgs,
+    MarketplaceTickArgs, MarketplaceWorkersAction,
 };
 
 /// Build a marketplace HTTP client, trimming the endpoint and optional API key.
@@ -325,6 +327,60 @@ fn run_cancel<W: Write>(
     }
 }
 
+fn write_split_settlement<W: Write>(out: &mut W, settlement: &SplitSettlement) -> Result<()> {
+    writeln!(
+        out,
+        "Split-settled job {}: locked={} msats distributed={} msats refunded={} msats tips={} msats",
+        settlement.job_id,
+        settlement.locked_msats,
+        settlement.distributed_msats,
+        settlement.refunded_msats,
+        settlement.zap_tips_msats
+    )?;
+    for share in &settlement.shares {
+        let tag = if share.free_contribution {
+            " (free)"
+        } else {
+            ""
+        };
+        writeln!(
+            out,
+            "  {}: payout={} msats weight={} tip={} msats{tag}",
+            share.worker_id, share.payout_msats, share.weight, share.zap_tip_msats
+        )?;
+    }
+    Ok(())
+}
+
+fn run_split_settle<W: Write>(
+    client: &mut ServerClient,
+    args: &MarketplaceSplitSettleArgs,
+    json: bool,
+    out: &mut W,
+) -> Result<()> {
+    let participants: Vec<SplitParticipant> =
+        load_json_file("split participants", &args.participants)?;
+    let zap_tips: BTreeMap<String, u64> = match &args.zap_tips {
+        Some(path) => load_json_file("zap tips", path)?,
+        None => BTreeMap::new(),
+    };
+    let settlement = client
+        .marketplace_split_settle(
+            &args.job_id,
+            args.cost_msats,
+            &participants,
+            &zap_tips,
+            &args.settlement_ref,
+            args.now_ms,
+        )
+        .context("failed to split-settle marketplace job")?;
+    if json {
+        write_pretty_json(out, &settlement)
+    } else {
+        write_split_settlement(out, &settlement)
+    }
+}
+
 fn run_deposit<W: Write>(
     client: &mut ServerClient,
     args: &MarketplaceDepositArgs,
@@ -364,6 +420,9 @@ pub fn run_marketplace_with_writer<W: Write>(args: &MarketplaceArgs, out: &mut W
     match &args.action {
         MarketplaceAction::Workers { action } => run_workers(&mut client, action, args.json, out),
         MarketplaceAction::Jobs { action } => run_jobs(&mut client, action, args.json, out),
+        MarketplaceAction::SplitSettle(split) => {
+            run_split_settle(&mut client, split, args.json, out)
+        }
         MarketplaceAction::Deposit(deposit) => run_deposit(&mut client, deposit, args.json, out),
         MarketplaceAction::Tick(tick) => run_tick(&mut client, tick, args.json, out),
     }
@@ -389,6 +448,8 @@ mod tests {
 
     use serde::Deserialize;
     use serde_json::{Value, json};
+
+    use bitos_ai_sdk::{SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing};
 
     use super::*;
 
@@ -944,6 +1005,10 @@ mod tests {
             status: bitos_ai_sdk::WorkerStatus::Available,
             updated_at_ms: 1_000,
             reliability_bps: 9_000,
+            service_types: vec![SERVICE_LLM_INFERENCE.to_owned()],
+            mode: ServiceMode::Paid,
+            pricing: ServicePricing::per_1k_tokens(100),
+            hardware_class: "cpu-x86".to_owned(),
         }
     }
 

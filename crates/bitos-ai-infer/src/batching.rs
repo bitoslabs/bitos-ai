@@ -10,11 +10,11 @@ use std::collections::{HashMap, VecDeque};
 use bitos_ai_model::ModelKvCache;
 use bitos_ai_tokenizer::{SpecialTokens, Tokenizer};
 
-use crate::engine::StopReason;
+use crate::engine::{StopReason, find_earliest_stop};
 use crate::error::InferResult;
 use crate::inference_model::InferenceModel;
 use crate::sampler::{Sampler, SamplingConfig, StandardSampler};
-use crate::stream::Utf8StreamDecoder;
+use crate::stream::{Utf8StreamDecoder, take_stop_safe_prefix};
 
 /// Runtime hit/miss telemetry for [`PrefixCache`].
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -173,6 +173,8 @@ struct ActiveRequest {
     history: Vec<u32>,
     generated_tokens: Vec<u32>,
     generated_text: String,
+    pending_text: String,
+    max_stop_len: usize,
     utf8: Utf8StreamDecoder,
     sampler: StandardSampler,
     sampling: SamplingConfig,
@@ -243,6 +245,16 @@ impl ContinuousBatchScheduler {
             if req.prompt_tokens.is_empty() {
                 req.prompt_tokens.push(0);
             }
+            if req.prompt_tokens.len() > model.config().max_seq_len {
+                self.completed.push(BatchCompletion {
+                    request_id: req.id,
+                    generated_tokens: Vec::new(),
+                    text: String::new(),
+                    stop_reason: StopReason::ContextLimit,
+                    reused_prefix_tokens: 0,
+                });
+                continue;
+            }
 
             let (cache, last_logits, reused_prefix_tokens) =
                 if let Some((prefix_len, mut cached_kv, cached_logits)) =
@@ -277,7 +289,14 @@ impl ContinuousBatchScheduler {
                 };
 
             let sampler = StandardSampler::new(req.sampling.clone())?;
-            let _ = cache.seq_len();
+            let max_stop_len = req
+                .sampling
+                .stop_sequences
+                .iter()
+                .filter(|stop| !stop.is_empty())
+                .map(String::len)
+                .max()
+                .unwrap_or(0);
             self.active.push(ActiveRequest {
                 id: req.id,
                 cache,
@@ -285,6 +304,8 @@ impl ContinuousBatchScheduler {
                 history: req.prompt_tokens,
                 generated_tokens: Vec::new(),
                 generated_text: String::new(),
+                pending_text: String::new(),
+                max_stop_len,
                 utf8: Utf8StreamDecoder::new(),
                 sampler,
                 sampling: req.sampling,
@@ -295,6 +316,7 @@ impl ContinuousBatchScheduler {
     }
 
     /// Execute one iteration-level continuous-batching step across all active requests.
+    #[allow(clippy::too_many_lines)]
     pub fn step(
         &mut self,
         model: &dyn InferenceModel,
@@ -302,15 +324,19 @@ impl ContinuousBatchScheduler {
     ) -> InferResult<Vec<BatchStepEvent>> {
         self.admit_waiting(model)?;
         let vocab = model.config().vocab_size;
-        let eos_id = tokenizer
-            .encode(SpecialTokens::EOS)
-            .ok()
-            .and_then(|v| (v.len() == 1).then_some(v[0]));
+        let max_seq_len = model.config().max_seq_len;
+        let eos_id = tokenizer.special_token_id(SpecialTokens::EOS).or_else(|| {
+            tokenizer
+                .encode(SpecialTokens::EOS)
+                .ok()
+                .and_then(|v| (v.len() == 1).then_some(v[0]))
+        });
 
         let mut events = Vec::with_capacity(self.active.len());
         let mut still_active = Vec::with_capacity(self.active.len());
+        let mut iter = std::mem::take(&mut self.active).into_iter();
 
-        for mut req in self.active.drain(..) {
+        while let Some(mut req) = iter.next() {
             if req.sampling.max_new_tokens == 0 {
                 self.completed.push(BatchCompletion {
                     request_id: req.id,
@@ -321,55 +347,117 @@ impl ContinuousBatchScheduler {
                 });
                 continue;
             }
-
-            let next_tok = req.sampler.sample(&req.last_logits, &req.history)?;
-            let mut stop_reason = None;
-            let mut delta = String::new();
-
-            if eos_id == Some(next_tok) {
-                stop_reason = Some(StopReason::EosToken);
-            } else {
-                req.generated_tokens.push(next_tok);
-                req.history.push(next_tok);
-                if let Some(raw) = tokenizer.token_raw_bytes(next_tok) {
-                    delta = req.utf8.push_bytes(&raw);
-                    req.generated_text.push_str(&delta);
-                }
-                if let Some(matched) = req
-                    .sampling
-                    .stop_sequences
-                    .iter()
-                    .find(|s| !s.is_empty() && req.generated_text.ends_with(s.as_str()))
-                {
-                    stop_reason = Some(StopReason::StopSequence(matched.clone()));
-                } else if req.generated_tokens.len() >= req.sampling.max_new_tokens {
-                    stop_reason = Some(StopReason::MaxNewTokens);
-                }
-            }
-
-            let finished = stop_reason.is_some();
-            events.push(BatchStepEvent {
-                request_id: req.id,
-                token_id: next_tok,
-                text_delta: delta,
-                finished,
-                stop_reason: stop_reason.clone(),
-            });
-
-            if let Some(reason) = stop_reason {
-                let tail = req.utf8.flush();
-                req.generated_text.push_str(&tail);
+            if req.cache.seq_len() >= max_seq_len {
                 self.completed.push(BatchCompletion {
                     request_id: req.id,
                     generated_tokens: req.generated_tokens,
                     text: req.generated_text,
-                    stop_reason: reason,
+                    stop_reason: StopReason::ContextLimit,
                     reused_prefix_tokens: req.reused_prefix_tokens,
                 });
-            } else {
-                let step_out = model.forward_logits(&[next_tok as usize], 1, 1, &mut req.cache)?;
-                req.last_logits = step_out.reshape([vocab])?.to_vec_f32()?;
-                still_active.push(req);
+                continue;
+            }
+
+            let step_result = (|| -> InferResult<(BatchStepEvent, Option<StopReason>)> {
+                let next_tok = req.sampler.sample(&req.last_logits, &req.history)?;
+                let mut stop_reason = None;
+                let mut delta = String::new();
+
+                if eos_id == Some(next_tok) {
+                    stop_reason = Some(StopReason::EosToken);
+                    delta.push_str(&req.pending_text);
+                    req.pending_text.clear();
+                    delta.push_str(&req.utf8.flush());
+                    req.generated_text.push_str(&delta);
+                } else {
+                    req.generated_tokens.push(next_tok);
+                    req.history.push(next_tok);
+                    let piece = if let Some(raw) = tokenizer.token_raw_bytes(next_tok) {
+                        req.utf8.push_bytes(&raw)
+                    } else {
+                        let mut piece = req.utf8.flush();
+                        piece.push_str(&tokenizer.decode(&[next_tok])?);
+                        piece
+                    };
+                    req.pending_text.push_str(&piece);
+
+                    let stop_match = if req.max_stop_len > 0 {
+                        find_earliest_stop(&req.pending_text, &req.sampling.stop_sequences)
+                    } else {
+                        None
+                    };
+
+                    if let Some((pos, matched)) = stop_match {
+                        let visible: String = req.pending_text.drain(..pos).collect();
+                        req.pending_text.clear();
+                        req.generated_text.push_str(&visible);
+                        delta.push_str(&visible);
+                        stop_reason = Some(StopReason::StopSequence(matched));
+                    } else {
+                        if req.generated_tokens.len() >= req.sampling.max_new_tokens {
+                            stop_reason = Some(StopReason::MaxNewTokens);
+                        } else if req.cache.seq_len() + 1 >= max_seq_len {
+                            stop_reason = Some(StopReason::ContextLimit);
+                        }
+
+                        if stop_reason.is_some() {
+                            delta.push_str(&req.pending_text);
+                            req.pending_text.clear();
+                            delta.push_str(&req.utf8.flush());
+                        } else {
+                            let visible = if req.max_stop_len > 0 {
+                                take_stop_safe_prefix(&mut req.pending_text, req.max_stop_len)
+                            } else {
+                                std::mem::take(&mut req.pending_text)
+                            };
+                            delta.push_str(&visible);
+                        }
+                        req.generated_text.push_str(&delta);
+                    }
+                }
+
+                let restarted = stop_reason.is_none();
+                if restarted {
+                    let step_out =
+                        model.forward_logits(&[next_tok as usize], 1, 1, &mut req.cache)?;
+                    req.last_logits = step_out.reshape([vocab])?.to_vec_f32()?;
+                }
+                let finished = stop_reason.is_some();
+                Ok((
+                    BatchStepEvent {
+                        request_id: req.id,
+                        token_id: next_tok,
+                        text_delta: delta,
+                        finished,
+                        stop_reason: stop_reason.clone(),
+                    },
+                    stop_reason,
+                ))
+            })();
+
+            match step_result {
+                Ok((event, Some(reason))) => {
+                    events.push(event);
+                    self.completed.push(BatchCompletion {
+                        request_id: req.id,
+                        generated_tokens: req.generated_tokens,
+                        text: req.generated_text,
+                        stop_reason: reason,
+                        reused_prefix_tokens: req.reused_prefix_tokens,
+                    });
+                }
+                Ok((event, None)) => {
+                    events.push(event);
+                    still_active.push(req);
+                }
+                Err(err) => {
+                    // Preserve this and every remaining active request instead of
+                    // dropping the whole batch on a single-request error.
+                    still_active.push(req);
+                    still_active.extend(iter);
+                    self.active = still_active;
+                    return Err(err);
+                }
             }
         }
 
@@ -452,5 +540,57 @@ mod tests {
             .unwrap();
         let comp_a = completions.iter().find(|c| c.request_id == id_a).unwrap();
         assert_eq!(comp_a.generated_tokens, single.token_ids);
+    }
+
+    #[test]
+    fn continuous_batching_matches_engine_stop_sequence_and_context_limit() {
+        let tok = ByteLevelTokenizer::new();
+        let cfg = ModelConfig {
+            vocab_size: tok.vocab_size(),
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 64,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let model = TransformerLM::new(cfg.clone(), 42).unwrap();
+        let engine = GenerationEngine::new(&model, &tok);
+
+        let full = engine.generate("Hi", &SamplingConfig::greedy(8)).unwrap();
+        if let Some(ch) = full.text.chars().nth(2) {
+            let stop = ch.to_string();
+            let sampling = SamplingConfig {
+                stop_sequences: vec![stop.clone()],
+                ..SamplingConfig::greedy(8)
+            };
+            let expected = engine.generate("Hi", &sampling).unwrap();
+            let mut scheduler = ContinuousBatchScheduler::new(1, 2);
+            scheduler.submit(tok.encode("Hi").unwrap(), sampling);
+            let completions = scheduler.run_to_completion(&model, &tok).unwrap();
+            assert_eq!(completions.len(), 1);
+            assert_eq!(completions[0].text, expected.text);
+            assert_eq!(completions[0].stop_reason, expected.stop_reason);
+            assert_eq!(completions[0].generated_tokens, expected.token_ids);
+        }
+
+        // Prompt filling the context window must stop gracefully instead of overflowing the KV cache.
+        let prompt = "x".repeat(cfg.max_seq_len);
+        let prompt_ids = tok.encode(&prompt).unwrap();
+        assert_eq!(prompt_ids.len(), cfg.max_seq_len);
+        let expected = engine
+            .generate_from_ids(&prompt_ids, &SamplingConfig::greedy(4))
+            .unwrap();
+        assert_eq!(expected.stop_reason, StopReason::ContextLimit);
+        let mut scheduler = ContinuousBatchScheduler::new(1, 2);
+        scheduler.submit(prompt_ids, SamplingConfig::greedy(4));
+        let completions = scheduler.run_to_completion(&model, &tok).unwrap();
+        assert_eq!(completions.len(), 1);
+        assert_eq!(completions[0].stop_reason, StopReason::ContextLimit);
+        assert_eq!(completions[0].generated_tokens, expected.token_ids);
+        assert_eq!(completions[0].text, expected.text);
     }
 }

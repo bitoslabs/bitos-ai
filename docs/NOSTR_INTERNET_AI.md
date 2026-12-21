@@ -149,6 +149,8 @@ When a job exceeds a single edge node's capacity (`split: true`):
 
 ### D. Microcontroller / ESP32 Integration & 3-Phase Rollout (`T-14.6`)
 
+See [`docs/IOT_MCU_WIRE_SPEC.md`](./IOT_MCU_WIRE_SPEC.md) for the reference JSON-over-Nostr wire spec and `bitos-ai worker --role bridge` configuration.
+
 Because `bitos-ai` targets `std` Rust (Mac/Linux/Windows/Raspberry Pi), ultra-constrained MCUs such as **ESP32** join the same marketplace in two ways:
 - **Direct Minimal Client:** Firmware (C++/MicroPython/Rust `no_std`) speaks only the JSON Nostr events (`kind: 31990` / `5000` / `6000`) to a shared relay.
 - **Edge Gateway Bridge:** A Raspberry Pi running `bitos-ai worker` bridges local Serial/MQTT/HTTP ESP32 sensors onto Nostr + Lightning settlement.

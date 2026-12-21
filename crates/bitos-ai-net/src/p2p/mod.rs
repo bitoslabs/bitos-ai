@@ -41,7 +41,10 @@ pub use lora_swarm::{
 };
 #[cfg(feature = "nostr")]
 pub use lora_swarm::{LoraHubMetadata, LoraSwarmClient};
-pub use pipeline::{DistributedPipeline, PipelineStage, StageInput};
+pub use pipeline::{
+    DistributedPipeline, PIPELINE_STAGE_STREAM_ID, PipelineStage, RemotePipeline,
+    RemotePipelineModel, StageInput, serve_pipeline_stage_once,
+};
 pub use tensor_wire::{ActivationCodec, TensorFrame};
 pub use transport::{
     DirectTcpPeer, KIND_P2P_SIGNAL, P2pConfig, P2pTicket, P2pTransport, RelayFallbackBus,

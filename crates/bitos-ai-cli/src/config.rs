@@ -230,6 +230,22 @@ pub struct ServerConfig {
     pub enable_nip98_auth: bool,
     pub rate_limit_rpm: u32,
     pub max_concurrent_requests: usize,
+    /// Maximum requests waiting for a concurrency slot (`0` disables queueing).
+    pub max_queue: usize,
+    /// Seconds a queued request waits before returning `503` (default 30).
+    pub queue_timeout_secs: u64,
+    /// CORS origin allowlist (empty disables CORS).
+    pub cors_allow_origins: Vec<String>,
+    /// Additional CORS origins for the web dashboard (merged with `cors_allow_origins`).
+    pub dashboard_origins: Vec<String>,
+    /// Also allow the local dashboard dev origin `http://localhost:5173`.
+    pub dashboard_dev_cors: bool,
+    /// Maximum number of models kept loaded concurrently (LRU eviction).
+    pub max_loaded_models: usize,
+    /// Seconds a loaded model may stay idle before unloading (`0` disables keep-alive).
+    pub keep_alive_secs: u64,
+    /// Optional `.btla` LoRA adapter attached to the startup model.
+    pub lora_adapter: String,
 }
 
 impl Default for ServerConfig {
@@ -240,6 +256,14 @@ impl Default for ServerConfig {
             enable_nip98_auth: false,
             rate_limit_rpm: 60,
             max_concurrent_requests: 16,
+            max_queue: 0,
+            queue_timeout_secs: 30,
+            cors_allow_origins: Vec::new(),
+            dashboard_origins: Vec::new(),
+            dashboard_dev_cors: false,
+            max_loaded_models: 1,
+            keep_alive_secs: 0,
+            lora_adapter: String::new(),
         }
     }
 }
@@ -415,7 +439,8 @@ impl AppConfig {
             | Commands::Blossom(_)
             | Commands::Eval(_)
             | Commands::Quantize(_)
-            | Commands::Marketplace(_) => Ok(()),
+            | Commands::Marketplace(_)
+            | Commands::Completion(_) => Ok(()),
         }
     }
 
@@ -492,7 +517,7 @@ impl AppConfig {
             args.preset = parse_preset(&self.model.preset)?;
             args.model_dims = self.model.custom_dims_override();
         }
-        if args.diloco {
+        if args.diloco || args.distributed.is_some() {
             if !is_explicit(sub, "diloco_inner_steps") {
                 args.diloco_inner_steps = Some(self.network.p2p.diloco_inner_steps);
             }
@@ -595,6 +620,35 @@ impl AppConfig {
         }
         if !is_explicit(sub, "enable_ws") {
             args.enable_ws = self.network.server.enable_ws;
+        }
+        if !is_explicit(sub, "max_queue") {
+            args.max_queue = Some(self.network.server.max_queue);
+        }
+        if !is_explicit(sub, "queue_timeout_secs") {
+            args.queue_timeout_secs = Some(self.network.server.queue_timeout_secs);
+        }
+        if !is_explicit(sub, "cors_allow_origins") {
+            args.cors_allow_origins
+                .clone_from(&self.network.server.cors_allow_origins);
+        }
+        if !is_explicit(sub, "dashboard_origins") {
+            args.dashboard_origins
+                .clone_from(&self.network.server.dashboard_origins);
+        }
+        if !is_explicit(sub, "dashboard_dev_cors") {
+            args.dashboard_dev_cors = self.network.server.dashboard_dev_cors;
+        }
+        if !is_explicit(sub, "max_loaded_models") {
+            args.max_loaded_models = Some(self.network.server.max_loaded_models);
+        }
+        if !is_explicit(sub, "keep_alive_secs") {
+            args.keep_alive_secs = Some(self.network.server.keep_alive_secs);
+        }
+        if !is_explicit(sub, "lora_adapter") && args.lora_adapter.is_none() {
+            let adapter = self.network.server.lora_adapter.trim();
+            if !adapter.is_empty() {
+                args.lora_adapter = Some(PathBuf::from(adapter));
+            }
         }
         if !is_explicit(sub, "draft_model") {
             let draft = self.inference.speculative_draft_model.trim();
@@ -806,6 +860,7 @@ impl AppConfig {
             args.max_temp = u8::try_from(self.worker.max_temp_celsius)
                 .context("config: [worker].max_temp_celsius must fit in u8")?;
         }
+        self.fill_default_model(&mut args.model, sub);
         if !is_explicit(sub, "pause_on_battery") {
             args.pause_on_battery = self.worker.pause_on_battery;
         }
@@ -1114,6 +1169,34 @@ impl ServerConfig {
             self.max_concurrent_requests > 0,
             "config: [network.server].max_concurrent_requests must be > 0"
         );
+        ensure!(
+            self.queue_timeout_secs > 0,
+            "config: [network.server].queue_timeout_secs must be > 0"
+        );
+        ensure!(
+            self.max_loaded_models > 0,
+            "config: [network.server].max_loaded_models must be > 0"
+        );
+        for origin in &self.cors_allow_origins {
+            let origin = origin.trim();
+            ensure!(
+                !origin.is_empty()
+                    && (origin == "*"
+                        || origin.starts_with("http://")
+                        || origin.starts_with("https://")),
+                "config: [network.server].cors_allow_origins entries must be `*` or start with http:// or https://"
+            );
+        }
+        for origin in &self.dashboard_origins {
+            let origin = origin.trim();
+            ensure!(
+                !origin.is_empty()
+                    && (origin == "*"
+                        || origin.starts_with("http://")
+                        || origin.starts_with("https://")),
+                "config: [network.server].dashboard_origins entries must be `*` or start with http:// or https://"
+            );
+        }
         Ok(())
     }
 }

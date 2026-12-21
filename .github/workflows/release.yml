@@ -1,0 +1,126 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+jobs:
+  build:
+    name: build-${{ matrix.target }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+            use_cross: false
+          - target: x86_64-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: false
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-latest
+            use_cross: true
+          - target: aarch64-unknown-linux-musl
+            os: ubuntu-latest
+            use_cross: true
+          - target: x86_64-apple-darwin
+            os: macos-latest
+            use_cross: false
+          - target: aarch64-apple-darwin
+            os: macos-latest
+            use_cross: false
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build release binary
+        uses: houseabsolute/actions-rust-cross@v1
+        with:
+          command: build
+          target: ${{ matrix.target }}
+          toolchain: stable
+          use_cross: ${{ matrix.use_cross }}
+          args: "--release --locked -p bitos-ai-cli --features simd"
+
+      - name: Package release artifact
+        env:
+          TARGET: ${{ matrix.target }}
+          BIN: target/${{ matrix.target }}/release/bitos-ai
+          OUT_DIR: dist
+        run: |
+          if [[ ! -x "$BIN" ]]; then
+            echo "expected release binary at $BIN" >&2
+            exit 1
+          fi
+          scripts/package-release.sh
+          tar -tzf "dist/bitos-ai-$TARGET.tar.gz" | grep -q "bitos-ai-$TARGET/bitos-ai"
+          tar -tzf "dist/bitos-ai-$TARGET.tar.gz" | grep -q "bitos-ai-$TARGET/man/bitos-ai.1"
+          tar -tzf "dist/bitos-ai-$TARGET.tar.gz" | grep -q "bitos-ai-$TARGET/systemd/bitos-ai.service"
+
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: dist/bitos-ai-${{ matrix.target }}.tar.gz
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: bitos-ai-${{ matrix.target }}
+          path: dist/bitos-ai-${{ matrix.target }}.tar.gz
+          if-no-files-found: error
+
+  publish:
+    name: publish-release
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Download packaged artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd dist
+          sha256sum *.tar.gz | sort -k2 > SHA256SUMS
+          cat SHA256SUMS
+
+      - name: Sign checksums (optional GPG)
+        env:
+          GPG_PRIVATE_KEY: ${{ secrets.GPG_PRIVATE_KEY }}
+          GPG_PASSPHRASE: ${{ secrets.GPG_PASSPHRASE }}
+        run: |
+          if [[ -z "$GPG_PRIVATE_KEY" ]]; then
+            echo "GPG_PRIVATE_KEY secret not configured; publishing unsigned checksums"
+            exit 0
+          fi
+          echo "$GPG_PRIVATE_KEY" | gpg --batch --import
+          if [[ -n "$GPG_PASSPHRASE" ]]; then
+            printf '%s' "$GPG_PASSPHRASE" | gpg --batch --pinentry-mode loopback --passphrase-fd 0 --armor --detach-sign dist/SHA256SUMS
+          else
+            gpg --batch --armor --detach-sign dist/SHA256SUMS
+          fi
+
+      - name: Publish GitHub release
+        uses: softprops/action-gh-release@v2
+        with:
+          draft: false
+          generate_release_notes: true
+          files: |
+            dist/*.tar.gz
+            dist/SHA256SUMS
+            dist/SHA256SUMS.asc
+          fail_on_unmatched_files: false

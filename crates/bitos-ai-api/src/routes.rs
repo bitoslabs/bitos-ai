@@ -7,7 +7,7 @@ use std::collections::VecDeque;
 use std::convert::Infallible;
 use std::future::{Future, IntoFuture};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, PoisonError, RwLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use axum::extract::{DefaultBodyLimit, Path, State};
@@ -22,10 +22,14 @@ use bitos_ai_net::marketplace::MarketplaceCoordinator;
 use bitos_ai_store::Store;
 use futures_util::StreamExt;
 use futures_util::stream;
+use serde::Deserialize;
 
+use crate::events::EventBus;
 use crate::http_middleware::{RequestContext, request_context_middleware, with_response_model};
 use crate::metrics::Metrics;
+use crate::node::{NodeStatusHandle, NodeStatusSnapshot};
 use crate::readiness::{Readiness, ReadinessHandle};
+use crate::runtime::{ModelRuntime, ModelRuntimeStatus};
 
 use crate::dto::{
     ChatChoice, ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk, ChatCompletionRequest,
@@ -35,7 +39,8 @@ use crate::dto::{
 };
 use crate::error::{ApiError, ApiResult};
 use crate::security::{
-    SecurityConfig, SecurityState, concurrency_limit_middleware, security_middleware,
+    ConcurrencyState, SecurityConfig, SecurityState, concurrency_limit_middleware,
+    security_middleware,
 };
 use crate::service::{InferenceService, ServiceChatMessage};
 
@@ -49,18 +54,26 @@ pub const DEFAULT_SHUTDOWN_GRACE_SECS: u64 = 30;
 /// Shared application state injected into Axum handlers.
 #[derive(Clone)]
 pub struct AppState {
-    pub inference: Arc<dyn InferenceService>,
+    pub(crate) inference: Option<Arc<dyn InferenceService>>,
+    pub(crate) runtime: Option<Arc<ModelRuntime>>,
     pub(crate) marketplace: Arc<Mutex<MarketplaceCoordinator>>,
     pub(crate) max_concurrent_requests: Option<usize>,
+    pub(crate) max_queue: usize,
+    pub(crate) queue_timeout: Duration,
     #[cfg_attr(not(feature = "ws"), allow(dead_code))]
     pub(crate) enable_ws: bool,
     pub(crate) readiness: ReadinessHandle,
+    pub(crate) readiness_delay_ms: u64,
     pub(crate) max_body_bytes: usize,
     pub(crate) shutdown_grace_secs: u64,
     /// Optional local model store exposing its registry as the `/v1/models` catalog.
     pub(crate) store: Option<Store>,
     pub(crate) metrics: Metrics,
     pub(crate) metrics_enabled: bool,
+    /// Bounded broadcast bus for live marketplace SSE clients (D-00.2).
+    pub(crate) events: EventBus,
+    /// Optional node identity/worker/relay snapshots reported by `/v1/node/status`.
+    pub(crate) node_status: Arc<RwLock<NodeStatusSnapshot>>,
 }
 
 impl AppState {
@@ -68,17 +81,45 @@ impl AppState {
     #[must_use]
     pub fn new(inference: Arc<dyn InferenceService>) -> Self {
         Self {
-            inference,
+            inference: Some(inference),
+            runtime: None,
             marketplace: Arc::new(Mutex::new(MarketplaceCoordinator::with_defaults())),
             max_concurrent_requests: None,
+            max_queue: 0,
+            queue_timeout: Duration::from_secs(30),
             enable_ws: true,
             readiness: ReadinessHandle::new(Readiness::Ready),
+            readiness_delay_ms: 0,
             max_body_bytes: DEFAULT_MAX_BODY_BYTES,
             shutdown_grace_secs: DEFAULT_SHUTDOWN_GRACE_SECS,
             store: None,
             metrics: Metrics::new(),
             metrics_enabled: false,
+            events: EventBus::default(),
+            node_status: Arc::new(RwLock::new(NodeStatusSnapshot::default())),
         }
+    }
+
+    /// Attach optional node identity/worker/relay metadata for `/v1/node/status`.
+    #[must_use]
+    pub fn with_node_status(mut self, snapshot: NodeStatusSnapshot) -> Self {
+        self.node_status = Arc::new(RwLock::new(snapshot));
+        self
+    }
+
+    /// Cloneable handle for updating node status subsystems at runtime.
+    #[must_use]
+    pub fn node_status_handle(&self) -> NodeStatusHandle {
+        NodeStatusHandle::new(Arc::clone(&self.node_status))
+    }
+
+    /// Snapshot the currently configured node metadata overrides.
+    #[must_use]
+    pub(crate) fn node_status_snapshot(&self) -> NodeStatusSnapshot {
+        self.node_status
+            .read()
+            .unwrap_or_else(PoisonError::into_inner)
+            .clone()
     }
 
     /// Expose Prometheus metrics at `GET /metrics` (disabled by default).
@@ -121,6 +162,16 @@ impl AppState {
         self
     }
 
+    /// Delay before reporting readiness after the listener starts serving.
+    ///
+    /// Useful for load balancers / orchestrators that need a warm-up window;
+    /// `0` (default) marks readiness immediately.
+    #[must_use]
+    pub fn with_readiness_delay_ms(mut self, delay_ms: u64) -> Self {
+        self.readiness_delay_ms = delay_ms;
+        self
+    }
+
     /// Cloneable handle for publishing readiness transitions.
     #[must_use]
     pub fn readiness_handle(&self) -> ReadinessHandle {
@@ -152,6 +203,66 @@ impl AppState {
         self
     }
 
+    /// Enable the multi-model runtime (lazy loading, LRU eviction, idle
+    /// keep-alive, admin load/unload/reload, and LoRA adapter attachment).
+    ///
+    /// The runtime owns the startup model passed to [`AppState::new`]; the state
+    /// drops its extra handle so evicted/unloaded models can be freed.
+    #[must_use]
+    pub fn with_model_runtime(mut self, runtime: Arc<ModelRuntime>) -> Self {
+        self.inference = None;
+        self.runtime = Some(runtime);
+        self
+    }
+
+    /// Canonical id of the default model served when requests omit `model`.
+    pub(crate) fn default_model_id(&self) -> &str {
+        if let Some(runtime) = &self.runtime {
+            return runtime.default_model_id();
+        }
+        self.inference
+            .as_deref()
+            .map_or("", InferenceService::model_id)
+    }
+
+    fn default_context_length(&self) -> Option<usize> {
+        if let Some(service) = &self.inference {
+            return service.context_length();
+        }
+        self.runtime
+            .as_ref()
+            .and_then(|runtime| runtime.default_context_length())
+    }
+
+    /// Resolve the per-request model service (lazy-loading through the runtime
+    /// when configured) and return its canonical id.
+    pub(crate) async fn resolve_service(
+        &self,
+        requested: Option<&str>,
+    ) -> ApiResult<(String, Arc<dyn InferenceService>)> {
+        if let Some(runtime) = &self.runtime {
+            let runtime = Arc::clone(runtime);
+            let requested = requested.map(str::to_owned);
+            return tokio::task::spawn_blocking(move || runtime.resolve(requested.as_deref()))
+                .await
+                .map_err(|err| ApiError::Server(format!("model loader task panicked: {err}")))?;
+        }
+        let Some(service) = &self.inference else {
+            return Err(ApiError::Server(
+                "no inference service is configured".into(),
+            ));
+        };
+        let model_name = resolve_request_model(self, requested)?;
+        Ok((model_name, Arc::clone(service)))
+    }
+
+    fn loaded_model_count(&self) -> u64 {
+        self.runtime.as_ref().map_or_else(
+            || u64::from(self.readiness.get() == Readiness::Ready),
+            |runtime| runtime.loaded_count() as u64,
+        )
+    }
+
     /// Cap the number of in-flight HTTP/HTTPS requests handled concurrently.
     ///
     /// Excess requests are rejected with `429 Too Many Requests` (OpenAI
@@ -164,6 +275,28 @@ impl AppState {
     #[must_use]
     pub fn with_max_concurrent_requests(mut self, limit: usize) -> Self {
         self.max_concurrent_requests = (limit > 0).then_some(limit);
+        self
+    }
+
+    /// Enable a bounded wait queue in front of the concurrency limiter.
+    ///
+    /// When all `max_concurrent_requests` slots are busy, up to `max_queue`
+    /// additional requests wait for up to `timeout_secs`. Queue overflow or
+    /// timeout returns `503 Service Unavailable` with a `Retry-After` header.
+    /// Passing `max_queue = 0` disables the queue (legacy `429` behavior).
+    #[must_use]
+    pub fn with_bounded_queue(mut self, max_queue: usize, timeout_secs: u64) -> Self {
+        self.max_queue = max_queue;
+        self.queue_timeout = Duration::from_secs(timeout_secs.max(1));
+        self
+    }
+
+    /// Like [`AppState::with_bounded_queue`] but with a sub-second [`Duration`]
+    /// (primarily for tests and embedded use).
+    #[must_use]
+    pub fn with_bounded_queue_timeout(mut self, max_queue: usize, timeout: Duration) -> Self {
+        self.max_queue = max_queue;
+        self.queue_timeout = timeout.max(Duration::from_millis(1));
         self
     }
 
@@ -191,7 +324,7 @@ fn next_completion_id(prefix: &str) -> String {
 }
 
 /// Convert [`ApiError`] into an OpenAI-formatted JSON HTTP response.
-struct HttpApiError(ApiError);
+pub(crate) struct HttpApiError(ApiError);
 
 impl From<ApiError> for HttpApiError {
     fn from(err: ApiError) -> Self {
@@ -240,12 +373,18 @@ impl IntoResponse for HttpApiError {
     }
 }
 
+/// Convert an [`ApiError`] into an OpenAI-shaped JSON response (shared with WS).
+pub(crate) fn api_error_response(err: ApiError) -> Response {
+    HttpApiError(err).into_response()
+}
+
 /// Build the OpenAI-compatible Axum [`Router`] with default local-dev security (open auth).
 pub fn build_router(state: AppState) -> Router {
     build_router_with_security(state, SecurityConfig::default())
 }
 
 /// Build the OpenAI-compatible Axum [`Router`] enforcing Bearer / NIP-98 auth, rate limiting, and timeouts.
+#[allow(clippy::too_many_lines)]
 pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> Router {
     let sec_state = SecurityState::new(security);
     let max_body_bytes = state.max_body_bytes;
@@ -258,6 +397,17 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
         .route("/health/ready", get(health_ready_handler))
         .route("/v1/models", get(models_handler))
         .route("/v1/models/{id}", get(model_handler))
+        .route("/v1/admin/status", get(admin_status_handler))
+        .route("/v1/admin/models", get(admin_models_handler))
+        .route("/v1/admin/models/load", post(admin_load_model_handler))
+        .route("/v1/admin/models/unload", post(admin_unload_model_handler))
+        .route("/v1/admin/models/reload", post(admin_reload_model_handler))
+        .route("/v1/admin/models/lora", post(admin_attach_lora_handler))
+        .route("/v1/node/status", get(crate::node::node_status_handler))
+        .route(
+            "/v1/payments/ledger",
+            get(crate::payments::payments_ledger_handler),
+        )
         .route("/v1/completions", post(completions_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
         .route(
@@ -285,10 +435,38 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
             post(crate::marketplace::cancel_job),
         )
         .route(
+            "/v1/marketplace/jobs/{job_id}/split-settle",
+            post(crate::marketplace::split_settle_job),
+        )
+        .route(
             "/v1/marketplace/escrow/deposit",
             post(crate::marketplace::deposit),
         )
-        .route("/v1/marketplace/tick", post(crate::marketplace::tick));
+        .route("/v1/marketplace/tick", post(crate::marketplace::tick))
+        .route(
+            "/v1/marketplace/events",
+            get(crate::events::marketplace_events_sse),
+        )
+        .route(
+            "/v1/marketplace/swarm/jobs",
+            get(crate::marketplace::list_swarm_jobs).post(crate::marketplace::submit_swarm_job),
+        )
+        .route(
+            "/v1/marketplace/swarm/jobs/{job_id}",
+            get(crate::marketplace::get_swarm_job),
+        )
+        .route(
+            "/v1/marketplace/swarm/jobs/{job_id}/outputs",
+            post(crate::marketplace::submit_swarm_chunk_output),
+        )
+        .route(
+            "/v1/marketplace/swarm/jobs/{job_id}/expire",
+            post(crate::marketplace::expire_swarm_jobs),
+        )
+        .route(
+            "/v1/marketplace/swarm/jobs/{job_id}/aggregate",
+            post(crate::marketplace::aggregate_swarm_job),
+        );
 
     #[cfg(feature = "ws")]
     let router = if state.enable_ws {
@@ -306,8 +484,10 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
     // → request-context (request id, access log, 413 normalization).
     let router = router.layer(DefaultBodyLimit::max(max_body_bytes));
     let router = if let Some(limit) = state.max_concurrent_requests {
+        let queue_state =
+            ConcurrencyState::new(limit, state.max_queue, state.queue_timeout, metrics.clone());
         router.layer(axum::middleware::from_fn_with_state(
-            Arc::new(tokio::sync::Semaphore::new(limit)),
+            queue_state,
             concurrency_limit_middleware,
         ))
     } else {
@@ -417,10 +597,27 @@ where
     F: Future<Output = ()> + Send + 'static,
 {
     let readiness = state.readiness_handle();
+    let readiness_delay_ms = state.readiness_delay_ms;
     let grace_secs = state.shutdown_grace_secs;
+    let reaper = state
+        .runtime
+        .as_ref()
+        .and_then(super::runtime::ModelRuntime::spawn_idle_reaper);
     let router = build_router_with_security(state, security);
-    readiness.mark_ready();
-    serve_router_with_shutdown(listener, router, shutdown, grace_secs).await
+    if readiness_delay_ms == 0 {
+        readiness.mark_ready();
+    } else {
+        let delayed = readiness.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(readiness_delay_ms)).await;
+            delayed.mark_ready();
+        });
+    }
+    let result = serve_router_with_shutdown(listener, router, shutdown, grace_secs).await;
+    if let Some(reaper) = reaper {
+        reaper.abort();
+    }
+    result
 }
 
 /// Bind and serve the OpenAI-compatible HTTP/SSE server with explicit security policy
@@ -495,9 +692,148 @@ async fn health_ready_handler(State(state): State<AppState>) -> (StatusCode, Jso
     (code, Json(probe_payload(readiness.label())))
 }
 
+/// Admin status endpoint (`GET /v1/admin/status`, requires `admin` scope).
+async fn admin_status_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "bitos-ai",
+        "version": env!("CARGO_PKG_VERSION"),
+        "model": state.default_model_id(),
+        "loaded_models": state.loaded_model_count(),
+        "readiness": state.readiness.get().label(),
+        "metrics_enabled": state.metrics_enabled,
+    }))
+}
+
+/// Request body for admin model lifecycle endpoints.
+#[derive(Debug, Deserialize)]
+struct AdminModelRequest {
+    model: String,
+    #[serde(default, alias = "adapter")]
+    lora_adapter: Option<String>,
+}
+
+fn runtime_unavailable() -> HttpApiError {
+    ApiError::BadRequest(
+        "multi-model runtime is not enabled on this server; start `bitos-ai serve` with multi-model support"
+            .into(),
+    )
+    .into()
+}
+
+async fn run_model_op<T>(
+    op: impl FnOnce() -> ApiResult<T> + Send + 'static,
+) -> Result<T, HttpApiError>
+where
+    T: Send + 'static,
+{
+    tokio::task::spawn_blocking(op)
+        .await
+        .map_err(|err| ApiError::Server(format!("model runtime task panicked: {err}")))?
+        .map_err(HttpApiError::from)
+}
+
+fn normalize_adapter_path(request: &AdminModelRequest) -> Option<std::path::PathBuf> {
+    match request.lora_adapter.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(path) => Some(std::path::PathBuf::from(path)),
+    }
+}
+
+/// List currently loaded models and runtime policy (`GET /v1/admin/models`).
+async fn admin_models_handler(State(state): State<AppState>) -> Json<serde_json::Value> {
+    if let Some(runtime) = &state.runtime {
+        return Json(serde_json::json!(runtime.status()));
+    }
+    let status = ModelRuntimeStatus {
+        default_model: state.default_model_id().to_owned(),
+        max_loaded_models: 1,
+        keep_alive_secs: None,
+        loaded: vec![crate::runtime::LoadedModelStatus {
+            id: state.default_model_id().to_owned(),
+            adapter: None,
+            idle_secs: 0,
+            age_secs: 0,
+        }],
+    };
+    Json(serde_json::json!(status))
+}
+
+/// Load a model into the runtime (`POST /v1/admin/models/load`).
+async fn admin_load_model_handler(
+    State(state): State<AppState>,
+    Json(request): Json<AdminModelRequest>,
+) -> Result<Json<serde_json::Value>, HttpApiError> {
+    let Some(runtime) = state.runtime.clone() else {
+        return Err(runtime_unavailable());
+    };
+    let adapter = normalize_adapter_path(&request);
+    let model = request.model;
+    let status = run_model_op(move || runtime.load(&model, adapter.as_deref())).await?;
+    Ok(Json(serde_json::json!(status)))
+}
+
+/// Unload a model from the runtime (`POST /v1/admin/models/unload`).
+async fn admin_unload_model_handler(
+    State(state): State<AppState>,
+    Json(request): Json<AdminModelRequest>,
+) -> Result<Json<serde_json::Value>, HttpApiError> {
+    let Some(runtime) = state.runtime.clone() else {
+        return Err(runtime_unavailable());
+    };
+    let model = request.model;
+    let model_for_error = model.clone();
+    let removed = run_model_op(move || runtime.unload(&model)).await?;
+    if !removed {
+        return Err(ApiError::NotFound(format!("model `{model_for_error}` is not loaded")).into());
+    }
+    let status = state
+        .runtime
+        .as_ref()
+        .map(|runtime| runtime.status())
+        .map_or_else(
+            || serde_json::json!({"unloaded": model_for_error}),
+            |status| serde_json::json!(status),
+        );
+    Ok(Json(status))
+}
+
+/// Reload a model in place (`POST /v1/admin/models/reload`).
+async fn admin_reload_model_handler(
+    State(state): State<AppState>,
+    Json(request): Json<AdminModelRequest>,
+) -> Result<Json<serde_json::Value>, HttpApiError> {
+    let Some(runtime) = state.runtime.clone() else {
+        return Err(runtime_unavailable());
+    };
+    let adapter = normalize_adapter_path(&request);
+    let model = request.model;
+    let status = run_model_op(move || runtime.reload(&model, adapter.as_deref())).await?;
+    Ok(Json(serde_json::json!(status)))
+}
+
+/// Attach a `.btla` LoRA adapter to a model (`POST /v1/admin/models/lora`).
+async fn admin_attach_lora_handler(
+    State(state): State<AppState>,
+    Json(request): Json<AdminModelRequest>,
+) -> Result<Json<serde_json::Value>, HttpApiError> {
+    let Some(runtime) = state.runtime.clone() else {
+        return Err(runtime_unavailable());
+    };
+    let Some(adapter) = normalize_adapter_path(&request) else {
+        return Err(ApiError::BadRequest(
+            "field `lora_adapter` (alias `adapter`) is required".into(),
+        )
+        .into());
+    };
+    let model = request.model;
+    let status = run_model_op(move || runtime.attach_lora(&model, &adapter)).await?;
+    Ok(Json(serde_json::json!(status)))
+}
+
 /// Prometheus metrics scrape endpoint (`GET /metrics`, enabled with `--enable-metrics`).
 async fn metrics_handler(State(state): State<AppState>) -> Response {
-    let loaded_models = u64::from(state.readiness.get() == Readiness::Ready);
+    let loaded_models = state.loaded_model_count();
     let body = state.metrics.render(loaded_models);
     (
         StatusCode::OK,
@@ -512,11 +848,11 @@ async fn metrics_handler(State(state): State<AppState>) -> Response {
 
 fn loaded_model_object(state: &AppState) -> ModelObject {
     ModelObject {
-        id: state.inference.model_id().to_owned(),
+        id: state.default_model_id().to_owned(),
         object: "model".to_owned(),
         created: unix_timestamp(),
         owned_by: "bitos-ai".to_owned(),
-        context_length: state.inference.context_length(),
+        context_length: state.default_context_length(),
         quantization: None,
         size_bytes: None,
     }
@@ -524,8 +860,8 @@ fn loaded_model_object(state: &AppState) -> ModelObject {
 
 fn model_object_from_entry(entry: &ModelManifestEntry, state: &AppState) -> ModelObject {
     let context_length = entry.max_seq_len.or_else(|| {
-        (entry.id == state.inference.model_id())
-            .then(|| state.inference.context_length())
+        (entry.id == state.default_model_id())
+            .then(|| state.default_context_length())
             .flatten()
     });
     ModelObject {
@@ -551,7 +887,7 @@ fn list_store_models(state: &AppState) -> ApiResult<Vec<ModelManifestEntry>> {
 /// Validate a request's optional `model` field against the store catalog or the
 /// currently loaded model, returning the canonical model identifier.
 fn resolve_request_model(state: &AppState, requested: Option<&str>) -> ApiResult<String> {
-    let loaded = state.inference.model_id();
+    let loaded = state.default_model_id();
     let Some(requested) = requested else {
         return Ok(loaded.to_owned());
     };
@@ -599,7 +935,7 @@ async fn model_handler(
             return Ok(Json(model_object_from_entry(&entry, &state)));
         }
     }
-    if id == state.inference.model_id() {
+    if id == state.default_model_id() {
         return Ok(Json(loaded_model_object(&state)));
     }
     Err(ApiError::ModelNotFound(id).into())
@@ -894,14 +1230,14 @@ async fn completions_handler(
     }
     validate_sampling_overrides(req.min_p, req.repetition_penalty)?;
 
-    let model_name = resolve_request_model(&state, req.model.as_deref())?;
+    let (model_name, service) = state.resolve_service(req.model.as_deref()).await?;
     let stream_mode = req.stream.unwrap_or(false);
     let sampling = req.to_sampling_config();
     let req_id = next_completion_id("cmpl");
     let created = unix_timestamp();
 
     if stream_mode {
-        let token_stream = state.inference.complete_stream(&req.prompt, &sampling)?;
+        let token_stream = service.complete_stream(&req.prompt, &sampling)?;
         return Ok(build_completion_sse_response(
             req_id,
             created,
@@ -912,7 +1248,7 @@ async fn completions_handler(
     }
 
     let prompt = req.prompt;
-    let svc = Arc::clone(&state.inference);
+    let svc = Arc::clone(&service);
 
     // Rule #7: offload compute to blocking thread pool.
     let output = tokio::task::spawn_blocking(move || svc.complete(&prompt, &sampling))
@@ -954,7 +1290,7 @@ async fn chat_completions_handler(
     }
     validate_sampling_overrides(req.min_p, req.repetition_penalty)?;
 
-    let model_name = resolve_request_model(&state, req.model.as_deref())?;
+    let (model_name, service) = state.resolve_service(req.model.as_deref()).await?;
     let stream_mode = req.stream.unwrap_or(false);
     let sampling = req.to_sampling_config();
     let messages: Vec<ServiceChatMessage> = req
@@ -967,7 +1303,7 @@ async fn chat_completions_handler(
         .collect();
 
     if stream_mode {
-        let token_stream = state.inference.chat_stream(&messages, &sampling)?;
+        let token_stream = service.chat_stream(&messages, &sampling)?;
         return Ok(build_chat_sse_response(
             next_completion_id("chatcmpl"),
             unix_timestamp(),
@@ -977,7 +1313,7 @@ async fn chat_completions_handler(
         ));
     }
 
-    let svc = Arc::clone(&state.inference);
+    let svc = Arc::clone(&service);
 
     // Rule #7: offload compute to blocking thread pool.
     let output = tokio::task::spawn_blocking(move || svc.chat_complete(&messages, &sampling))
@@ -1020,7 +1356,7 @@ async fn chat_completions_handler(
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
-    use axum::http::{Request, StatusCode};
+    use axum::http::{Method, Request, StatusCode};
     use bitos_ai_infer::{GenerationOutput, InferError, SamplingConfig, StopReason};
     use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_tokenizer::{ByteLevelTokenizer, Tokenizer};
@@ -1384,6 +1720,7 @@ mod tests {
             enable_nip98_auth: false,
             rate_limit_rpm: Some(1),
             request_timeout_secs: 30,
+            ..SecurityConfig::default()
         };
         let app = build_router_with_security(test_state(), sec);
 
@@ -1559,6 +1896,7 @@ mod tests {
             enable_nip98_auth: true,
             rate_limit_rpm: Some(2),
             request_timeout_secs: 30,
+            ..SecurityConfig::default()
         };
         let app = build_router_with_security(AppState::new(svc), sec);
 
@@ -1979,6 +2317,7 @@ mod tests {
             enable_nip98_auth: false,
             rate_limit_rpm: None,
             request_timeout_secs: 30,
+            ..SecurityConfig::default()
         };
         let app =
             build_router_with_security(AppState::new(svc).with_max_concurrent_requests(1), sec);
@@ -2621,6 +2960,7 @@ mod tests {
             enable_nip98_auth: false,
             rate_limit_rpm: None,
             request_timeout_secs: 30,
+            ..SecurityConfig::default()
         };
         let secured = build_router_with_security(test_state().with_metrics_enabled(true), sec);
         let unauth = secured
@@ -2763,5 +3103,568 @@ mod tests {
             .unwrap()
             .unwrap();
         assert!(result.is_ok(), "server exited with error: {result:?}");
+    }
+
+    #[tokio::test]
+    async fn cors_allowlist_handles_preflight_and_actual_requests() {
+        let sec = SecurityConfig {
+            bearer_api_keys: vec!["cors-secret".to_owned()],
+            cors_allow_origins: vec!["https://app.example".to_owned()],
+            ..SecurityConfig::default()
+        };
+        let app = build_router_with_security(test_state(), sec);
+
+        // Allowed preflight succeeds without auth.
+        let preflight = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/v1/chat/completions")
+                    .header("origin", "https://app.example")
+                    .header("access-control-request-method", "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(preflight.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            preflight
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example")
+        );
+        assert!(
+            preflight
+                .headers()
+                .get("access-control-allow-methods")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("POST"))
+        );
+
+        // Disallowed preflight is rejected and carries no CORS allow header.
+        let blocked = app
+            .clone()
+            .oneshot(
+                Request::builder()
+                    .method(Method::OPTIONS)
+                    .uri("/v1/chat/completions")
+                    .header("origin", "https://evil.example")
+                    .header("access-control-request-method", "POST")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(blocked.status(), StatusCode::FORBIDDEN);
+        assert!(
+            blocked
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+
+        // Actual responses receive the allowlist header and Vary: Origin.
+        let allowed = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/models")
+                    .header("origin", "https://app.example")
+                    .header("authorization", "Bearer cors-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(
+            allowed
+                .headers()
+                .get("access-control-allow-origin")
+                .and_then(|v| v.to_str().ok()),
+            Some("https://app.example")
+        );
+        assert!(
+            allowed
+                .headers()
+                .get("vary")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.contains("Origin"))
+        );
+
+        // A request from an origin outside the allowlist gets no CORS header.
+        let disallowed = app
+            .oneshot(
+                Request::get("/v1/models")
+                    .header("origin", "https://evil.example")
+                    .header("authorization", "Bearer cors-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(disallowed.status(), StatusCode::OK);
+        assert!(
+            disallowed
+                .headers()
+                .get("access-control-allow-origin")
+                .is_none()
+        );
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_overflow_returns_503_with_retry_after() {
+        let gate = Gate::new();
+        let svc: Arc<dyn InferenceService> = Arc::new(BlockingService::new(Arc::clone(&gate)));
+        let app = build_router(
+            AppState::new(svc)
+                .with_max_concurrent_requests(1)
+                .with_bounded_queue_timeout(1, std::time::Duration::from_secs(5)),
+        );
+
+        let first = {
+            let app = app.clone();
+            tokio::spawn(async move { app.oneshot(chat_req(false, None)).await.unwrap() })
+        };
+        wait_for_entered(&gate, 1).await;
+
+        let second = {
+            let app = app.clone();
+            tokio::spawn(async move { app.oneshot(chat_req(false, None)).await.unwrap() })
+        };
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        assert!(!second.is_finished(), "second request should be queued");
+
+        let overflow = app.clone().oneshot(chat_req(false, None)).await.unwrap();
+        assert_eq!(overflow.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let retry_after = overflow
+            .headers()
+            .get("retry-after")
+            .and_then(|v| v.to_str().ok())
+            .unwrap_or_default()
+            .to_owned();
+        assert!(!retry_after.is_empty(), "expected Retry-After header");
+        let (_, bytes) = collect_response(overflow).await;
+        let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.error_type, "overloaded_error");
+
+        gate.release();
+        for task in [first, second] {
+            let result = tokio::time::timeout(std::time::Duration::from_secs(5), task)
+                .await
+                .unwrap()
+                .unwrap();
+            let (status, _) = collect_response(result).await;
+            assert_eq!(status, StatusCode::OK);
+        }
+    }
+
+    #[tokio::test]
+    async fn bounded_queue_timeout_returns_503_with_retry_after() {
+        let gate = Gate::new();
+        let svc: Arc<dyn InferenceService> = Arc::new(BlockingService::new(Arc::clone(&gate)));
+        let app = build_router(
+            AppState::new(svc)
+                .with_max_concurrent_requests(1)
+                .with_bounded_queue_timeout(1, std::time::Duration::from_millis(100)),
+        );
+
+        let first = {
+            let app = app.clone();
+            tokio::spawn(async move { app.oneshot(chat_req(false, None)).await.unwrap() })
+        };
+        wait_for_entered(&gate, 1).await;
+
+        let started = std::time::Instant::now();
+        let timed_out = app.clone().oneshot(chat_req(false, None)).await.unwrap();
+        assert_eq!(timed_out.status(), StatusCode::SERVICE_UNAVAILABLE);
+        assert!(started.elapsed() >= std::time::Duration::from_millis(80));
+        assert!(timed_out.headers().get("retry-after").is_some());
+        let (_, bytes) = collect_response(timed_out).await;
+        let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(err.error.error_type, "overloaded_error");
+
+        gate.release();
+        let first_result = tokio::time::timeout(std::time::Duration::from_secs(5), first)
+            .await
+            .unwrap()
+            .unwrap();
+        let (status, _) = collect_response(first_result).await;
+        assert_eq!(status, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn scoped_named_and_admin_keys_enforce_route_scopes_and_redact_secrets() {
+        use crate::security::{ApiScope, NamedApiKey};
+
+        let sec = SecurityConfig {
+            bearer_api_keys: vec!["legacy-secret".to_owned()],
+            named_api_keys: vec![
+                NamedApiKey {
+                    name: "chat-only".to_owned(),
+                    key: "chat-secret".to_owned(),
+                    scopes: vec![ApiScope::Chat],
+                },
+                NamedApiKey {
+                    name: "ops-admin".to_owned(),
+                    key: "named-admin-secret".to_owned(),
+                    scopes: vec![ApiScope::Admin],
+                },
+            ],
+            admin_api_keys: vec!["admin-secret".to_owned()],
+            ..SecurityConfig::default()
+        };
+        let app = build_router_with_security(test_state().with_metrics_enabled(true), sec);
+
+        // No credentials -> 401.
+        let unauth = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/admin/status")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(unauth.status(), StatusCode::UNAUTHORIZED);
+
+        // Named chat-only key can call chat but not models/metrics/admin.
+        let chat = app
+            .clone()
+            .oneshot(chat_req(false, Some("chat-secret")))
+            .await
+            .unwrap();
+        let (status, _) = collect_response(chat).await;
+        assert_eq!(status, StatusCode::OK);
+
+        for path in ["/v1/models", "/metrics", "/v1/admin/status"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("authorization", "Bearer chat-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN, "{path}");
+            let (_, bytes) = collect_response(res).await;
+            let err: ErrorResponse = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(err.error.error_type, "permission_error");
+        }
+
+        // Legacy/plain key has operational scopes but never admin.
+        for (path, expected) in [("/v1/models", StatusCode::OK), ("/metrics", StatusCode::OK)] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::get(path)
+                        .header("authorization", "Bearer legacy-secret")
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), expected, "{path}");
+        }
+        let legacy_admin = app
+            .clone()
+            .oneshot(
+                Request::get("/v1/admin/status")
+                    .header("authorization", "Bearer legacy-secret")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(legacy_admin.status(), StatusCode::FORBIDDEN);
+
+        // Admin keys (dedicated and named admin scope) reach admin routes.
+        for key in ["admin-secret", "named-admin-secret"] {
+            let res = app
+                .clone()
+                .oneshot(
+                    Request::get("/v1/admin/status")
+                        .header("authorization", format!("Bearer {key}"))
+                        .body(Body::empty())
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(res.status(), StatusCode::OK);
+            let (_, bytes) = collect_response(res).await;
+            let text = String::from_utf8_lossy(&bytes);
+            assert!(!text.contains(key), "response leaked key: {text}");
+            let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["status"], "ok");
+            assert_eq!(body["model"], "bitos-nano-test");
+        }
+
+        // Invalid token is rejected without echoing the submitted secret.
+        let wrong = "submitted-wrong-secret-xyz";
+        let rejected = app
+            .oneshot(
+                Request::get("/v1/models")
+                    .header("authorization", format!("Bearer {wrong}"))
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::UNAUTHORIZED);
+        let (_, bytes) = collect_response(rejected).await;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(!text.contains(wrong), "error leaked token: {text}");
+
+        // Debug rendering of the config redacts every secret.
+        let debug = format!(
+            "{:?}",
+            SecurityConfig {
+                bearer_api_keys: vec!["legacy-secret".to_owned()],
+                named_api_keys: vec![NamedApiKey {
+                    name: "chat-only".to_owned(),
+                    key: "chat-secret".to_owned(),
+                    scopes: vec![ApiScope::Chat],
+                }],
+                admin_api_keys: vec!["admin-secret".to_owned()],
+                ..SecurityConfig::default()
+            }
+        );
+        for secret in ["legacy-secret", "chat-secret", "admin-secret"] {
+            assert!(!debug.contains(secret), "Debug leaked {secret}: {debug}");
+        }
+    }
+
+    #[tokio::test]
+    #[allow(clippy::too_many_lines)]
+    async fn multi_model_runtime_lazy_switches_evicts_and_gates_admin_routes() {
+        use std::path::Path;
+        use std::sync::Mutex;
+
+        use crate::runtime::{ModelLoader, ModelRuntime};
+
+        struct EchoService {
+            id: String,
+        }
+        impl InferenceService for EchoService {
+            fn model_id(&self) -> &str {
+                &self.id
+            }
+            fn context_length(&self) -> Option<usize> {
+                Some(32)
+            }
+            fn complete(
+                &self,
+                _prompt: &str,
+                _config: &SamplingConfig,
+            ) -> ApiResult<GenerationOutput> {
+                Ok(GenerationOutput {
+                    text: self.id.clone(),
+                    token_ids: vec![1],
+                    prompt_tokens: 1,
+                    generated_tokens: 1,
+                    stop_reason: StopReason::EosToken,
+                })
+            }
+            fn chat_complete(
+                &self,
+                _messages: &[ServiceChatMessage],
+                _config: &SamplingConfig,
+            ) -> ApiResult<GenerationOutput> {
+                self.complete("", &SamplingConfig::default())
+            }
+            fn chat_stream(
+                &self,
+                _messages: &[ServiceChatMessage],
+                _config: &SamplingConfig,
+            ) -> ApiResult<TokenStream> {
+                Err(ApiError::BadRequest("stub streaming unsupported".into()))
+            }
+            fn complete_stream(
+                &self,
+                _prompt: &str,
+                _config: &SamplingConfig,
+            ) -> ApiResult<TokenStream> {
+                Err(ApiError::BadRequest("stub streaming unsupported".into()))
+            }
+        }
+
+        struct EchoLoader {
+            loads: Mutex<Vec<(String, Option<String>)>>,
+        }
+        impl ModelLoader for EchoLoader {
+            fn load_model(
+                &self,
+                model_id: &str,
+                lora_adapter: Option<&Path>,
+            ) -> ApiResult<Arc<dyn InferenceService>> {
+                self.loads.lock().unwrap().push((
+                    model_id.to_owned(),
+                    lora_adapter.map(|path| path.display().to_string()),
+                ));
+                Ok(Arc::new(EchoService {
+                    id: model_id.to_owned(),
+                }))
+            }
+        }
+
+        let loader = Arc::new(EchoLoader {
+            loads: Mutex::new(Vec::new()),
+        });
+        let initial: Arc<dyn InferenceService> = Arc::new(EchoService {
+            id: "alpha".to_owned(),
+        });
+        let state = AppState::new(Arc::clone(&initial)).with_metrics_enabled(true);
+        let metrics = state.metrics();
+        let runtime = Arc::new(ModelRuntime::new(
+            "alpha",
+            initial,
+            loader.clone(),
+            2,
+            None,
+            metrics.clone(),
+        ));
+        let security = SecurityConfig {
+            bearer_api_keys: vec!["user-key".to_owned()],
+            admin_api_keys: vec!["admin-key".to_owned()],
+            ..SecurityConfig::default()
+        };
+        let app = build_router_with_security(state.with_model_runtime(runtime), security);
+
+        let admin_json = |path: &str, body: serde_json::Value, key: &str| {
+            Request::post(path)
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {key}"))
+                .body(Body::from(body.to_string()))
+                .unwrap()
+        };
+
+        // Admin model lifecycle routes are inaccessible without an admin key.
+        for request in [
+            Request::get("/v1/admin/models")
+                .header("authorization", "Bearer user-key")
+                .body(Body::empty())
+                .unwrap(),
+            admin_json(
+                "/v1/admin/models/load",
+                serde_json::json!({"model": "beta"}),
+                "user-key",
+            ),
+        ] {
+            let res = app.clone().oneshot(request).await.unwrap();
+            assert_eq!(res.status(), StatusCode::FORBIDDEN);
+        }
+
+        // Lazy switching loads beta on demand and routes the completion to it.
+        let switch_request = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("authorization", "Bearer user-key")
+            .body(Body::from(
+                r#"{"model":"beta","messages":[{"role":"user","content":"hi"}],"max_tokens":1,"temperature":0.0}"#,
+            ))
+            .unwrap();
+        let switch_response = app.clone().oneshot(switch_request).await.unwrap();
+        assert_eq!(switch_response.status(), StatusCode::OK);
+        let (_, bytes) = collect_response(switch_response).await;
+        let chat: ChatCompletionResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(chat.model, "beta");
+        assert!(chat.choices[0].message.content.contains("beta"));
+
+        // Loading a third model under the cap of 2 evicts the LRU model (alpha).
+        let load_gamma = admin_json(
+            "/v1/admin/models/load",
+            serde_json::json!({"model": "gamma"}),
+            "admin-key",
+        );
+        let load_res = app.clone().oneshot(load_gamma).await.unwrap();
+        assert_eq!(load_res.status(), StatusCode::OK);
+        let (_, bytes) = collect_response(load_res).await;
+        let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let loaded_ids: Vec<&str> = status["loaded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|entry| entry["id"].as_str().unwrap())
+            .collect();
+        assert_eq!(loaded_ids, vec!["beta", "gamma"]);
+
+        // LoRA attach records the adapter and the admin listing shows it.
+        let lora_res = app
+            .clone()
+            .oneshot(admin_json(
+                "/v1/admin/models/lora",
+                serde_json::json!({"model": "beta", "lora_adapter": "/tmp/test.btla"}),
+                "admin-key",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(lora_res.status(), StatusCode::OK);
+        let (_, bytes) = collect_response(lora_res).await;
+        let status: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        let beta = status["loaded"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|entry| entry["id"] == "beta")
+            .unwrap();
+        assert_eq!(beta["adapter"], "/tmp/test.btla");
+
+        // Reload and unload are available to admin; unknown unload is 404.
+        let reload_res = app
+            .clone()
+            .oneshot(admin_json(
+                "/v1/admin/models/reload",
+                serde_json::json!({"model": "beta"}),
+                "admin-key",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(reload_res.status(), StatusCode::OK);
+        let unload_res = app
+            .clone()
+            .oneshot(admin_json(
+                "/v1/admin/models/unload",
+                serde_json::json!({"model": "gamma"}),
+                "admin-key",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(unload_res.status(), StatusCode::OK);
+        let missing_res = app
+            .clone()
+            .oneshot(admin_json(
+                "/v1/admin/models/unload",
+                serde_json::json!({"model": "gamma"}),
+                "admin-key",
+            ))
+            .await
+            .unwrap();
+        assert_eq!(missing_res.status(), StatusCode::NOT_FOUND);
+
+        // Eviction and lazy load events are observable through Prometheus metrics.
+        let metrics_res = app
+            .oneshot(
+                Request::get("/metrics")
+                    .header("authorization", "Bearer user-key")
+                    .body(Body::empty())
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(metrics_res.status(), StatusCode::OK);
+        let (_, bytes) = collect_response(metrics_res).await;
+        let text = String::from_utf8_lossy(&bytes);
+        assert!(text.contains("bitos_model_events_total{event=\"load\",model=\"beta\"}"));
+        assert!(text.contains("bitos_model_events_total{event=\"evict\",model=\"alpha\"}"));
+        assert!(text.contains("bitos_model_events_total{event=\"lora_attach\",model=\"beta\"}"));
+        assert!(text.contains("bitos_loaded_models 1") || text.contains("bitos_loaded_models 2"));
+
+        let loads = loader.loads.lock().unwrap().clone();
+        assert!(loads.contains(&("beta".to_owned(), None)));
+        assert!(loads.contains(&("beta".to_owned(), Some("/tmp/test.btla".to_owned()))));
     }
 }

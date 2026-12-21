@@ -347,6 +347,7 @@ mod tests {
             enable_nip98_auth: false,
             rate_limit_rpm: Some(10),
             request_timeout_secs: 30,
+            ..SecurityConfig::default()
         };
         let (addr, server) = spawn_server(security).await;
         let client = trusted_client_config();

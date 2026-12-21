@@ -110,6 +110,14 @@ where
 
         // 2. Autoregressive single-token KV-Cache decode loop.
         for _ in 0..config.max_new_tokens {
+            // No room for another token once the cache already holds max_seq_len tokens.
+            if cache.seq_len() >= max_seq_len {
+                stop_reason = StopReason::ContextLimit;
+                if config.stop_sequences.is_empty() {
+                    final_text = self.tokenizer.decode(&generated_ids)?;
+                }
+                break;
+            }
             let next_tok = sampler.sample(&next_logits, &history)?;
 
             if eos_id == Some(next_tok) {
@@ -142,7 +150,9 @@ where
                 break;
             }
 
-            if cache.seq_len() >= max_seq_len {
+            // The token just generated occupies position cache.seq_len(); if that reaches
+            // max_seq_len there is no context room to decode further tokens.
+            if cache.seq_len() + 1 >= max_seq_len {
                 if config.stop_sequences.is_empty() {
                     final_text = self.tokenizer.decode(&generated_ids)?;
                 }
@@ -166,7 +176,7 @@ where
     }
 }
 
-fn find_earliest_stop(text: &str, stops: &[String]) -> Option<(usize, String)> {
+pub(crate) fn find_earliest_stop(text: &str, stops: &[String]) -> Option<(usize, String)> {
     let mut best: Option<(usize, &String)> = None;
     for stop in stops {
         if stop.is_empty() {

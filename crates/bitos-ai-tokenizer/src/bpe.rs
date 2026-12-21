@@ -55,12 +55,18 @@ impl BpeTokenizer {
             if b_idx >= vocab.len() {
                 return Err(TokenizerError::UnknownTokenId(b));
             }
+            let packed = pack_pair(a, b);
+            if merge_ranks.contains_key(&packed) {
+                return Err(TokenizerError::Serialization(format!(
+                    "duplicate BPE merge rule ({a}, {b}) at rank {rank}"
+                )));
+            }
             let new_id = vocab.len() as u32;
             let mut token_bytes = Vec::with_capacity(vocab[a_idx].len() + vocab[b_idx].len());
             token_bytes.extend_from_slice(&vocab[a_idx]);
             token_bytes.extend_from_slice(&vocab[b_idx]);
             vocab.push(token_bytes);
-            merge_ranks.insert(pack_pair(a, b), (rank as u32, new_id));
+            merge_ranks.insert(packed, (rank as u32, new_id));
         }
 
         let base_special_id = vocab.len() as u32;
@@ -248,5 +254,9 @@ impl Tokenizer for BpeTokenizer {
 
     fn token_raw_bytes(&self, id: u32) -> Option<Vec<u8>> {
         self.vocab.get(id as usize).cloned()
+    }
+
+    fn special_token_id(&self, token: &str) -> Option<u32> {
+        BpeTokenizer::special_token_id(self, token)
     }
 }

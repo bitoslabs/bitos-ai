@@ -134,6 +134,12 @@ impl PagedKvPool {
         let block = self.blocks.get_mut(id.0).ok_or_else(|| {
             ModelError::InvalidConfig(format!("invalid PagedKvPool block id {}", id.0))
         })?;
+        if block.ref_count == 0 {
+            return Err(ModelError::InvalidConfig(format!(
+                "cannot retain free PagedKvPool block {}",
+                id.0
+            )));
+        }
         block.ref_count += 1;
         Ok(())
     }
@@ -144,7 +150,10 @@ impl PagedKvPool {
             ModelError::InvalidConfig(format!("invalid PagedKvPool block id {}", id.0))
         })?;
         if block.ref_count == 0 {
-            return Ok(());
+            return Err(ModelError::InvalidConfig(format!(
+                "cannot release already-free PagedKvPool block {}",
+                id.0
+            )));
         }
         block.ref_count -= 1;
         if block.ref_count == 0 {
@@ -156,7 +165,20 @@ impl PagedKvPool {
     /// Copy-on-Write clone: if `id` is shared (`ref_count > 1`), allocate a private copy,
     /// decrement the original's refcount, and return the new private `BlockId`.
     pub fn ensure_unique(&mut self, id: BlockId) -> ModelResult<BlockId> {
-        if self.ref_count(id) <= 1 {
+        let current = self
+            .blocks
+            .get(id.0)
+            .map(|block| block.ref_count)
+            .ok_or_else(|| {
+                ModelError::InvalidConfig(format!("invalid PagedKvPool block id {}", id.0))
+            })?;
+        if current == 0 {
+            return Err(ModelError::InvalidConfig(format!(
+                "cannot copy-on-write free PagedKvPool block {}",
+                id.0
+            )));
+        }
+        if current == 1 {
             return Ok(id);
         }
         let new_id = self.allocate_block()?;
@@ -175,23 +197,47 @@ impl PagedKvPool {
         kv_head: usize,
         k_vec: &[f32],
         v_vec: &[f32],
-    ) {
+    ) -> ModelResult<()> {
         let bs = self.config.block_size;
         let hd = self.config.head_dim;
+        if block_id.0 >= self.blocks.len() || slot >= bs || kv_head >= self.config.n_kv_heads {
+            return Err(ModelError::InvalidConfig(format!(
+                "PagedKvPool write out of bounds: block={}, slot={slot}, head={kv_head}",
+                block_id.0
+            )));
+        }
+        if k_vec.len() != hd || v_vec.len() != hd {
+            return Err(ModelError::InvalidConfig(format!(
+                "PagedKvPool token vector length mismatch: expected {hd}"
+            )));
+        }
         let offset = (kv_head * bs + slot) * hd;
-        self.blocks[block_id.0].keys[offset..offset + hd].copy_from_slice(k_vec);
-        self.blocks[block_id.0].values[offset..offset + hd].copy_from_slice(v_vec);
+        let block = &mut self.blocks[block_id.0];
+        block.keys[offset..offset + hd].copy_from_slice(k_vec);
+        block.values[offset..offset + hd].copy_from_slice(v_vec);
+        Ok(())
     }
 
-    fn token_kv(&self, block_id: BlockId, slot: usize, kv_head: usize) -> (&[f32], &[f32]) {
+    fn token_kv(
+        &self,
+        block_id: BlockId,
+        slot: usize,
+        kv_head: usize,
+    ) -> ModelResult<(&[f32], &[f32])> {
         let bs = self.config.block_size;
         let hd = self.config.head_dim;
+        if block_id.0 >= self.blocks.len() || slot >= bs || kv_head >= self.config.n_kv_heads {
+            return Err(ModelError::InvalidConfig(format!(
+                "PagedKvPool read out of bounds: block={}, slot={slot}, head={kv_head}",
+                block_id.0
+            )));
+        }
         let offset = (kv_head * bs + slot) * hd;
         let block = &self.blocks[block_id.0];
-        (
+        Ok((
             &block.keys[offset..offset + hd],
             &block.values[offset..offset + hd],
-        )
+        ))
     }
 }
 
@@ -273,6 +319,51 @@ impl SequenceKvTable {
             )));
         }
 
+        // Validate all existing table references before mutating anything.
+        for &bid in &self.block_table {
+            let Some(block) = pool.blocks.get(bid.0) else {
+                return Err(ModelError::InvalidConfig(format!(
+                    "sequence references invalid block id {}",
+                    bid.0
+                )));
+            };
+            if block.ref_count == 0 {
+                return Err(ModelError::InvalidConfig(format!(
+                    "sequence references free block id {}",
+                    bid.0
+                )));
+            }
+        }
+        if self.seq_len > self.block_table.len() * cfg.block_size {
+            return Err(ModelError::InvalidConfig(format!(
+                "sequence length {} exceeds block table capacity {}",
+                self.seq_len,
+                self.block_table.len() * cfg.block_size
+            )));
+        }
+        // Pre-flight capacity check so a failed append leaves state untouched.
+        let first_logical_block = self.seq_len / cfg.block_size;
+        let end_logical_block = (self.seq_len + t_new)
+            .div_ceil(cfg.block_size)
+            .max(first_logical_block);
+        let new_blocks_needed = end_logical_block.saturating_sub(self.block_table.len());
+        let tail_cow = if t_new > 0
+            && !self.block_table.is_empty()
+            && !self.seq_len.is_multiple_of(cfg.block_size)
+        {
+            let tail = self.block_table[self.block_table.len() - 1];
+            usize::from(pool.ref_count(tail) > 1)
+        } else {
+            0
+        };
+        let required = new_blocks_needed.saturating_add(tail_cow);
+        if pool.free_block_count() < required {
+            return Err(ModelError::InvalidConfig(format!(
+                "PagedKvPool out of memory: need {required} free blocks, have {}",
+                pool.free_block_count()
+            )));
+        }
+
         let k_c = new_k.contiguous()?;
         let v_c = new_v.contiguous()?;
         let k_src = k_c.as_f32_slice()?;
@@ -302,7 +393,7 @@ impl SequenceKvTable {
                     h,
                     &k_src[src_off..src_off + head_dim],
                     &v_src[src_off..src_off + head_dim],
-                );
+                )?;
             }
             self.seq_len += 1;
         }
@@ -336,11 +427,38 @@ pub fn paged_flash_attention_forward(
         )));
     }
 
+    if q_len == 0 || head_dim == 0 {
+        return Err(ModelError::InvalidConfig(
+            "paged_flash_attention_forward requires q_len > 0 and head_dim > 0".into(),
+        ));
+    }
+    let total_k = table.seq_len();
+    let required_blocks = total_k.div_ceil(cfg.block_size);
+    if table.block_table().len() < required_blocks {
+        return Err(ModelError::InvalidConfig(format!(
+            "sequence block table has {} entries, need {required_blocks} for {total_k} tokens",
+            table.block_table().len()
+        )));
+    }
+    for &bid in table.block_table() {
+        let block = pool.blocks.get(bid.0).ok_or_else(|| {
+            ModelError::InvalidConfig(format!(
+                "paged attention references invalid block {}",
+                bid.0
+            ))
+        })?;
+        if block.ref_count == 0 {
+            return Err(ModelError::InvalidConfig(format!(
+                "paged attention references free block {}",
+                bid.0
+            )));
+        }
+    }
+
     let q_c = q.contiguous()?;
     let q_data = q_c.as_f32_slice()?;
     let gqa_group = n_heads / cfg.n_kv_heads;
     let scale = 1.0f32 / (head_dim as f32).sqrt();
-    let total_k = table.seq_len();
     let mut out = vec![0.0f32; n_heads * q_len * head_dim];
     let mut o_acc = vec![0.0f32; head_dim];
 
@@ -368,7 +486,7 @@ pub fn paged_flash_attention_forward(
                 let blk_tokens = (max_k - blk_start).min(cfg.block_size);
 
                 for slot in 0..blk_tokens {
-                    let (k_row, v_row) = pool.token_kv(phys_id, slot, kv_h);
+                    let (k_row, v_row) = pool.token_kv(phys_id, slot, kv_h)?;
                     let mut dot = 0.0f32;
                     for d in 0..head_dim {
                         dot += q_row[d] * k_row[d];

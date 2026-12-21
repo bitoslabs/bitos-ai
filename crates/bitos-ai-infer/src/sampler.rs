@@ -127,6 +127,7 @@ impl StandardSampler {
 }
 
 impl Sampler for StandardSampler {
+    #[allow(clippy::too_many_lines)]
     fn sample(&mut self, logits: &[f32], history: &[u32]) -> InferResult<u32> {
         if logits.is_empty() {
             return Err(InferError::InvalidSamplingConfig(
@@ -205,6 +206,16 @@ impl Sampler for StandardSampler {
         // 5. Top-K filtering.
         if self.config.top_k > 0 && self.config.top_k < candidates.len() {
             candidates.truncate(self.config.top_k);
+        }
+
+        // Renormalize over the retained Top-K set so Min-P and Top-P thresholds
+        // are evaluated against the actual candidate distribution.
+        let retained_mass: f64 = candidates.iter().map(|(_, p)| *p).sum();
+        if retained_mass > 0.0 && retained_mass.is_finite() {
+            let inv_retained = 1.0 / retained_mass;
+            for (_, p) in &mut candidates {
+                *p *= inv_retained;
+            }
         }
 
         // 6. Min-P filtering relative to top probability.

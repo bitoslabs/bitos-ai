@@ -592,6 +592,10 @@ impl P2pTransport for QuicP2pTransport {
         )
     }
 
+    fn register_peer_addr(&self, peer_id: &str, direct_addr: &str) -> NetResult<()> {
+        self.register_peer(peer_id, direct_addr)
+    }
+
     fn unreachable_peers(&self) -> Vec<String> {
         let mut unreachable = BTreeSet::new();
         if let Ok(failed) = self.inner.failed_peers.lock() {

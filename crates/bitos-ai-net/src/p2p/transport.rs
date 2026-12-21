@@ -99,6 +99,11 @@ pub trait P2pTransport: Send + Sync {
     fn unreachable_peers(&self) -> Vec<String> {
         Vec::new()
     }
+
+    /// Register a peer's direct address discovered from an inbound RPC envelope.
+    fn register_peer_addr(&self, _peer_id: &str, _direct_addr: &str) -> NetResult<()> {
+        Ok(())
+    }
 }
 
 type PeerFrameQueues = HashMap<(String, u64), VecDeque<Vec<u8>>>;

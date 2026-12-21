@@ -495,6 +495,12 @@ impl<T: RelayTransport> ReputationRegistry<T> {
         Ok(event)
     }
 
+    /// Publish a pre-built, signed reputation label event (e.g. metrics labels from T-14.5).
+    pub fn publish_event(&self, event: NostrEvent) -> NetResult<NostrEvent> {
+        self.pool.publish(event.clone())?;
+        Ok(event)
+    }
+
     /// Aggregate all NIP-32 reputation labels from relays into per-worker [`ReputationSummary`] scores.
     pub fn aggregate_reputation(&self) -> NetResult<HashMap<String, ReputationSummary>> {
         let filter = NostrFilter {

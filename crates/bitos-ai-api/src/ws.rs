@@ -7,7 +7,7 @@ use std::sync::Arc;
 
 use axum::extract::State;
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
-use axum::response::IntoResponse;
+use axum::response::{IntoResponse, Response};
 use bitos_ai_infer::{SamplingConfig, TokenStream};
 use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
@@ -85,11 +85,13 @@ struct ActiveGeneration {
 }
 
 /// Axum HTTP upgrade handler mounted at `GET /ws/chat`.
-pub async fn ws_chat_handler(
-    ws: WebSocketUpgrade,
-    State(state): State<AppState>,
-) -> impl IntoResponse {
-    ws.on_upgrade(move |socket| handle_axum_socket(socket, state.inference))
+pub async fn ws_chat_handler(ws: WebSocketUpgrade, State(state): State<AppState>) -> Response {
+    match state.resolve_service(None).await {
+        Ok((_, inference)) => ws
+            .on_upgrade(move |socket| handle_axum_socket(socket, inference))
+            .into_response(),
+        Err(err) => crate::routes::api_error_response(err),
+    }
 }
 
 async fn handle_axum_socket(mut socket: WebSocket, inference: Arc<dyn InferenceService>) {
@@ -637,7 +639,7 @@ mod tests {
             n_heads: 4,
             n_kv_heads: 2,
             ffn_dim: 64,
-            max_seq_len: 64,
+            max_seq_len: 128,
             rope_theta: 10_000.0,
             rms_norm_eps: 1e-5,
             tie_embeddings: true,

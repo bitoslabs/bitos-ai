@@ -268,6 +268,7 @@ dependencies = [
  "http-body-util",
  "serde",
  "serde_json",
+ "sysinfo",
  "thiserror 2.0.21",
  "tokio",
  "tokio-rustls",
@@ -305,9 +306,12 @@ dependencies = [
  "bitos-ai-tokenizer",
  "bitos-ai-train",
  "clap",
+ "clap_complete",
  "data-encoding",
+ "flate2",
  "futures-util",
  "libc",
+ "memmap2",
  "rayon",
  "rustls",
  "rustls-pemfile",
@@ -590,6 +594,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "clap_complete"
+version = "4.6.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "6a35200383f20018d41c14d1ab19c1727c697f544492143f7d93aa39f0187848"
+dependencies = [
+ "clap",
+]
+
+[[package]]
 name = "clap_derive"
 version = "4.6.9"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -829,7 +842,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "e35d6e78f4cebb90e51d543db8fe41528851d6deeef6ef21ebd4bfdc1e784776"
 dependencies = [
  "libc",
- "windows-sys 0.52.0",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

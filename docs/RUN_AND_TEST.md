@@ -558,15 +558,51 @@ docker run -d --name open-webui -p 3000:8080 \
 #### D. Security and browser/CORS notes
 
 - Binding `0.0.0.0` exposes the API on your network. Set `--api-key <key>`
-  for any non-localhost use; clients send `Authorization: Bearer <key>`. The
-  embedded UI at `GET /` is public static content, while all API calls it makes
-  still require the key.
-- The API has **no CORS middleware** and serves **no arbitrary static files**.
-  The only built-in asset is the embedded chat page at `GET /`. A separately
-  authored HTML page opened via `file://` or another origin cannot call the API
-  directly from the browser unless you add CORS or proxy both through the same
-  origin (e.g. nginx/Caddy). The built-in page is same-origin, so it needs
-  neither.
+  (or `--admin-key <key>`) for any non-localhost use; clients send
+  `Authorization: Bearer <key>`. The embedded UI at `GET /` is public static
+  content, while all API calls it makes still require the key.
+- **Scoped keys:** `--api-key "name:scopes:secret"` creates a named key with a
+  comma-free secret and `+`-separated scopes (`chat`, `models`, `marketplace`,
+  `metrics`, `admin`, or `*` for all non-admin scopes). Plain `--api-key secret`
+  keys are legacy full non-admin keys. `--admin-key` grants the `admin` scope
+  required by `/v1/admin/*`; a non-admin key receives `403 permission_error`.
+  All key comparisons are constant-time, keys are redacted from logs/Debug
+  output/errors, and rate-limit buckets are keyed by key name rather than secret.
+- **CORS allowlist:** `--cors-allow-origins https://app.example[,https://other]`
+  (also `BITOS_AI_CORS_ALLOW_ORIGINS` / `[network.server].cors_allow_origins`).
+  Empty/omitted disables CORS. Allowed origins receive `Access-Control-Allow-*`
+  headers on actual responses; browser preflight `OPTIONS` returns `204` without
+  auth for allowed origins and `403` for disallowed origins. The API still
+  serves **no arbitrary static files**; only the embedded chat page at `GET /`.
+- **Rate limit, concurrency & queue:** `--rate-limit-rpm` enforces a per-key
+  60-second sliding window (`429` + `Retry-After`). `--max-concurrent-requests`
+  caps in-flight requests (streaming responses hold their slot until the body
+  ends; health probes and `/` bypass). With `--max-queue 0` (default), excess
+  requests immediately get `429` + `Retry-After: 1`. With `--max-queue N` and
+  `--queue-timeout-secs T` (default 30), up to `N` requests wait for a slot; queue
+  overflow or wait timeout returns `503` + `Retry-After` (`overloaded_error`),
+  and `bitos_queue_depth` reports the current wait depth.
+- **Multi-model runtime:** `--max-loaded-models N` (default 1) keeps up to `N`
+  models resident. Requests naming any registered store id/path lazily load that
+  model on demand; when the cap is reached the least-recently-used model is
+  evicted and the eviction is logged and counted in
+  `bitos_model_events_total{event="evict",model="..."}`. `--keep-alive <secs>`
+  (alias `--keep-alive-secs`, `BITOS_AI_KEEP_ALIVE_SECS`; 0 disables) unloads
+  models that have been idle past the window (logged + `event="expire"`).
+  In-flight and streaming requests hold their service handle until completion,
+  so unload/eviction never aborts running requests. Admin endpoints (all require
+  `admin` scope; non-admin keys get `403`):
+  - `GET /v1/admin/models` — runtime snapshot (`default_model`,
+    `max_loaded_models`, `keep_alive_secs`, `loaded` with adapter/idle/age).
+  - `POST /v1/admin/models/load` `{ "model": "<id>", "lora_adapter": "<path.btla>" }`
+  - `POST /v1/admin/models/unload` `{ "model": "<id>" }` (`404` if not loaded;
+    the default model is re-loaded lazily on the next request if needed).
+  - `POST /v1/admin/models/reload` `{ "model": "<id>", "lora_adapter": "<path.btla>" }`
+    (preserves the existing adapter unless a new path is given; failed reloads
+    keep the previous service active).
+  - `POST /v1/admin/models/lora` `{ "model": "<id>", "lora_adapter": "<path.btla>" }`
+    attaches a `.btla` adapter by merging its dense delta into the model's
+    attention projections. `--lora-adapter` applies one to the startup model.
 - The WebSocket endpoint is `ws://127.0.0.1:8080/ws/chat` when the `ws` feature
   is enabled (`--enable-ws true`, default).
 
@@ -650,4 +686,70 @@ Or manually:
 ./target/debug/bitos-ai data prepare --input data/corpus/train.txt --output data/shards --tokenizer data/tokenizer.json --lang en,th,lo --dedup minhash
 ./target/debug/bitos-ai train --stage pretrain --preset nano --data data/shards/train.bin --max-steps 2 --output data/seed.safetensors
 printf '/help\n/model\n/exit\n' | ./target/debug/bitos-ai chat --mode local
+```
+
+
+---
+
+## 9. Packaging, Installation & Support Bundles (T-12.11 / T-12.12)
+
+Build and inspect a local release artifact:
+
+```bash
+make build-release
+./target/release/bitos-ai --version          # version + commit/target/profile/features
+./target/release/bitos-ai info --json        # includes build metadata
+TARGET=$(rustc -vV | awk '/^host:/ {print $2}') OUT_DIR=dist scripts/package-release.sh
+tar -tzf dist/bitos-ai-$TARGET.tar.gz        # binary, config, man page, systemd unit, completions
+```
+
+Install from GitHub releases with checksum verification (defaults to
+`$HOME/.local`; use `PREFIX=/usr/local` for a system install):
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/bitoslabs/bitos-ai/main/scripts/install.sh | bash
+# or: scripts/install.sh --prefix "$HOME/.local" --version v0.1.0
+```
+
+Shell completions and documentation:
+
+```bash
+bitos-ai completion bash > ~/.local/share/bash-completion/completions/bitos-ai
+bitos-ai completion zsh  > ~/.zfunc/_bitos-ai
+/usr/bin/man ./docs/man/bitos-ai.1
+```
+
+Container and systemd deployment:
+
+```bash
+docker build -t bitos-ai .
+docker run --rm -p 8080:8080 -v bitos-data:/var/lib/bitos-ai bitos-ai
+# Docker image runs as uid/gid 10001, exposes 8080, healthcheck hits /health/live.
+
+sudo useradd --system --home-dir /var/lib/bitos-ai --create-home --shell /usr/sbin/nologin bitos
+sudo install -m 0755 target/release/bitos-ai /usr/local/bin/bitos-ai
+sudo install -m 0644 deploy/bitos-ai.service /etc/systemd/system/bitos-ai.service
+sudo install -Dm 0644 configs/default.toml /etc/bitos-ai/config.toml
+sudo systemctl daemon-reload && sudo systemctl enable --now bitos-ai
+```
+
+Redacted diagnostics bundle (safe to attach to issue reports; excludes secrets,
+API keys, `nsec`, TLS keys, model weights, adapters, tokenizers, and logs):
+
+```bash
+./target/debug/bitos-ai doctor --bundle /tmp/bitos-ai-support.tar.gz
+./target/debug/bitos-ai doctor --json --bundle   # default path: bitos-ai-support-bundle.tar.gz
+tar -tzf /tmp/bitos-ai-support.tar.gz            # README.txt, manifest.json, doctor.json, config.json, environment.json, models.json
+```
+
+Compatibility policy and migration checks (`registry.json` v1 -> v2, `.btq`
+v1/v2, `.btla` v1, `.gguf` v2/v3) are documented in `docs/COMPATIBILITY.md` and
+covered by tests in `bitos-ai-model` and `bitos-ai-cli`:
+
+```bash
+cargo test -p bitos-ai-model registry::tests
+cargo test -p bitos-ai-model external::tests
+cargo test -p bitos-ai-cli cmd_quantize
+cargo test -p bitos-ai-net lora_swarm
+cargo test -p bitos-ai-cli support_bundle
 ```

@@ -6,8 +6,10 @@ use bitos_ai_core::nn::{Embedding, Linear, RmsNorm};
 use bitos_ai_core::{DType, Device, Tensor, Var};
 
 use crate::ModelConfig;
+use crate::attention::CausalSelfAttention;
 use crate::block::TransformerBlock;
 use crate::error::{ModelError, ModelResult};
+use crate::ffn::SwiGluFfn;
 use crate::kv_cache::ModelKvCache;
 use crate::rope::{RopeScaling, RotaryEmbedding};
 
@@ -23,7 +25,140 @@ pub struct TransformerLM {
     pub lm_head: Option<Linear>,
 }
 
+/// Preloaded weights for one transformer block, used to construct models without
+/// allocating and randomly initializing throwaway weights.
+pub(crate) struct TransformerLayerWeights {
+    pub attn_norm: Var,
+    pub q_proj: Var,
+    pub k_proj: Var,
+    pub v_proj: Var,
+    pub o_proj: Var,
+    pub ffn_norm: Var,
+    pub gate_proj: Var,
+    pub up_proj: Var,
+    pub down_proj: Var,
+}
+
 impl TransformerLM {
+    /// Assemble a model directly from preloaded weight variables (zero random init).
+    #[allow(clippy::too_many_lines)]
+    pub(crate) fn from_weight_vars(
+        config: ModelConfig,
+        tok_embedding: Var,
+        layer_weights: Vec<TransformerLayerWeights>,
+        final_norm_weight: Var,
+        lm_head_weight: Option<Var>,
+    ) -> ModelResult<Self> {
+        config.validate()?;
+        if tok_embedding.dims() != [config.vocab_size, config.d_model] {
+            return Err(ModelError::WeightShapeMismatch {
+                name: "model.embed_tokens.weight".to_owned(),
+                expected: vec![config.vocab_size, config.d_model],
+                actual: tok_embedding.dims().to_vec(),
+            });
+        }
+        if final_norm_weight.dims() != [config.d_model] {
+            return Err(ModelError::WeightShapeMismatch {
+                name: "model.norm.weight".to_owned(),
+                expected: vec![config.d_model],
+                actual: final_norm_weight.dims().to_vec(),
+            });
+        }
+        if layer_weights.len() != config.n_layers {
+            return Err(ModelError::InvalidConfig(format!(
+                "expected {} transformer layers, got {}",
+                config.n_layers,
+                layer_weights.len()
+            )));
+        }
+        let rms_norm_eps = config.rms_norm_eps;
+        let head_dim = config.d_model / config.n_heads;
+        let rope = RotaryEmbedding::new(
+            head_dim,
+            config.max_seq_len,
+            config.rope_theta,
+            RopeScaling::None,
+        )?;
+        let mut layers = Vec::with_capacity(layer_weights.len());
+        for weights in layer_weights {
+            let attn = CausalSelfAttention::from_linear_weights(
+                config.d_model,
+                config.n_heads,
+                config.n_kv_heads,
+                Linear {
+                    weight: weights.q_proj,
+                    bias: None,
+                },
+                Linear {
+                    weight: weights.k_proj,
+                    bias: None,
+                },
+                Linear {
+                    weight: weights.v_proj,
+                    bias: None,
+                },
+                Linear {
+                    weight: weights.o_proj,
+                    bias: None,
+                },
+            )?;
+            let ffn = SwiGluFfn {
+                gate_proj: Linear {
+                    weight: weights.gate_proj,
+                    bias: None,
+                },
+                up_proj: Linear {
+                    weight: weights.up_proj,
+                    bias: None,
+                },
+                down_proj: Linear {
+                    weight: weights.down_proj,
+                    bias: None,
+                },
+            };
+            layers.push(TransformerBlock {
+                attn_norm: RmsNorm {
+                    weight: weights.attn_norm,
+                    eps: rms_norm_eps,
+                },
+                attn,
+                ffn_norm: RmsNorm {
+                    weight: weights.ffn_norm,
+                    eps: rms_norm_eps,
+                },
+                ffn,
+            });
+        }
+        let lm_head = if config.tie_embeddings {
+            None
+        } else {
+            let weight = lm_head_weight.ok_or_else(|| ModelError::MissingWeight {
+                name: "lm_head.weight".to_owned(),
+            })?;
+            if weight.dims() != [config.vocab_size, config.d_model] {
+                return Err(ModelError::WeightShapeMismatch {
+                    name: "lm_head.weight".to_owned(),
+                    expected: vec![config.vocab_size, config.d_model],
+                    actual: weight.dims().to_vec(),
+                });
+            }
+            Some(Linear { weight, bias: None })
+        };
+        Ok(Self {
+            config,
+            tok_embeddings: Embedding {
+                weight: tok_embedding,
+            },
+            rope,
+            layers,
+            final_norm: RmsNorm {
+                weight: final_norm_weight,
+                eps: rms_norm_eps,
+            },
+            lm_head,
+        })
+    }
+
     /// Construct and deterministically initialize a `TransformerLM` from `config` and `seed`.
     pub fn new(config: ModelConfig, seed: u64) -> ModelResult<Self> {
         config.validate()?;
@@ -124,64 +259,76 @@ impl TransformerLM {
             }
         }
 
-        let mut model = Self::new(config, 0)?;
-        model.tok_embeddings.weight =
+        let tok_embedding =
             weight_var(tensors, "model.embed_tokens.weight", &[vocab_size, d_model])?;
-
-        for (i, layer) in model.layers.iter_mut().enumerate() {
+        let mut layer_weights = Vec::with_capacity(n_layers);
+        for i in 0..n_layers {
             let prefix = format!("model.layers.{i}");
-            layer.attn_norm.weight = weight_var(
-                tensors,
-                &format!("{prefix}.input_layernorm.weight"),
-                &[d_model],
-            )?;
-            layer.attn.q_proj.weight = weight_var(
-                tensors,
-                &format!("{prefix}.self_attn.q_proj.weight"),
-                &[d_model, d_model],
-            )?;
-            layer.attn.k_proj.weight = weight_var(
-                tensors,
-                &format!("{prefix}.self_attn.k_proj.weight"),
-                &[kv_dim, d_model],
-            )?;
-            layer.attn.v_proj.weight = weight_var(
-                tensors,
-                &format!("{prefix}.self_attn.v_proj.weight"),
-                &[kv_dim, d_model],
-            )?;
-            layer.attn.o_proj.weight = weight_var(
-                tensors,
-                &format!("{prefix}.self_attn.o_proj.weight"),
-                &[d_model, d_model],
-            )?;
-            layer.ffn_norm.weight = weight_var(
-                tensors,
-                &format!("{prefix}.post_attention_layernorm.weight"),
-                &[d_model],
-            )?;
-            layer.ffn.gate_proj.weight = weight_var(
-                tensors,
-                &format!("{prefix}.mlp.gate_proj.weight"),
-                &[ffn_dim, d_model],
-            )?;
-            layer.ffn.up_proj.weight = weight_var(
-                tensors,
-                &format!("{prefix}.mlp.up_proj.weight"),
-                &[ffn_dim, d_model],
-            )?;
-            layer.ffn.down_proj.weight = weight_var(
-                tensors,
-                &format!("{prefix}.mlp.down_proj.weight"),
-                &[d_model, ffn_dim],
-            )?;
+            layer_weights.push(TransformerLayerWeights {
+                attn_norm: weight_var(
+                    tensors,
+                    &format!("{prefix}.input_layernorm.weight"),
+                    &[d_model],
+                )?,
+                q_proj: weight_var(
+                    tensors,
+                    &format!("{prefix}.self_attn.q_proj.weight"),
+                    &[d_model, d_model],
+                )?,
+                k_proj: weight_var(
+                    tensors,
+                    &format!("{prefix}.self_attn.k_proj.weight"),
+                    &[kv_dim, d_model],
+                )?,
+                v_proj: weight_var(
+                    tensors,
+                    &format!("{prefix}.self_attn.v_proj.weight"),
+                    &[kv_dim, d_model],
+                )?,
+                o_proj: weight_var(
+                    tensors,
+                    &format!("{prefix}.self_attn.o_proj.weight"),
+                    &[d_model, d_model],
+                )?,
+                ffn_norm: weight_var(
+                    tensors,
+                    &format!("{prefix}.post_attention_layernorm.weight"),
+                    &[d_model],
+                )?,
+                gate_proj: weight_var(
+                    tensors,
+                    &format!("{prefix}.mlp.gate_proj.weight"),
+                    &[ffn_dim, d_model],
+                )?,
+                up_proj: weight_var(
+                    tensors,
+                    &format!("{prefix}.mlp.up_proj.weight"),
+                    &[ffn_dim, d_model],
+                )?,
+                down_proj: weight_var(
+                    tensors,
+                    &format!("{prefix}.mlp.down_proj.weight"),
+                    &[d_model, ffn_dim],
+                )?,
+            });
         }
-
-        model.final_norm.weight = weight_var(tensors, "model.norm.weight", &[d_model])?;
-        if let Some(head) = &mut model.lm_head {
-            head.weight = weight_var(tensors, "lm_head.weight", &[vocab_size, d_model])?;
-        }
-        Ok(model)
+        let final_norm_weight = weight_var(tensors, "model.norm.weight", &[d_model])?;
+        let lm_head_weight = if tie_embeddings {
+            None
+        } else {
+            Some(weight_var(
+                tensors,
+                "lm_head.weight",
+                &[vocab_size, d_model],
+            )?)
+        };
+        Self::from_weight_vars(
+            config,
+            tok_embedding,
+            layer_weights,
+            final_norm_weight,
+            lm_head_weight,
+        )
     }
 
     /// Borrow the model configuration.

@@ -65,51 +65,37 @@ impl Backend for CpuBackend {
         }
         Self::ensure_cpu(tensor)?;
 
-        match tensor.storage() {
-            TensorStorage::CpuF32(_) => {
-                let data = tensor
-                    .to_vec_f32()
-                    .map_err(|err| BackendError::TransferFailed {
-                        from: tensor.device(),
-                        to: target,
-                        reason: err.to_string(),
-                    })?;
-                Tensor::from_storage(tensor.shape().clone(), TensorStorage::from_f32_vec(data))
-                    .map_err(|err| BackendError::TransferFailed {
-                        from: tensor.device(),
-                        to: target,
-                        reason: err.to_string(),
-                    })
+        // Materialize non-contiguous / offset views first so every dtype copies only
+        // the selected elements in logical row-major order.
+        let compact = tensor
+            .contiguous()
+            .map_err(|err| BackendError::TransferFailed {
+                from: tensor.device(),
+                to: target,
+                reason: err.to_string(),
+            })?;
+        let storage = match compact.storage() {
+            TensorStorage::CpuF32(buf) => TensorStorage::CpuF32(buf.clone()),
+            TensorStorage::MappedF32(mapped) => {
+                TensorStorage::CpuF32(mapped.as_f32_slice().to_vec())
             }
-            TensorStorage::CpuF16(buf) => {
-                Tensor::from_storage(tensor.shape().clone(), TensorStorage::CpuF16(buf.clone()))
-                    .map_err(|err| BackendError::TransferFailed {
-                        from: tensor.device(),
-                        to: target,
-                        reason: err.to_string(),
-                    })
+            TensorStorage::CpuF16(buf) => TensorStorage::CpuF16(buf.clone()),
+            TensorStorage::CpuBF16(buf) => TensorStorage::CpuBF16(buf.clone()),
+            TensorStorage::CpuI8(buf) => TensorStorage::CpuI8(buf.clone()),
+            TensorStorage::Device(dev) => {
+                return Err(BackendError::DeviceMismatch {
+                    expected: Device::Cpu,
+                    actual: dev.device(),
+                });
             }
-            TensorStorage::CpuBF16(buf) => {
-                Tensor::from_storage(tensor.shape().clone(), TensorStorage::CpuBF16(buf.clone()))
-                    .map_err(|err| BackendError::TransferFailed {
-                        from: tensor.device(),
-                        to: target,
-                        reason: err.to_string(),
-                    })
+        };
+        Tensor::from_storage(compact.shape().clone(), storage).map_err(|err| {
+            BackendError::TransferFailed {
+                from: tensor.device(),
+                to: target,
+                reason: err.to_string(),
             }
-            TensorStorage::CpuI8(buf) => {
-                Tensor::from_storage(tensor.shape().clone(), TensorStorage::CpuI8(buf.clone()))
-                    .map_err(|err| BackendError::TransferFailed {
-                        from: tensor.device(),
-                        to: target,
-                        reason: err.to_string(),
-                    })
-            }
-            TensorStorage::Device(dev) => Err(BackendError::DeviceMismatch {
-                expected: Device::Cpu,
-                actual: dev.device(),
-            }),
-        }
+        })
     }
 
     fn synchronize(&self) -> BackendResult<()> {
@@ -187,5 +173,52 @@ mod tests {
         let copied = backend.copy_to_device(&tensor, Device::Cpu).unwrap();
         assert_eq!(copied.dims(), &[2, 2]);
         assert_eq!(copied.as_f32_slice().unwrap(), &[1.5, -2.5, 3.0, 4.25]);
+    }
+
+    #[test]
+    fn copy_to_cpu_honors_offsets_and_slices_for_all_dtypes() {
+        let backend = CpuBackend::new();
+
+        // F32 narrowed offset view.
+        let f32_tensor = Tensor::from_slice_f32(&[1.5, -2.5, 3.0, 4.25], [2, 2]).unwrap();
+        let f32_view = f32_tensor.narrow(0, 1, 1).unwrap();
+        let f32_copied = backend.copy_to_device(&f32_view, Device::Cpu).unwrap();
+        assert_eq!(f32_copied.as_f32_slice().unwrap(), &[3.0, 4.25]);
+
+        // F16 / BF16 / I8 narrowed views must not copy the full backing buffer.
+        let f16 = Tensor::from_storage(
+            [2, 2],
+            TensorStorage::from_f16_bits_vec(vec![0x3C00, 0x4000, 0x4200, 0x4400]),
+        )
+        .unwrap();
+        let f16_copied = backend
+            .copy_to_device(&f16.narrow(1, 1, 1).unwrap(), Device::Cpu)
+            .unwrap();
+        assert_eq!(f16_copied.dims(), &[2, 1]);
+        assert_eq!(
+            f16_copied.storage().as_f16_bits_slice().unwrap(),
+            &[0x4000, 0x4400]
+        );
+
+        let bf16 = Tensor::from_storage(
+            [2, 2],
+            TensorStorage::from_bf16_bits_vec(vec![0x3F80, 0x4000, 0x4040, 0x4080]),
+        )
+        .unwrap();
+        let bf16_copied = backend
+            .copy_to_device(&bf16.narrow(0, 1, 1).unwrap(), Device::Cpu)
+            .unwrap();
+        assert_eq!(bf16_copied.dims(), &[1, 2]);
+        assert_eq!(
+            bf16_copied.storage().as_bf16_bits_slice().unwrap(),
+            &[0x4040, 0x4080]
+        );
+
+        let i8_tensor = Tensor::from_slice_i8(&[1, 2, 3, 4], [2, 2]).unwrap();
+        let i8_copied = backend
+            .copy_to_device(&i8_tensor.narrow(1, 0, 1).unwrap(), Device::Cpu)
+            .unwrap();
+        assert_eq!(i8_copied.dims(), &[2, 1]);
+        assert_eq!(i8_copied.storage().as_i8_slice().unwrap(), &[1, 3]);
     }
 }

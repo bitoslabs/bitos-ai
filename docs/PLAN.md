@@ -40,6 +40,7 @@ bitos-ai/
     ├── EPICS_AND_TASKS.md
     ├── FEATURES_AND_OPTIONS.md
     ├── NOSTR_INTERNET_AI.md
+    ├── ECOSYSTEM_AND_DASHBOARD.md
     ├── RUN_AND_TEST.md
     ├── E2E_MULTI_DEVICE.md
     ├── adr/ADR.md
@@ -61,7 +62,7 @@ bitos-ai/
 
 ---
 
-## 3. Delivery Milestones (`M0`–`M10`)
+## 3. Delivery Milestones (`M0`–`M11`)
 
 Following **ADR-008**, Local AI Runtime and Distributed Inference are delivered *before* Distributed Training and Marketplace/Agent layers:
 
@@ -78,3 +79,4 @@ Following **ADR-008**, Local AI Runtime and Distributed Inference are delivered 
 | **M8: Production System Support** | Local model store (`bitos-ai-store`), `doctor`/`ps`/`bench`, probes, Prometheus `/metrics`, HTTP hardening, multi-model LRU, packaging | EPIC-12 |
 | **M9: True Zero-Copy Runtime & Multi-Node CLI/E2E** | True zero-copy `mmap` weight backing (`safetensors`/GGUF/quantized) without `Vec<f32>` copy on inference, CLI wiring for Pipeline Parallelism & DiLoCo, automated multi-process & real multi-device E2E test harness | EPIC-13 |
 | **M10: Decentralized General Compute, IoT & Split-Sats Marketplace** | 4-role open compute/IoT marketplace (Provider, Consumer, Contributor/Free, Pool/Swarm), generalized Nostr `31990`/`5000`/`6000` schema, chunked split/aggregate jobs, automated multi-recipient Split Sats (LNbits / NWC NIP-47), and ESP32/edge gateway bridge | EPIC-14 |
+| **M11: Ecosystem Web Dashboard, Relay/Task Hub & Payment Portal** | Two-tier UI (Embedded Node UI + `apps/dashboard` SPA/PWA), Join Relay manager, End-User Marketplace & Task Board, Provider Fleet Monitor, NWC/LNbits/Cashu Wallet & Split-Sats Ledger, and full-hub Docker stack | EPIC-15 |

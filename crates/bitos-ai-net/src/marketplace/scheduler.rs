@@ -311,7 +311,10 @@ fn normalise_ascending(value: f64, min: f64, max: f64) -> f64 {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::marketplace::types::{JobRequirements, TokenEstimate, WorkerStatus};
+    use crate::marketplace::types::{
+        JobRequirements, SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing, TokenEstimate,
+        WorkerStatus,
+    };
 
     fn worker(worker_id: &str, price: u64, latency_ms: f64, compute_score: f64) -> WorkerProfile {
         WorkerProfile {
@@ -327,6 +330,10 @@ mod tests {
             status: WorkerStatus::Available,
             updated_at_ms: 1,
             reliability_bps: 9_500,
+            service_types: vec![SERVICE_LLM_INFERENCE.to_owned()],
+            mode: ServiceMode::Paid,
+            pricing: ServicePricing::per_1k_tokens(price),
+            hardware_class: "cpu-x86".to_owned(),
         }
     }
 

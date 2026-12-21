@@ -46,6 +46,7 @@ struct MetricsInner {
     requests: Mutex<BTreeMap<(String, String, u16), u64>>,
     durations: Mutex<BTreeMap<(String, String), Histogram>>,
     tokens: Mutex<BTreeMap<(String, String), u64>>,
+    model_events: Mutex<BTreeMap<(String, String), u64>>,
     active_requests: AtomicU64,
     queue_depth: AtomicU64,
 }
@@ -109,6 +110,18 @@ impl Metrics {
         ActiveRequestGuard {
             metrics: self.clone(),
         }
+    }
+
+    /// Record a multi-model runtime lifecycle event (`load`, `unload`, `evict`, ...).
+    pub fn record_model_event(&self, event: &str, model: &str) {
+        let key = (event.to_owned(), model.to_owned());
+        let mut events = self
+            .inner
+            .model_events
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let entry = events.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
     }
 
     /// Set the current queue depth gauge.
@@ -228,6 +241,28 @@ impl Metrics {
         );
         let _ = writeln!(out, "# TYPE bitos_loaded_models gauge");
         let _ = writeln!(out, "bitos_loaded_models {loaded_models}");
+
+        let _ = writeln!(
+            out,
+            "# HELP bitos_model_events_total Multi-model runtime lifecycle events."
+        );
+        let _ = writeln!(out, "# TYPE bitos_model_events_total counter");
+        {
+            let events = self
+                .inner
+                .model_events
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner);
+            for ((event, model), count) in events.iter() {
+                let _ = writeln!(
+                    out,
+                    "bitos_model_events_total{{event=\"{}\",model=\"{}\"}} {}",
+                    escape_label(event),
+                    escape_label(model),
+                    count
+                );
+            }
+        }
 
         let _ = writeln!(
             out,

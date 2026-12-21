@@ -9,8 +9,8 @@ use crate::rope::RotaryEmbedding;
 
 /// Build an additive causal attention mask of shape `[1, 1, q_len, k_len]`.
 ///
-/// Entries where `k_pos > pos_offset + q_pos` are masked with `-1e9` so softmax
-/// assigns zero probability without introducing `-inf` / `NaN` gradients.
+/// Entries where `k_pos > pos_offset + q_pos` are masked with `-inf` so softmax
+/// assigns exactly zero probability and zero gradient to future positions.
 pub(crate) fn causal_mask(q_len: usize, k_len: usize, pos_offset: usize) -> ModelResult<Tensor> {
     let mut data = vec![0.0f32; q_len * k_len];
     for q in 0..q_len {
@@ -18,7 +18,7 @@ pub(crate) fn causal_mask(q_len: usize, k_len: usize, pos_offset: usize) -> Mode
         let row = q * k_len;
         for k in 0..k_len {
             if k > q_abs {
-                data[row + k] = -1.0e9;
+                data[row + k] = f32::NEG_INFINITY;
             }
         }
     }
@@ -42,8 +42,11 @@ pub struct CausalSelfAttention {
 }
 
 impl CausalSelfAttention {
-    /// Construct a new `CausalSelfAttention` layer with deterministic per-projection seeds.
-    pub fn new(d_model: usize, n_heads: usize, n_kv_heads: usize, seed: u64) -> ModelResult<Self> {
+    fn validate_dimensions(
+        d_model: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+    ) -> ModelResult<usize> {
         if d_model == 0 || n_heads == 0 || n_kv_heads == 0 {
             return Err(ModelError::InvalidConfig(
                 "attention dimensions must be > 0".into(),
@@ -59,8 +62,12 @@ impl CausalSelfAttention {
                 "n_heads ({n_heads}) must be a positive multiple of n_kv_heads ({n_kv_heads})"
             )));
         }
+        Ok(d_model / n_heads)
+    }
 
-        let head_dim = d_model / n_heads;
+    /// Construct a new `CausalSelfAttention` layer with deterministic per-projection seeds.
+    pub fn new(d_model: usize, n_heads: usize, n_kv_heads: usize, seed: u64) -> ModelResult<Self> {
+        let head_dim = Self::validate_dimensions(d_model, n_heads, n_kv_heads)?;
         let kv_dim = n_kv_heads * head_dim;
 
         let q_proj = Linear::new(d_model, d_model, false, seed)?;
@@ -68,6 +75,47 @@ impl CausalSelfAttention {
         let v_proj = Linear::new(d_model, kv_dim, false, seed.wrapping_add(2))?;
         let o_proj = Linear::new(d_model, d_model, false, seed.wrapping_add(3))?;
 
+        Ok(Self {
+            q_proj,
+            k_proj,
+            v_proj,
+            o_proj,
+            n_heads,
+            n_kv_heads,
+            head_dim,
+        })
+    }
+
+    /// Construct attention from preloaded projection weights without random initialization.
+    pub(crate) fn from_linear_weights(
+        d_model: usize,
+        n_heads: usize,
+        n_kv_heads: usize,
+        q_proj: Linear,
+        k_proj: Linear,
+        v_proj: Linear,
+        o_proj: Linear,
+    ) -> ModelResult<Self> {
+        let head_dim = Self::validate_dimensions(d_model, n_heads, n_kv_heads)?;
+        let kv_dim = n_kv_heads * head_dim;
+        let expected = [
+            ("q_proj", vec![d_model, d_model]),
+            ("k_proj", vec![kv_dim, d_model]),
+            ("v_proj", vec![kv_dim, d_model]),
+            ("o_proj", vec![d_model, d_model]),
+        ];
+        for ((name, dims), proj) in expected
+            .into_iter()
+            .zip([&q_proj, &k_proj, &v_proj, &o_proj])
+        {
+            if proj.weight.dims() != dims.as_slice() || proj.bias.is_some() {
+                return Err(ModelError::WeightShapeMismatch {
+                    name: name.to_owned(),
+                    expected: dims,
+                    actual: proj.weight.dims().to_vec(),
+                });
+            }
+        }
         Ok(Self {
             q_proj,
             k_proj,
@@ -147,8 +195,16 @@ impl CausalSelfAttention {
         let q = rope.apply(&q, pos_offset)?;
         let k = rope.apply(&k, pos_offset)?;
 
-        // Append to KV-Cache if provided (inference mode).
+        // Append to KV-Cache if provided (inference mode). Require the caller's
+        // position offset to equal the current cache length so RoPE and causal
+        // masking cannot silently use future or misaligned cached positions.
         let (k, v) = if let Some(kv_cache) = cache {
+            if kv_cache.seq_len() != pos_offset {
+                return Err(ModelError::InvalidConfig(format!(
+                    "KV-Cache position mismatch: cache has {} tokens but pos_offset is {pos_offset}",
+                    kv_cache.seq_len()
+                )));
+            }
             let (k_all, v_all) = kv_cache.append(k.data(), v.data())?;
             (Var::constant(k_all), Var::constant(v_all))
         } else {

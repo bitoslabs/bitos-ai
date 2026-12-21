@@ -435,7 +435,7 @@ fn parse_module_name(module: &str) -> Result<(usize, AttentionProjection)> {
     Ok((layer_idx, projection))
 }
 
-fn apply_deltas_to_model(
+pub(crate) fn apply_deltas_to_model(
     model: &mut TransformerLM,
     deltas: &BTreeMap<String, Tensor>,
 ) -> Result<()> {

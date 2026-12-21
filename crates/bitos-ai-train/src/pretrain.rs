@@ -89,6 +89,17 @@ pub fn evaluate_perplexity(
     val_tokens: &[usize],
     seq_len: usize,
 ) -> TrainResult<(f32, f32)> {
+    if seq_len == 0 {
+        return Err(TrainError::InvalidConfig(
+            "validation seq_len must be greater than 0".into(),
+        ));
+    }
+    if seq_len > model.config().max_seq_len {
+        return Err(TrainError::InvalidConfig(format!(
+            "validation seq_len ({seq_len}) exceeds model max_seq_len ({})",
+            model.config().max_seq_len
+        )));
+    }
     if val_tokens.len() <= seq_len {
         return Err(TrainError::InvalidConfig(format!(
             "validation token stream length ({}) must exceed seq_len ({seq_len})",
@@ -114,7 +125,13 @@ pub fn evaluate_perplexity(
     }
 
     let mean_loss = (total_loss / (windows.max(1) as f64)) as f32;
-    let ppl = f64::from(mean_loss).min(80.0).exp() as f32;
+    if !mean_loss.is_finite() {
+        return Err(TrainError::NumericalInstability {
+            step: 0,
+            detail: format!("non-finite validation loss: {mean_loss}"),
+        });
+    }
+    let ppl = f64::from(mean_loss).exp().min(f64::from(f32::MAX)) as f32;
     Ok((mean_loss, ppl))
 }
 
@@ -296,7 +313,8 @@ impl PretrainTrainer {
 
             if let Some(dir) = &self.config.checkpoint_dir
                 && self.config.save_every_steps > 0
-                && (step + 1).is_multiple_of(self.config.save_every_steps)
+                && ((step + 1).is_multiple_of(self.config.save_every_steps)
+                    || step + 1 == self.config.max_steps)
             {
                 std::fs::create_dir_all(dir)?;
                 let ckpt_path = dir.join(format!("adamw_step_{}.bin", step + 1));

@@ -2,6 +2,7 @@
 
 use std::fs::OpenOptions;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 use crate::error::{StoreError, StoreResult};
@@ -14,7 +15,10 @@ const STALE_LOCK_SECS: u64 = 300;
 #[derive(Debug)]
 pub struct RegistryLock {
     path: PathBuf,
+    token: String,
 }
+
+static LOCK_NONCE: AtomicU64 = AtomicU64::new(1);
 
 impl RegistryLock {
     /// Acquire the lock at `path`, recovering a single stale lock if present.
@@ -24,17 +28,31 @@ impl RegistryLock {
         {
             std::fs::create_dir_all(parent)?;
         }
-        match create_lock(path) {
+        let token = format!(
+            "{}:{}",
+            std::process::id(),
+            LOCK_NONCE.fetch_add(1, Ordering::Relaxed)
+        );
+        match create_lock(path, &token) {
             Ok(()) => Ok(Self {
                 path: path.to_path_buf(),
+                token,
             }),
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
                 if is_stale(path) {
+                    // Removing a stale lock is best-effort: if another process wins
+                    // the creation race, `create_new` below still guarantees exclusivity.
                     let _ = std::fs::remove_file(path);
-                    create_lock(path)?;
-                    Ok(Self {
-                        path: path.to_path_buf(),
-                    })
+                    match create_lock(path, &token) {
+                        Ok(()) => Ok(Self {
+                            path: path.to_path_buf(),
+                            token,
+                        }),
+                        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+                            Err(StoreError::LockBusy(path.to_path_buf()))
+                        }
+                        Err(err) => Err(StoreError::Io(err)),
+                    }
                 } else {
                     Err(StoreError::LockBusy(path.to_path_buf()))
                 }
@@ -50,31 +68,32 @@ impl RegistryLock {
     }
 }
 
-fn create_lock(path: &Path) -> std::io::Result<()> {
+fn create_lock(path: &Path, token: &str) -> std::io::Result<()> {
     use std::io::Write as _;
 
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
-    let _ = write!(file, "{}", std::process::id());
+    let _ = write!(file, "{token}");
     let _ = file.sync_all();
     restrict_file_permissions(path);
     Ok(())
 }
 
 fn is_stale(path: &Path) -> bool {
-    if let Ok(metadata) = std::fs::metadata(path)
-        && let Ok(modified) = metadata.modified()
-        && SystemTime::now()
-            .duration_since(modified)
-            .is_ok_and(|age| age > Duration::from_secs(STALE_LOCK_SECS))
-    {
-        return true;
-    }
+    let old_enough = std::fs::metadata(path)
+        .ok()
+        .and_then(|metadata| metadata.modified().ok())
+        .and_then(|modified| SystemTime::now().duration_since(modified).ok())
+        .is_some_and(|age| age > Duration::from_secs(STALE_LOCK_SECS));
+
     let Ok(contents) = std::fs::read_to_string(path) else {
-        return false;
+        return old_enough;
     };
-    let Ok(pid) = contents.trim().parse::<u32>() else {
-        return false;
+    let pid_token = contents.trim().split(':').next().unwrap_or("");
+    let Ok(pid) = pid_token.parse::<u32>() else {
+        return old_enough;
     };
+    // A lock owned by a live process is never stale, even for long-running
+    // downloads or registry operations. Dead pids are recoverable immediately.
     !crate::runtime::process_alive(pid)
 }
 
@@ -99,7 +118,13 @@ pub fn clear_stale_lock(path: &Path) -> StoreResult<bool> {
 
 impl Drop for RegistryLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        // Only remove the lock file if it still contains our unique token; another
+        // process may have recovered/replaced a stale lock since acquisition.
+        if let Ok(contents) = std::fs::read_to_string(&self.path)
+            && contents.trim() == self.token
+        {
+            let _ = std::fs::remove_file(&self.path);
+        }
     }
 }
 

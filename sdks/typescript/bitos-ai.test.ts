@@ -1741,3 +1741,583 @@ test("WsChatClient enforces read and handshake timeouts", async () => {
     await hanging.close();
   }
 });
+
+const NODE_STATUS_PAYLOAD = {
+  status: "ok",
+  service: "bitos-ai",
+  version: "0.1.0",
+  readiness: "ready",
+  hardware: {
+    cpu_arch: "aarch64",
+    cpu_model: "Apple M1",
+    cores: 8,
+    ram_mb: 16384,
+  },
+  models: {
+    default_model: "bitos-nano",
+    loaded_count: 1,
+    max_loaded_models: 2,
+    keep_alive_secs: 300,
+    loaded: [
+      {
+        id: "bitos-nano",
+        adapter: null,
+        idle_secs: 4,
+        age_secs: 120,
+      },
+    ],
+  },
+  lru: {
+    policy: "lru",
+    enabled: true,
+    max_loaded_models: 2,
+    keep_alive_secs: 300,
+  },
+  worker: {
+    available: true,
+    state: "active",
+    accept_new_jobs: true,
+    in_flight_jobs: 1,
+    stats: {
+      jobs_accepted: 5,
+      jobs_completed: 4,
+      jobs_failed: 1,
+      jobs_rejected: 0,
+      pauses: 1,
+      resumes: 1,
+    },
+    config: {
+      idle_only: true,
+      max_cpu_percent: 70,
+      max_ram_mb: 4096,
+      max_vram_mb: 4096,
+      max_temp_celsius: 75,
+      pause_on_battery: true,
+      min_user_idle_secs: 60,
+    },
+  },
+  relays: {
+    total: 1,
+    connected: 1,
+    items: [
+      {
+        url: "wss://relay.example",
+        status: "connected",
+        attempt: 0,
+        consecutive_failures: 0,
+        last_error: null,
+      },
+    ],
+  },
+  npub:
+    "npub1qyqszqczqczqczqczqczqczqczqczqczqczqczqczqczqczqczq",
+};
+
+const RUNTIME_STATUS_PAYLOAD = {
+  default_model: "m1",
+  max_loaded_models: 2,
+  keep_alive_secs: 60,
+  loaded: [
+    { id: "m1", adapter: null, idle_secs: 0, age_secs: 10 },
+  ],
+};
+
+const LEDGER_PAYLOAD = {
+  escrow_entries: [
+    {
+      job_id: "job-1",
+      requester_id: "requester",
+      worker_id: "worker-1",
+      rail: "Lightning",
+      locked_msats: 400,
+      settled_msats: 300,
+      state: "Released",
+      created_at_ms: 100,
+      updated_at_ms: 200,
+      settlement_ref: "split-ref",
+    },
+  ],
+  settlements: [
+    {
+      job_id: "job-legacy",
+      requester_id: "requester",
+      worker_id: "worker-1",
+      rail: "Lightning",
+      settled_msats: 200,
+      proof_reference: "zap-receipt-1",
+      settled_at_ms: 150,
+    },
+  ],
+  split_settlements: [
+    {
+      job_id: "job-1",
+      rail: "Lightning",
+      locked_msats: 400,
+      distributed_msats: 300,
+      refunded_msats: 100,
+      zap_tips_msats: 15,
+      shares: [
+        {
+          worker_id: "worker-1",
+          weight: 2,
+          free_contribution: false,
+          payout_msats: 200,
+          zap_tip_msats: 0,
+        },
+        {
+          worker_id: "worker-2",
+          weight: 1,
+          free_contribution: false,
+          payout_msats: 100,
+          zap_tip_msats: 0,
+        },
+        {
+          worker_id: "worker-free",
+          weight: 0,
+          free_contribution: true,
+          payout_msats: 0,
+          zap_tip_msats: 15,
+        },
+      ],
+      remainder_policy: "largest_remainder_then_worker_id_asc",
+      settlement_ref: "split-ref",
+      created_at_ms: 200,
+    },
+  ],
+  summary: {
+    escrow_count: 1,
+    held_escrow_count: 0,
+    released_escrow_count: 1,
+    refunded_escrow_count: 0,
+    total_locked_msats: 400,
+    total_settled_msats: 300,
+    total_held_msats: 0,
+    total_refunded_msats: 0,
+    settlement_count: 1,
+    split_settlement_count: 1,
+    split_distributed_msats: 300,
+    split_refunded_msats: 100,
+    split_zap_tips_msats: 15,
+  },
+};
+
+test("BitosClient.nodeStatus parses typed node status and validates payloads", async () => {
+  const requests: any[] = [];
+  let malformed = false;
+  const server = await startServer(async (req, res) => {
+    requests.push({
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization,
+    });
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    if (malformed) {
+      res.end(JSON.stringify({ status: "ok" }));
+      return;
+    }
+    res.end(JSON.stringify(NODE_STATUS_PAYLOAD));
+  });
+
+  try {
+    const client = new BitosClient(server.url, "node-key");
+    const status = await client.nodeStatus();
+    assert.deepEqual(status, NODE_STATUS_PAYLOAD);
+    assert.equal(requests[0].method, "GET");
+    assert.equal(requests[0].url, "/v1/node/status");
+    assert.equal(requests[0].authorization, "Bearer node-key");
+
+    malformed = true;
+    await assert.rejects(
+      () => client.nodeStatus(),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /Malformed node status response/);
+        return true;
+      },
+    );
+    assert.equal(requests.length, 2);
+  } finally {
+    await server.close();
+  }
+});
+
+test("BitosClient.paymentsLedger parses ledger, split breakdown, and admin errors", async () => {
+  const requests: any[] = [];
+  const server = await startServer(async (req, res) => {
+    requests.push({
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization,
+    });
+    res.setHeader("Content-Type", "application/json");
+    if (req.headers.authorization !== "Bearer admin-key") {
+      res.statusCode = 403;
+      res.end(
+        JSON.stringify({
+          error: {
+            message: "API key lacks required scope `admin`",
+            type: "permission_error",
+          },
+        }),
+      );
+      return;
+    }
+    res.statusCode = 200;
+    res.end(JSON.stringify(LEDGER_PAYLOAD));
+  });
+
+  try {
+    const admin = new BitosClient(server.url, "admin-key");
+    const ledger = await admin.paymentsLedger();
+    assert.deepEqual(ledger, LEDGER_PAYLOAD);
+    assert.equal(requests[0].method, "GET");
+    assert.equal(requests[0].url, "/v1/payments/ledger");
+    assert.equal(
+      ledger.split_settlements[0].shares
+        .map((share) => share.payout_msats)
+        .reduce((sum, value) => sum + value, 0),
+      300,
+    );
+
+    const reader = new BitosClient(server.url, "read-key");
+    await assert.rejects(
+      () => reader.paymentsLedger(),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.equal(error.status, 403);
+        assert.match(error.message, /lacks required scope/);
+        return true;
+      },
+    );
+    assert.equal(requests[1].authorization, "Bearer read-key");
+  } finally {
+    await server.close();
+  }
+});
+
+test("BitosClient.marketplaceEvents streams typed SSE events, ignores heartbeats, and splits chunks", async () => {
+  let captured: any = null;
+  const frames = [
+    "event: relay_status\n",
+    `data: ${JSON.stringify({
+      type: "relay_status",
+      relays: NODE_STATUS_PAYLOAD.relays,
+      timestamp_ms: 10,
+    })}\n\n`,
+    ": keep-alive\n\n",
+    "event: worker_updated\n",
+    `data: ${JSON.stringify({
+      type: "worker_updated",
+      action: "registered",
+      worker_id: "worker-1",
+      timestamp_ms: 20,
+    })}\n\n`,
+    "event: chunk_progress\n",
+    `data: ${JSON.stringify({
+      type: "chunk_progress",
+      job_id: "swarm-1",
+      chunk_index: 1,
+      worker_id: "worker-1",
+      chunk_verified: true,
+      verified_chunks: 2,
+      total_chunks: 4,
+      job_complete: false,
+      timestamp_ms: 30,
+    })}\n\n`,
+  ];
+  const full = frames.join("");
+  const server = await startServer(async (req, res) => {
+    captured = {
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization,
+      accept: req.headers.accept,
+    };
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/event-stream");
+    res.setHeader("Cache-Control", "no-cache");
+    const cuts = [5, 19, 37, 11, 23, 41, 17];
+    let offset = 0;
+    let index = 0;
+    while (offset < full.length) {
+      const size = cuts[index % cuts.length];
+      res.write(full.slice(offset, offset + size));
+      offset += size;
+      index += 1;
+      await new Promise((resolve) => setTimeout(resolve, 0));
+    }
+    res.end();
+  });
+
+  try {
+    const client = new BitosClient(server.url, "market-key");
+    const events: any[] = [];
+    for await (const event of client.marketplaceEvents()) {
+      events.push(event);
+    }
+    assert.equal(captured.method, "GET");
+    assert.equal(captured.url, "/v1/marketplace/events");
+    assert.equal(captured.authorization, "Bearer market-key");
+    assert.equal(captured.accept, "text/event-stream");
+    assert.equal(events.length, 3);
+    assert.equal(events[0].type, "relay_status");
+    assert.equal(events[0].relays.connected, 1);
+    assert.equal(events[1].type, "worker_updated");
+    assert.equal(events[1].worker_id, "worker-1");
+    assert.equal(events[2].type, "chunk_progress");
+    assert.equal(events[2].chunk_index, 1);
+    assert.equal(events[2].verified_chunks, 2);
+  } finally {
+    await server.close();
+  }
+});
+
+test("BitosClient.marketplaceEvents surfaces SSE errors and reconnects with Last-Event-ID", async () => {
+  const malformedServer = await startServer(async (_req, res) => {
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/event-stream");
+    res.end("event: relay_status\ndata: {not-json}\n\n");
+  });
+  try {
+    const client = new BitosClient(malformedServer.url);
+    await assert.rejects(
+      async () => {
+        for await (const _event of client.marketplaceEvents()) {
+          // no-op
+        }
+      },
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /Malformed SSE chunk/);
+        return true;
+      },
+    );
+  } finally {
+    await malformedServer.close();
+  }
+
+  const unauthorizedServer = await startServer(async (_req, res) => {
+    res.statusCode = 401;
+    res.setHeader("Content-Type", "application/json");
+    res.end(JSON.stringify({ error: { message: "missing Authorization header" } }));
+  });
+  try {
+    const client = new BitosClient(unauthorizedServer.url);
+    await assert.rejects(
+      async () => {
+        for await (const _event of client.marketplaceEvents()) {
+          // no-op
+        }
+      },
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.equal(error.status, 401);
+        assert.match(error.message, /missing Authorization header/);
+        return true;
+      },
+    );
+  } finally {
+    await unauthorizedServer.close();
+  }
+
+  const reconnectRequests: any[] = [];
+  const reconnectServer = await startServer(async (req, res) => {
+    reconnectRequests.push({
+      url: req.url,
+      authorization: req.headers.authorization,
+      lastEventId: req.headers["last-event-id"],
+    });
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "text/event-stream");
+    if (reconnectRequests.length === 1) {
+      res.end(
+        "id: 1\nevent: relay_status\ndata: " +
+          JSON.stringify({
+            type: "relay_status",
+            relays: { total: 0, connected: 0, items: [] },
+            timestamp_ms: 1,
+          }) +
+          "\n\n",
+      );
+      return;
+    }
+    res.end(
+      "id: 2\nevent: worker_updated\ndata: " +
+        JSON.stringify({
+          type: "worker_updated",
+          action: "registered",
+          worker_id: "worker-1",
+          timestamp_ms: 2,
+        }) +
+        "\n\n",
+    );
+  });
+  try {
+    const client = new BitosClient(reconnectServer.url, "reconnect-key");
+    const events: any[] = [];
+    for await (const event of client.marketplaceEvents({
+      reconnect: true,
+      reconnectDelayMs: 0,
+      maxReconnects: 3,
+    })) {
+      events.push(event);
+      if (events.length === 2) {
+        break;
+      }
+    }
+    assert.equal(events.length, 2);
+    assert.equal(events[0].type, "relay_status");
+    assert.equal(events[1].type, "worker_updated");
+    assert.equal(reconnectRequests.length, 2);
+    assert.equal(reconnectRequests[0].lastEventId, undefined);
+    assert.equal(reconnectRequests[1].lastEventId, "1");
+    assert.equal(reconnectRequests[1].authorization, "Bearer reconnect-key");
+  } finally {
+    await reconnectServer.close();
+  }
+});
+
+test("BitosClient admin model operations send authenticated JSON and surface errors", async () => {
+  const requests: any[] = [];
+  const server = await startServer(async (req, res) => {
+    const raw = await readBody(req);
+    const record: any = {
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization,
+      contentType: req.headers["content-type"],
+      body: raw.length > 0 ? JSON.parse(raw) : undefined,
+    };
+    requests.push(record);
+    res.setHeader("Content-Type", "application/json");
+    if (req.headers.authorization !== "Bearer admin-key") {
+      res.statusCode = 403;
+      res.end(
+        JSON.stringify({
+          error: {
+            message: "API key lacks required scope `admin`",
+            type: "permission_error",
+          },
+        }),
+      );
+      return;
+    }
+    const url = req.url ?? "";
+    if (url === "/v1/admin/status" && req.method === "GET") {
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          status: "ok",
+          service: "bitos-ai",
+          version: "0.1.0",
+          model: "m1",
+          loaded_models: 1,
+          readiness: "ready",
+          metrics_enabled: true,
+        }),
+      );
+      return;
+    }
+    if (url === "/v1/admin/models" && req.method === "GET") {
+      res.statusCode = 200;
+      res.end(JSON.stringify(RUNTIME_STATUS_PAYLOAD));
+      return;
+    }
+    if (url.startsWith("/v1/admin/models/") && req.method === "POST") {
+      res.statusCode = 200;
+      res.end(
+        JSON.stringify({
+          ...RUNTIME_STATUS_PAYLOAD,
+          default_model: record.body.model,
+          loaded: [
+            {
+              id: record.body.model,
+              adapter: record.body.lora_adapter ?? null,
+              idle_secs: 0,
+              age_secs: 1,
+            },
+          ],
+        }),
+      );
+      return;
+    }
+    res.statusCode = 404;
+    res.end(JSON.stringify({ error: { message: "not found" } }));
+  });
+
+  try {
+    const client = new BitosClient(server.url, "admin-key");
+    const status = await client.adminStatus();
+    assert.equal(status.model, "m1");
+    assert.equal(status.loaded_models, 1);
+    assert.equal(requests[0].method, "GET");
+    assert.equal(requests[0].url, "/v1/admin/status");
+
+    const models = await client.adminModels();
+    assert.deepEqual(models, RUNTIME_STATUS_PAYLOAD);
+
+    const loaded = await client.adminLoadModel("m2");
+    assert.equal(loaded.default_model, "m2");
+    assert.deepEqual(requests[2].body, { model: "m2" });
+
+    const loadedWithLora = await client.adminLoadModel("m2", "/adapters/a.btla");
+    assert.equal(loadedWithLora.loaded[0].adapter, "/adapters/a.btla");
+    assert.deepEqual(requests[3].body, {
+      model: "m2",
+      lora_adapter: "/adapters/a.btla",
+    });
+
+    await client.adminUnloadModel("m2");
+    assert.equal(requests[4].url, "/v1/admin/models/unload");
+    assert.deepEqual(requests[4].body, { model: "m2" });
+
+    await client.adminReloadModel("m2", "/adapters/b.btla");
+    assert.equal(requests[5].url, "/v1/admin/models/reload");
+    assert.deepEqual(requests[5].body, {
+      model: "m2",
+      lora_adapter: "/adapters/b.btla",
+    });
+
+    await client.adminAttachLora("m2", "/adapters/c.btla");
+    assert.equal(requests[6].url, "/v1/admin/models/lora");
+    assert.deepEqual(requests[6].body, {
+      model: "m2",
+      lora_adapter: "/adapters/c.btla",
+    });
+
+    for (const request of requests) {
+      assert.equal(request.authorization, "Bearer admin-key");
+      if (request.method === "POST") {
+        assert.equal(request.contentType, "application/json");
+      }
+    }
+
+    const beforeInvalid = requests.length;
+    await assert.rejects(() => client.adminLoadModel(""), SdkError);
+    await assert.rejects(() => client.adminUnloadModel("  "), SdkError);
+    await assert.rejects(() => client.adminAttachLora("m2", ""), SdkError);
+    assert.equal(requests.length, beforeInvalid);
+
+    const reader = new BitosClient(server.url, "read-key");
+    await assert.rejects(
+      () => reader.adminStatus(),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.equal(error.status, 403);
+        assert.match(error.message, /lacks required scope/);
+        return true;
+      },
+    );
+    await assert.rejects(
+      () => reader.adminAttachLora("m2", "/adapters/a.btla"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.equal(error.status, 403);
+        return true;
+      },
+    );
+  } finally {
+    await server.close();
+  }
+});

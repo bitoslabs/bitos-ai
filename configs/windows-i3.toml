@@ -29,3 +29,7 @@ max_steps = 100
 save_every_steps = 50
 eval_every_steps = 0        # 0 avoids full-corpus validation at the final step
 checkpoint_dir = "data/checkpoints"
+
+[network.nostr]
+enabled = false
+relays = []                 # offline/LAN-first by default; pass --relays for Nostr

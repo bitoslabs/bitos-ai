@@ -327,6 +327,10 @@ mod tests {
                     x25519_pubkey_hex: None,
                     status: NodeStatus::IdleOnly,
                     updated_at: 0,
+                    service_types: vec!["llm-inference".to_owned()],
+                    mode: crate::marketplace::types::ServiceMode::Paid,
+                    pricing: crate::marketplace::types::ServicePricing::per_1k_tokens(10),
+                    hardware_class: "cpu-x86".to_owned(),
                 },
             )
             .unwrap();
@@ -344,6 +348,10 @@ mod tests {
                     x25519_pubkey_hex: None,
                     status: NodeStatus::Online,
                     updated_at: 0,
+                    service_types: vec!["llm-inference".to_owned()],
+                    mode: crate::marketplace::types::ServiceMode::Paid,
+                    pricing: crate::marketplace::types::ServicePricing::per_1k_tokens(50),
+                    hardware_class: "cpu-x86".to_owned(),
                 },
             )
             .unwrap();
@@ -361,6 +369,10 @@ mod tests {
                     x25519_pubkey_hex: None,
                     status: NodeStatus::Offline,
                     updated_at: 0,
+                    service_types: vec!["llm-inference".to_owned()],
+                    mode: crate::marketplace::types::ServiceMode::Paid,
+                    pricing: crate::marketplace::types::ServicePricing::per_1k_tokens(0),
+                    hardware_class: "cpu-x86".to_owned(),
                 },
             )
             .unwrap();
@@ -371,12 +383,129 @@ mod tests {
             max_price_msats: Some(100),
             min_vram_mb: None,
             only_available: true,
+            ..CapabilityQuery::default()
         };
         let providers = client.discover(&query).unwrap();
         assert_eq!(providers.len(), 2);
         // Cheapest available provider (Pi IdleOnly @ 10 msats) ranks first.
         assert_eq!(providers[0].node_pubkey, pi_keys.pubkey_hex());
         assert_eq!(providers[1].node_pubkey, gpu_keys.pubkey_hex());
+    }
+
+    #[test]
+    #[allow(clippy::too_many_lines)]
+    fn generalized_capabilities_advertise_filter_and_parse_legacy_records() {
+        use crate::marketplace::types::{
+            PricingUnit, SERVICE_IOT_SENSOR, SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing,
+        };
+
+        let bus = InMemoryRelayBus::new();
+        let relays = vec!["wss://relay.bitos.local".to_owned()];
+        let publisher =
+            CapabilityRegistry::new(RelayPool::new(relays.clone(), bus.clone()).unwrap());
+
+        let ai_keys = NostrKeypair::generate_seeded(311);
+        let free_keys = NostrKeypair::generate_seeded(312);
+        let iot_keys = NostrKeypair::generate_seeded(313);
+
+        let ai = NodeCapability {
+            node_pubkey: ai_keys.pubkey_hex(),
+            models: vec!["bitos-nano".to_owned()],
+            quantizations: vec!["q4".to_owned()],
+            vram_mb: 8_192,
+            ram_mb: 16_384,
+            price_msats_per_1k_tokens: 25,
+            p2p_ticket: None,
+            x25519_pubkey_hex: None,
+            status: NodeStatus::Online,
+            updated_at: 0,
+            service_types: vec![SERVICE_LLM_INFERENCE.to_owned()],
+            mode: ServiceMode::Paid,
+            pricing: ServicePricing::per_1k_tokens(25),
+            hardware_class: "gpu-cuda".to_owned(),
+        };
+        let free = NodeCapability {
+            node_pubkey: free_keys.pubkey_hex(),
+            models: vec!["bitos-nano".to_owned()],
+            quantizations: vec!["q4".to_owned()],
+            vram_mb: 0,
+            ram_mb: 8_192,
+            price_msats_per_1k_tokens: 0,
+            p2p_ticket: None,
+            x25519_pubkey_hex: None,
+            status: NodeStatus::IdleOnly,
+            updated_at: 0,
+            service_types: vec![
+                SERVICE_LLM_INFERENCE.to_owned(),
+                "general-compute".to_owned(),
+            ],
+            mode: ServiceMode::Free,
+            pricing: ServicePricing::free(),
+            hardware_class: "apple-m1".to_owned(),
+        };
+        let iot = NodeCapability {
+            node_pubkey: iot_keys.pubkey_hex(),
+            models: Vec::new(),
+            quantizations: Vec::new(),
+            vram_mb: 0,
+            ram_mb: 320,
+            price_msats_per_1k_tokens: 0,
+            p2p_ticket: None,
+            x25519_pubkey_hex: None,
+            status: NodeStatus::Online,
+            updated_at: 0,
+            service_types: vec![SERVICE_IOT_SENSOR.to_owned()],
+            mode: ServiceMode::Free,
+            pricing: ServicePricing::free(),
+            hardware_class: "esp32".to_owned(),
+        };
+        for (keys, cap) in [(&ai_keys, &ai), (&free_keys, &free), (&iot_keys, &iot)] {
+            let ev = publisher.publish(keys, cap).unwrap();
+            assert_ne!(ev, "");
+        }
+
+        let client_for =
+            || CapabilityRegistry::new(RelayPool::new(relays.clone(), bus.clone()).unwrap());
+        let all = client_for().discover(&CapabilityQuery::default()).unwrap();
+        assert_eq!(all.len(), 3);
+
+        let iot_only = client_for()
+            .discover(&CapabilityQuery {
+                service: Some(SERVICE_IOT_SENSOR.to_owned()),
+                mode: Some(ServiceMode::Free),
+                hardware_class: Some("esp32".to_owned()),
+                ..CapabilityQuery::default()
+            })
+            .unwrap();
+        assert_eq!(iot_only.len(), 1);
+        assert_eq!(iot_only[0].hardware_class, "esp32");
+        assert_eq!(iot_only[0].pricing.unit, PricingUnit::Free);
+
+        let free_llm = client_for()
+            .discover(&CapabilityQuery {
+                service: Some(SERVICE_LLM_INFERENCE.to_owned()),
+                mode: Some(ServiceMode::Free),
+                max_price_msats: Some(0),
+                ..CapabilityQuery::default()
+            })
+            .unwrap();
+        assert_eq!(free_llm.len(), 1);
+        assert_eq!(free_llm[0].node_pubkey, free_keys.pubkey_hex());
+
+        // Legacy kind:31990 content without generalized fields remains parseable.
+        let legacy_keys = NostrKeypair::generate_seeded(314);
+        let legacy_json = format!(
+            r#"{{"node_pubkey":"{}","models":["old-model"],"quantizations":["q8"],"vram_mb":0,"ram_mb":8192,"price_msats_per_1k_tokens":7,"status":"online","updated_at":0}}"#,
+            legacy_keys.pubkey_hex()
+        );
+        let legacy_event =
+            NostrEvent::new_signed(&legacy_keys, KIND_NODE_CAPABILITY, Vec::new(), legacy_json)
+                .unwrap();
+        let parsed = NodeCapability::from_event(&legacy_event).unwrap();
+        assert_eq!(parsed.service_types, vec![SERVICE_LLM_INFERENCE.to_owned()]);
+        assert_eq!(parsed.mode, ServiceMode::Paid);
+        assert_eq!(parsed.pricing, ServicePricing::per_1k_tokens(7));
+        assert_eq!(parsed.hardware_class, "cpu-x86");
     }
 
     #[test]

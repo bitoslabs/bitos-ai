@@ -2,7 +2,7 @@
 
 use std::fs::{self, File};
 use std::io::Read;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use bitos_ai_model::{ModelError, ModelManifestEntry, ModelRegistry, compute_file_sha256};
@@ -143,19 +143,6 @@ impl Store {
         }
     }
 
-    /// Run `f` on the registry under an exclusive lock and atomically persist changes.
-    fn with_registry_mut<T>(
-        &self,
-        f: impl FnOnce(&mut ModelRegistry) -> StoreResult<T>,
-    ) -> StoreResult<T> {
-        self.paths.ensure_layout()?;
-        let _lock = RegistryLock::acquire(&self.paths.registry_lock_file())?;
-        let mut registry = self.load_registry()?;
-        let output = f(&mut registry)?;
-        registry.save_to_file(&self.paths.registry_file())?;
-        Ok(output)
-    }
-
     /// Import a model file into the store and register it.
     #[allow(clippy::too_many_lines)]
     pub fn import_file(
@@ -185,7 +172,8 @@ impl Store {
         self.paths.ensure_layout()?;
         let _lock = RegistryLock::acquire(&self.paths.registry_lock_file())?;
         let mut registry = self.load_registry()?;
-        if registry.get(&request.id).is_some() && !request.overwrite {
+        let previous_entry = registry.get(&request.id).cloned();
+        if previous_entry.is_some() && !request.overwrite {
             return Err(StoreError::ModelAlreadyExists(request.id.clone()));
         }
 
@@ -273,6 +261,32 @@ impl Store {
         };
         registry.register(entry);
         registry.save_to_file(&self.paths.registry_file())?;
+        if let Some(previous) = previous_entry {
+            let new_weights = registry
+                .get(&request.id)
+                .map(|entry| entry.resolved_weights_path(self.paths.home()));
+            let old_weights = previous.resolved_weights_path(self.paths.home());
+            if new_weights.as_deref() != Some(old_weights.as_path())
+                && let Ok(old_weights) = resolve_owned_path(self.paths.home(), &old_weights)
+            {
+                let _ = delete_owned_file(self.paths.home(), &old_weights);
+                if let Some(dir) = old_weights.parent()
+                    && dir.starts_with(self.paths.models_dir())
+                    && dir != self.paths.models_dir()
+                {
+                    let _ = fs::remove_dir(dir);
+                }
+            }
+            let new_tok = registry
+                .get(&request.id)
+                .and_then(|entry| entry.resolved_tokenizer_path(self.paths.home()));
+            if let Some(old_tok) = previous.resolved_tokenizer_path(self.paths.home())
+                && new_tok.as_deref() != Some(old_tok.as_path())
+                && let Ok(old_tok) = resolve_owned_path(self.paths.home(), &old_tok)
+            {
+                let _ = delete_owned_file(self.paths.home(), &old_tok);
+            }
+        }
         registry
             .get(&request.id)
             .cloned()
@@ -297,33 +311,38 @@ impl Store {
         id_or_hash: &str,
         delete_files: bool,
     ) -> StoreResult<ModelManifestEntry> {
-        let removed = self.with_registry_mut(|registry| {
-            let entry = registry
-                .resolve(id_or_hash)
-                .cloned()
-                .ok_or_else(|| StoreError::ModelNotFound(id_or_hash.to_owned()))?;
-            if registry.remove(&entry.id).is_none() {
-                return Err(StoreError::ModelNotFound(id_or_hash.to_owned()));
-            }
-            Ok(entry)
-        })?;
-        if delete_files {
-            self.delete_entry_files(&removed)?;
+        // Hold the registry lock across both registry mutation and file deletion so a
+        // concurrent import cannot recreate the same model between the two steps.
+        self.paths.ensure_layout()?;
+        let _lock = RegistryLock::acquire(&self.paths.registry_lock_file())?;
+        let mut registry = self.load_registry()?;
+        let entry = registry
+            .resolve(id_or_hash)
+            .cloned()
+            .ok_or_else(|| StoreError::ModelNotFound(id_or_hash.to_owned()))?;
+        if registry.remove(&entry.id).is_none() {
+            return Err(StoreError::ModelNotFound(id_or_hash.to_owned()));
         }
-        Ok(removed)
+        registry.save_to_file(&self.paths.registry_file())?;
+        if delete_files {
+            self.delete_entry_files(&entry)?;
+        }
+        Ok(entry)
     }
 
     fn delete_entry_files(&self, entry: &ModelManifestEntry) -> StoreResult<()> {
-        let weights = entry.resolved_weights_path(self.paths.home());
-        delete_owned_file(self.paths.home(), &weights)?;
+        let home = self.paths.home();
+        let weights = resolve_owned_path(home, &entry.resolved_weights_path(home))?;
+        delete_owned_file(home, &weights)?;
         if let Some(model_dir) = weights.parent()
             && model_dir.starts_with(self.paths.models_dir())
             && model_dir != self.paths.models_dir()
         {
             let _ = fs::remove_dir(model_dir);
         }
-        if let Some(tok) = entry.resolved_tokenizer_path(self.paths.home()) {
-            delete_owned_file(self.paths.home(), &tok)?;
+        if let Some(tok) = entry.resolved_tokenizer_path(home) {
+            let tok = resolve_owned_path(home, &tok)?;
+            delete_owned_file(home, &tok)?;
         }
         Ok(())
     }
@@ -362,7 +381,10 @@ impl Store {
             .resolve(spec)
             .cloned()
             .ok_or_else(|| StoreError::ModelNotFound(spec.to_owned()))?;
-        let weights_path = entry.resolved_weights_path(self.paths.home());
+        let weights_path = resolve_owned_path(
+            self.paths.home(),
+            &entry.resolved_weights_path(self.paths.home()),
+        )?;
         if !weights_path.is_file() {
             return Err(StoreError::ModelNotFound(format!(
                 "{} (weights file missing at {})",
@@ -370,9 +392,12 @@ impl Store {
                 weights_path.display()
             )));
         }
-        let tokenizer_path = entry
-            .resolved_tokenizer_path(self.paths.home())
-            .filter(|path| path.is_file());
+        let tokenizer_path = match entry.resolved_tokenizer_path(self.paths.home()) {
+            Some(path) => {
+                Some(resolve_owned_path(self.paths.home(), &path)?).filter(|path| path.is_file())
+            }
+            None => None,
+        };
         Ok(ResolvedModel {
             entry: Some(entry),
             weights_path,
@@ -396,9 +421,12 @@ impl Store {
             .resolve(&outcome.id)
             .cloned()
             .ok_or_else(|| StoreError::ModelNotFound(outcome.id.clone()))?;
-        let tokenizer_path = entry
-            .resolved_tokenizer_path(self.paths.home())
-            .filter(|path| path.is_file());
+        let tokenizer_path = match entry.resolved_tokenizer_path(self.paths.home()) {
+            Some(path) => {
+                Some(resolve_owned_path(self.paths.home(), &path)?).filter(|path| path.is_file())
+            }
+            None => None,
+        };
         Ok(ResolvedModel {
             entry: Some(entry),
             weights_path: outcome.path,
@@ -408,7 +436,7 @@ impl Store {
 }
 
 fn verify_entry(home: &Path, entry: &ModelManifestEntry) -> StoreResult<VerifyOutcome> {
-    let path = entry.resolved_weights_path(home);
+    let path = resolve_owned_path(home, &entry.resolved_weights_path(home))?;
     let actual = compute_file_sha256(&path)?;
     let ok = actual.eq_ignore_ascii_case(&entry.sha256);
     Ok(VerifyOutcome {
@@ -420,10 +448,51 @@ fn verify_entry(home: &Path, entry: &ModelManifestEntry) -> StoreResult<VerifyOu
     })
 }
 
-fn delete_owned_file(home: &Path, path: &Path) -> StoreResult<()> {
-    if !path.starts_with(home) {
+pub(crate) fn lexical_normalize(path: &Path) -> PathBuf {
+    let mut normalized = PathBuf::new();
+    for component in path.components() {
+        match component {
+            Component::Prefix(prefix) => normalized.push(prefix.as_os_str()),
+            Component::RootDir => normalized.push(Component::RootDir.as_os_str()),
+            Component::CurDir => {}
+            Component::Normal(part) => normalized.push(part),
+            Component::ParentDir => {
+                if matches!(
+                    normalized.components().next_back(),
+                    Some(Component::Normal(_))
+                ) {
+                    normalized.pop();
+                } else if normalized.as_os_str().is_empty() {
+                    normalized.push(Component::ParentDir.as_os_str());
+                }
+            }
+        }
+    }
+    normalized
+}
+
+fn resolve_owned_path(home: &Path, path: &Path) -> StoreResult<PathBuf> {
+    let normalized_home = lexical_normalize(home);
+    let candidate = if path.is_absolute() {
+        lexical_normalize(path)
+    } else {
+        lexical_normalize(&normalized_home.join(path))
+    };
+    if !candidate.starts_with(&normalized_home) {
         return Err(StoreError::PathOutsideStore(path.to_path_buf()));
     }
+    if candidate.exists() {
+        let real_home = fs::canonicalize(&normalized_home).unwrap_or(normalized_home);
+        let real = fs::canonicalize(&candidate).map_err(StoreError::Io)?;
+        if !real.starts_with(&real_home) {
+            return Err(StoreError::PathOutsideStore(path.to_path_buf()));
+        }
+    }
+    Ok(candidate)
+}
+
+fn delete_owned_file(home: &Path, path: &Path) -> StoreResult<()> {
+    let path = resolve_owned_path(home, path)?;
     if path.is_file() {
         fs::remove_file(path)?;
     }

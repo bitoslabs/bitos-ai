@@ -155,6 +155,29 @@ impl JsonSchema {
     }
 }
 
+fn encode_json_string_literal(value: &str) -> Vec<u8> {
+    let mut out = String::with_capacity(value.len() + 2);
+    out.push('"');
+    for ch in value.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0C}' => out.push_str("\\f"),
+            c if c < '\u{20}' => {
+                use std::fmt::Write as _;
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out.into_bytes()
+}
+
 // ---------------------------------------------------------------------------
 // Incremental Byte-Level JSON Schema Pushdown Grammar
 // ---------------------------------------------------------------------------
@@ -180,12 +203,14 @@ enum Frame {
     IntBody {
         started: bool,
         has_digit: bool,
+        leading_zero: bool,
         digits: usize,
     },
     /// Matching a JSON number (`-?[0-9]+(\.[0-9]+)?`).
     NumberBody {
         started: bool,
         has_digit: bool,
+        leading_zero: bool,
         seen_dot: bool,
         digits_after_dot: usize,
         total_chars: usize,
@@ -225,11 +250,42 @@ impl JsonGrammarState {
     /// Returns `true` when the generated prefix is a complete, schema-valid JSON document.
     #[must_use]
     pub fn is_complete(&self) -> bool {
-        self.stack.is_empty()
+        if self.stack.is_empty() {
+            return true;
+        }
+        // Numeric primitives are terminated by the next delimiter or end-of-input.
+        // A sole top-level number frame holding a valid number is therefore complete.
+        if self.stack.len() == 1 {
+            return match &self.stack[0] {
+                Frame::IntBody {
+                    has_digit: true, ..
+                } => true,
+                Frame::NumberBody {
+                    has_digit: true,
+                    seen_dot,
+                    digits_after_dot,
+                    ..
+                } => !seen_dot || *digits_after_dot > 0,
+                _ => false,
+            };
+        }
+        false
     }
 
     /// Attempt to advance the grammar by a single byte, returning `true` if legal.
+    ///
+    /// Illegal bytes leave the grammar state unchanged (transactional).
     pub fn step_byte(&mut self, byte: u8) -> bool {
+        let backup = self.clone();
+        if self.step_byte_inner(byte) {
+            true
+        } else {
+            *self = backup;
+            false
+        }
+    }
+
+    fn step_byte_inner(&mut self, byte: u8) -> bool {
         loop {
             let Some(frame) = self.stack.pop() else {
                 return false;
@@ -266,14 +322,16 @@ impl JsonGrammarState {
                 Frame::IntBody {
                     started,
                     has_digit,
+                    leading_zero,
                     digits,
-                } => match self.step_int_byte(byte, started, has_digit, digits) {
+                } => match self.step_int_byte(byte, started, has_digit, leading_zero, digits) {
                     StepAction::Return(ok) => return ok,
                     StepAction::Redispatch => {}
                 },
                 Frame::NumberBody {
                     started,
                     has_digit,
+                    leading_zero,
                     seen_dot,
                     digits_after_dot,
                     total_chars,
@@ -281,6 +339,7 @@ impl JsonGrammarState {
                     byte,
                     started,
                     has_digit,
+                    leading_zero,
                     seen_dot,
                     digits_after_dot,
                     total_chars,
@@ -412,23 +471,32 @@ impl JsonGrammarState {
         byte: u8,
         started: bool,
         has_digit: bool,
+        leading_zero: bool,
         digits: usize,
     ) -> StepAction {
         if !started && byte == b'-' {
             self.stack.push(Frame::IntBody {
                 started: true,
                 has_digit: false,
+                leading_zero: false,
                 digits: 0,
             });
             return StepAction::Return(true);
         }
-        if byte.is_ascii_digit() && digits < 12 {
-            self.stack.push(Frame::IntBody {
-                started: true,
-                has_digit: true,
-                digits: digits + 1,
-            });
-            return StepAction::Return(true);
+        if byte.is_ascii_digit() {
+            if has_digit && leading_zero {
+                // JSON forbids leading zeros (e.g. `01`).
+                return StepAction::Redispatch;
+            }
+            if digits < 12 {
+                self.stack.push(Frame::IntBody {
+                    started: true,
+                    has_digit: true,
+                    leading_zero: !has_digit && byte == b'0',
+                    digits: digits + 1,
+                });
+                return StepAction::Return(true);
+            }
         }
         if has_digit {
             StepAction::Redispatch
@@ -437,11 +505,13 @@ impl JsonGrammarState {
         }
     }
 
+    #[allow(clippy::too_many_arguments, clippy::fn_params_excessive_bools)]
     fn step_number_byte(
         &mut self,
         byte: u8,
         started: bool,
         has_digit: bool,
+        leading_zero: bool,
         seen_dot: bool,
         digits_after_dot: usize,
         total_chars: usize,
@@ -450,26 +520,38 @@ impl JsonGrammarState {
             self.stack.push(Frame::NumberBody {
                 started: true,
                 has_digit: false,
+                leading_zero: false,
                 seen_dot: false,
                 digits_after_dot: 0,
                 total_chars: 1,
             });
             return StepAction::Return(true);
         }
-        if byte.is_ascii_digit() && total_chars < 16 {
-            self.stack.push(Frame::NumberBody {
-                started: true,
-                has_digit: true,
-                seen_dot,
-                digits_after_dot: if seen_dot { digits_after_dot + 1 } else { 0 },
-                total_chars: total_chars + 1,
-            });
-            return StepAction::Return(true);
+        if byte.is_ascii_digit() {
+            if has_digit && leading_zero && !seen_dot {
+                return StepAction::Redispatch;
+            }
+            if total_chars < 16 {
+                self.stack.push(Frame::NumberBody {
+                    started: true,
+                    has_digit: true,
+                    leading_zero: if has_digit {
+                        leading_zero
+                    } else {
+                        byte == b'0'
+                    },
+                    seen_dot,
+                    digits_after_dot: if seen_dot { digits_after_dot + 1 } else { 0 },
+                    total_chars: total_chars + 1,
+                });
+                return StepAction::Return(true);
+            }
         }
         if has_digit && !seen_dot && byte == b'.' && total_chars < 15 {
             self.stack.push(Frame::NumberBody {
                 started: true,
                 has_digit: true,
+                leading_zero,
                 seen_dot: true,
                 digits_after_dot: 0,
                 total_chars: total_chars + 1,
@@ -500,6 +582,7 @@ impl JsonGrammarState {
                 self.stack.push(Frame::IntBody {
                     started: false,
                     has_digit: false,
+                    leading_zero: false,
                     digits: 0,
                 });
             }
@@ -507,6 +590,7 @@ impl JsonGrammarState {
                 self.stack.push(Frame::NumberBody {
                     started: false,
                     has_digit: false,
+                    leading_zero: false,
                     seen_dot: false,
                     digits_after_dot: 0,
                     total_chars: 0,
@@ -528,7 +612,7 @@ impl JsonGrammarState {
             } => {
                 let options: Vec<Vec<u8>> = vals
                     .into_iter()
-                    .map(|v| format!("\"{v}\"").into_bytes())
+                    .map(|v| encode_json_string_literal(&v))
                     .collect();
                 self.stack.push(Frame::EnumChoice {
                     options,
@@ -559,13 +643,12 @@ impl JsonGrammarState {
                 });
                 for (idx, (key, prop_schema)) in properties.into_iter().enumerate().rev() {
                     self.stack.push(Frame::Value(prop_schema));
-                    let prefix = if idx == 0 {
-                        format!("{{\"{key}\":")
-                    } else {
-                        format!(",\"{key}\":")
-                    };
+                    let mut prefix = Vec::with_capacity(key.len() + 4);
+                    prefix.push(if idx == 0 { b'{' } else { b',' });
+                    prefix.extend_from_slice(&encode_json_string_literal(&key));
+                    prefix.push(b':');
                     self.stack.push(Frame::Literal {
-                        bytes: prefix.into_bytes(),
+                        bytes: prefix,
                         pos: 0,
                     });
                 }
@@ -581,7 +664,7 @@ impl JsonGrammarState {
         }
         let mut next = self.clone();
         for &b in bytes {
-            if !next.step_byte(b) {
+            if !next.step_byte_inner(b) {
                 return None;
             }
         }
@@ -694,10 +777,12 @@ pub fn generate_json_constrained(
     }
 
     let vocab = model.config().vocab_size;
-    let eos_id = tokenizer
-        .encode(SpecialTokens::EOS)
-        .ok()
-        .and_then(|v| (v.len() == 1).then_some(v[0]));
+    let eos_id = tokenizer.special_token_id(SpecialTokens::EOS).or_else(|| {
+        tokenizer
+            .encode(SpecialTokens::EOS)
+            .ok()
+            .and_then(|v| (v.len() == 1).then_some(v[0]))
+    });
     let mut history: Vec<u32> = prompt_ids.iter().map(|&id| id as u32).collect();
 
     let prefill = model.forward_logits(&prompt_ids, 1, prompt_ids.len(), &mut cache)?;
@@ -894,6 +979,62 @@ mod tests {
             assert!(val["score"].is_i64());
             assert!(val["ok"].is_boolean());
         }
+    }
+
+    #[test]
+    fn grammar_marks_top_level_numeric_primitives_complete_and_rejects_bad_bytes() {
+        let mut int_state = JsonGrammarState::new(JsonSchema::Integer);
+        assert!(!int_state.is_complete());
+        assert!(int_state.step_byte(b'-'));
+        assert!(!int_state.is_complete());
+        assert!(!int_state.step_byte(b'x'));
+        assert!(int_state.step_byte(b'4'));
+        assert!(int_state.is_complete());
+
+        let mut num_state = JsonGrammarState::new(JsonSchema::Number);
+        assert!(num_state.step_byte(b'1'));
+        assert!(num_state.is_complete());
+        assert!(num_state.step_byte(b'.'));
+        assert!(!num_state.is_complete());
+        assert!(!num_state.step_byte(b'}'));
+        assert!(num_state.step_byte(b'5'));
+        assert!(num_state.is_complete());
+
+        let mut bool_state = JsonGrammarState::new(JsonSchema::Boolean);
+        for b in b"true" {
+            assert!(bool_state.step_byte(*b));
+        }
+        assert!(bool_state.is_complete());
+        assert!(!bool_state.step_byte(b'x'));
+
+        let mut str_state = JsonGrammarState::new(JsonSchema::string());
+        assert!(str_state.step_byte(b'"'));
+        assert!(!str_state.is_complete());
+        assert!(str_state.step_byte(b'a'));
+        assert!(str_state.step_byte(b'"'));
+        assert!(str_state.is_complete());
+
+        // Leading zeros are rejected (JSON numbers cannot be `01`).
+        let mut zero = JsonGrammarState::new(JsonSchema::Integer);
+        assert!(zero.step_byte(b'0'));
+        assert!(zero.is_complete());
+        assert!(!zero.step_byte(b'1'));
+        let mut num_zero = JsonGrammarState::new(JsonSchema::Number);
+        assert!(num_zero.step_byte(b'0'));
+        assert!(num_zero.step_byte(b'.'));
+        assert!(num_zero.step_byte(b'5'));
+        assert!(num_zero.is_complete());
+
+        // Keys and enum values requiring JSON escaping compile to valid JSON bytes.
+        let escaped = JsonGrammarState::new(JsonSchema::Object {
+            properties: vec![("a\"b".into(), JsonSchema::string_enum(["x\\y", "ok"]))],
+            required: vec!["a\"b".into()],
+        });
+        let mut state = escaped;
+        for b in b"{\"a\\\"b\":\"ok\"}" {
+            assert!(state.step_byte(*b), "failed byte {}", *b as char);
+        }
+        assert!(state.is_complete());
     }
 
     #[test]

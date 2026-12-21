@@ -97,11 +97,28 @@
       }
 
       setStatus("ok", "Connected");
+      await loadNodeInsights();
       await loadModels();
     } catch (_) {
       setStatus("err", "Server unreachable");
       store.setServer({ ready: "unreachable" });
       scheduleReadyRetry();
+    }
+  }
+
+  async function loadNodeInsights() {
+    try {
+      const status = await api.fetchNodeStatus();
+      store.setNodeStatus(status);
+    } catch (err) {
+      store.setNodeStatus(null);
+      store.setNodeStatusError((err && err.message) || "unavailable");
+    }
+    try {
+      const snapshot = await api.fetchMetricsSnapshot();
+      store.setMetrics(snapshot);
+    } catch (err) {
+      store.setMetrics({ available: false, error: (err && err.message) || "unavailable" });
     }
   }
 

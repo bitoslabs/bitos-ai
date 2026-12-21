@@ -1114,11 +1114,20 @@ mod tests {
         assert_eq!(v, vec![2.0, 4.0, 6.0, 8.0]);
 
         // Corrupted blob must fail.
-        let mut corrupted = blob;
+        let mut corrupted = blob.clone();
         if let Some(last) = corrupted.last_mut() {
             *last ^= 0x40;
         }
         assert!(LoraAdapter::decode(&corrupted).is_err());
+
+        // Unsupported future adapter versions fail closed with a clear error.
+        let mut future = blob;
+        future[4] = 99;
+        let err = LoraAdapter::decode(&future).unwrap_err();
+        assert!(
+            format!("{err}").contains("unsupported LoRA adapter blob version 99"),
+            "unexpected error: {err}"
+        );
     }
 
     #[test]

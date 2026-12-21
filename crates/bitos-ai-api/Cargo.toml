@@ -15,6 +15,7 @@ http = [
     "dep:futures-util",
     "dep:tokio-rustls",
     "dep:tracing",
+    "dep:sysinfo",
 ]
 ws = ["http", "axum/ws"]
 
@@ -33,6 +34,7 @@ serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 futures-util = { workspace = true, optional = true }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"], optional = true }
+sysinfo = { version = "0.33", optional = true }
 
 [dev-dependencies]
 tower = { version = "0.5", features = ["util"] }

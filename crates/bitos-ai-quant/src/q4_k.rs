@@ -23,6 +23,7 @@ use bitos_ai_core::dtype::{f16_bits_to_f32, f32_to_f16_bits};
 use bitos_ai_core::{Shape, Tensor, TensorStorage};
 
 use crate::error::{QuantError, QuantResult};
+use crate::mapped::{BlockStorage, MappedBlocks, SharedWeightBytes};
 
 /// Number of weights per `Q4_K` super-block.
 pub const Q4_K_BLOCK_SIZE: usize = 256;
@@ -35,6 +36,7 @@ const F16_MAX_FINITE: f32 = 65504.0;
 
 /// Single GGUF `Q4_K` super-block (144 bytes for 256 weights).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(C)]
 pub struct BlockQ4K {
     /// `f16` bit representation of the super-block scale `d`.
     pub d_f16: u16,
@@ -201,7 +203,7 @@ impl BlockQ4K {
 #[derive(Debug, Clone)]
 pub struct Q4KTensor {
     shape: Shape,
-    blocks: Vec<BlockQ4K>,
+    blocks: BlockStorage<BlockQ4K>,
 }
 
 impl Q4KTensor {
@@ -225,7 +227,7 @@ impl Q4KTensor {
 
         Ok(Self {
             shape: tensor.shape().clone(),
-            blocks,
+            blocks: BlockStorage::from_vec(blocks),
         })
     }
 
@@ -244,7 +246,7 @@ impl Q4KTensor {
     /// Borrow the underlying `Q4_K` super-block sequence.
     #[must_use]
     pub fn blocks(&self) -> &[BlockQ4K] {
-        &self.blocks
+        self.blocks.as_slice()
     }
 
     /// Reconstruct a [`Q4KTensor`] from a validated shape and super-block sequence.
@@ -265,13 +267,50 @@ impl Q4KTensor {
                 shape.dims()
             )));
         }
-        Ok(Self { shape, blocks })
+        Ok(Self {
+            shape,
+            blocks: BlockStorage::from_vec(blocks),
+        })
+    }
+
+    /// Number of stored quantization blocks.
+    #[must_use]
+    pub fn block_count(&self) -> usize {
+        self.blocks.len()
+    }
+
+    /// Returns `true` when blocks are backed by zero-copy mapped memory.
+    #[must_use]
+    pub fn is_mapped(&self) -> bool {
+        self.blocks.is_mapped()
+    }
+
+    /// Construct from a validated shape and zero-copy mapped block backing.
+    pub fn from_mapped(
+        shape: Shape,
+        backing: SharedWeightBytes,
+        byte_offset: usize,
+    ) -> QuantResult<Self> {
+        let dims = shape.dims();
+        let last_dim = dims.last().copied().unwrap_or(0);
+        if last_dim == 0 || !last_dim.is_multiple_of(Q4_K_BLOCK_SIZE) {
+            return Err(QuantError::InvalidBlockAlignment {
+                len: last_dim,
+                block_size: Q4_K_BLOCK_SIZE,
+            });
+        }
+        let expected_blocks = shape.numel()? / Q4_K_BLOCK_SIZE;
+        let mapped = MappedBlocks::<BlockQ4K>::new(backing, byte_offset, expected_blocks)?;
+        Ok(Self {
+            shape,
+            blocks: BlockStorage::Mapped(mapped),
+        })
     }
 
     /// Dequantize back to a CPU `F32` [`Tensor`].
     pub fn dequantize(&self) -> QuantResult<Tensor> {
         let mut out = Vec::with_capacity(self.blocks.len() * Q4_K_BLOCK_SIZE);
-        for block in &self.blocks {
+        for block in self.blocks.as_slice() {
             out.extend_from_slice(&block.dequantize_block());
         }
         Ok(Tensor::from_storage(
@@ -309,8 +348,9 @@ impl Q4KTensor {
         for r in 0..rows {
             let act_row = &act_data[r * k..(r + 1) * k];
             let out_row = &mut out[r * n..(r + 1) * n];
-            for col in 0..n {
-                let w_blocks = &self.blocks[col * blocks_per_row..(col + 1) * blocks_per_row];
+            for (col, out_cell) in out_row.iter_mut().enumerate() {
+                let w_blocks =
+                    &self.blocks.as_slice()[col * blocks_per_row..(col + 1) * blocks_per_row];
                 let mut sum = 0.0f32;
                 for (b_idx, block) in w_blocks.iter().enumerate() {
                     let a_slice = &act_row[b_idx * Q4_K_BLOCK_SIZE..(b_idx + 1) * Q4_K_BLOCK_SIZE];
@@ -319,7 +359,7 @@ impl Q4KTensor {
                     })?;
                     sum += block.dot_f32(a);
                 }
-                out_row[col] = sum;
+                *out_cell = sum;
             }
         }
 

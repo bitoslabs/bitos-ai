@@ -734,6 +734,36 @@ impl WgpuBackend {
                     reason: format!("wgpu buffer belongs to {}", buf.device),
                 });
             }
+            if tensor.dtype() != DType::F32 {
+                return Err(BackendError::UnsupportedDType {
+                    device: tensor.device(),
+                    dtype: tensor.dtype(),
+                });
+            }
+            if tensor.offset() != 0 || !tensor.is_contiguous() {
+                return Err(BackendError::InvalidShape {
+                    reason: "wgpu kernels require a contiguous F32 tensor with zero offset".into(),
+                });
+            }
+            let needed = tensor
+                .numel()
+                .checked_mul(std::mem::size_of::<f32>())
+                .ok_or_else(|| BackendError::InvalidShape {
+                    reason: "wgpu tensor byte size overflow".into(),
+                })?;
+            let needed_u64 = u64::try_from(needed).map_err(|_| BackendError::InvalidShape {
+                reason: "wgpu tensor byte size exceeds u64".into(),
+            })?;
+            if buf.bytes < needed_u64 {
+                return Err(BackendError::TransferFailed {
+                    from: tensor.device(),
+                    to: self.device(),
+                    reason: format!(
+                        "wgpu buffer too small: need {needed_u64} bytes, have {}",
+                        buf.bytes
+                    ),
+                });
+            }
             return Ok((Cow::Borrowed(buf), true));
         }
         let values = tensor
@@ -897,7 +927,13 @@ impl Backend for WgpuBackend {
         self.require_f32(lhs)?;
         self.require_f32(rhs)?;
 
-        let batch: usize = batch_dims.iter().product::<usize>().max(1);
+        let batch: usize = batch_dims
+            .iter()
+            .try_fold(1usize, |acc, &d| acc.checked_mul(d))
+            .ok_or_else(|| BackendError::InvalidShape {
+                reason: "wgpu::matmul batch size overflow".into(),
+            })?
+            .max(1);
         let total = batch
             .checked_mul(m)
             .and_then(|v| v.checked_mul(n))
@@ -956,6 +992,7 @@ impl Backend for WgpuBackend {
         }
     }
 
+    #[allow(clippy::too_many_lines)]
     fn copy_to_device(&self, tensor: &Tensor, target: Device) -> BackendResult<Tensor> {
         if target == self.device() {
             if let TensorStorage::Device(dev) = tensor.storage()
@@ -972,6 +1009,31 @@ impl Backend for WgpuBackend {
                     return Err(BackendError::UnsupportedDType {
                         device: self.device(),
                         dtype: tensor.dtype(),
+                    });
+                }
+                if tensor.offset() != 0 || !tensor.is_contiguous() {
+                    return Err(BackendError::InvalidShape {
+                        reason: "wgpu copy requires a contiguous F32 tensor with zero offset"
+                            .into(),
+                    });
+                }
+                let needed = tensor
+                    .numel()
+                    .checked_mul(std::mem::size_of::<f32>())
+                    .ok_or_else(|| BackendError::InvalidShape {
+                        reason: "wgpu tensor byte size overflow".into(),
+                    })?;
+                let needed_u64 = u64::try_from(needed).map_err(|_| BackendError::InvalidShape {
+                    reason: "wgpu tensor byte size exceeds u64".into(),
+                })?;
+                if buf.bytes < needed_u64 {
+                    return Err(BackendError::TransferFailed {
+                        from: tensor.device(),
+                        to: target,
+                        reason: format!(
+                            "wgpu buffer too small: need {needed_u64} bytes, have {}",
+                            buf.bytes
+                        ),
                     });
                 }
                 return self.wrap_wgpu_tensor(tensor.shape().clone(), DType::F32, buf.clone());
@@ -1003,6 +1065,33 @@ impl Backend for WgpuBackend {
                         return Err(BackendError::UnsupportedDType {
                             device: self.device(),
                             dtype: tensor.dtype(),
+                        });
+                    }
+                    if tensor.offset() != 0 || !tensor.is_contiguous() {
+                        return Err(BackendError::InvalidShape {
+                            reason:
+                                "wgpu readback requires a contiguous F32 tensor with zero offset"
+                                    .into(),
+                        });
+                    }
+                    let needed = tensor
+                        .numel()
+                        .checked_mul(std::mem::size_of::<f32>())
+                        .ok_or_else(|| BackendError::InvalidShape {
+                            reason: "wgpu tensor byte size overflow".into(),
+                        })?;
+                    let needed_u64 =
+                        u64::try_from(needed).map_err(|_| BackendError::InvalidShape {
+                            reason: "wgpu tensor byte size exceeds u64".into(),
+                        })?;
+                    if buf.bytes < needed_u64 {
+                        return Err(BackendError::TransferFailed {
+                            from: tensor.device(),
+                            to: Device::Cpu,
+                            reason: format!(
+                                "wgpu buffer too small: need {needed_u64} bytes, have {}",
+                                buf.bytes
+                            ),
                         });
                     }
                     let data = self.read_buffer_f32(buf, tensor.numel())?;

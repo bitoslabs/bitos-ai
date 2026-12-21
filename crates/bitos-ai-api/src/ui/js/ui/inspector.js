@@ -42,6 +42,41 @@
       "↻"
     );
 
+    function metricValue(key) {
+      const snapshot = store.metrics.val;
+      if (!snapshot || !snapshot.available || !snapshot.values) return "—";
+      return String(snapshot.values[key]);
+    }
+
+    function nodeWorkerSummary() {
+      const status = store.nodeStatus.val;
+      if (!status) {
+        return store.nodeStatusError.val ? `unavailable (${store.nodeStatusError.val})` : "—";
+      }
+      const worker = status.worker;
+      if (!worker || !worker.available) return "inactive (no worker attached)";
+      const cfg = worker.config;
+      const thresholds = cfg
+        ? ` · cpu≤${cfg.max_cpu_percent}% ram≤${cfg.max_ram_mb}MB temp≤${cfg.max_temp_celsius}C`
+        : "";
+      return `${worker.state} · accept_jobs=${worker.accept_new_jobs} · in_flight=${worker.in_flight_jobs}${thresholds}`;
+    }
+
+    function loadedModelsSummary() {
+      const status = store.nodeStatus.val;
+      const models = status && status.models;
+      if (!models) return "—";
+      const ids = (models.loaded || []).map((entry) => entry.id).filter(Boolean);
+      return `${models.loaded_count || ids.length}/${models.max_loaded_models || 1} · ${ids.join(", ") || "none"}`;
+    }
+
+    function nodeHardwareSummary() {
+      const status = store.nodeStatus.val;
+      const hw = status && status.hardware;
+      if (!hw) return "—";
+      return `${hw.cpu_arch || "cpu"} · ${hw.cores || 0} cores · ${hw.ram_mb || 0}MB RAM · ${hw.cpu_model || "unknown"}`;
+    }
+
     const statusPanel = t.div(
       {
         id: "panel-status",
@@ -52,7 +87,7 @@
       t.div(
         { class: "card" },
         t.div({ class: "card-title" }, "Server health ", refreshBtn),
-        kv("Readiness", () => (store.server.val && store.server.val.ready) || "—", "stReady"),
+        kv("Readiness (/health/ready)", () => (store.server.val && store.server.val.ready) || "—", "stReady"),
         kv("Status", () => (store.server.val && store.server.val.status) || "—", "stStatus"),
         kv("Service", () => (store.server.val && store.server.val.service) || "—", "stService"),
         kv("Version", () => (store.server.val && store.server.val.version) || "—", "stVersion")
@@ -63,6 +98,36 @@
         kv("Model id", () => store.model.val || "—", "stModel"),
         kv("Available", () => String(store.models.val.length), "stCount"),
         kv("Auth", () => (store.apiKeyConfigured.val ? "Bearer key" : "None"), "stAuth")
+      ),
+      t.div(
+        { class: "card" },
+        t.div({ class: "card-title" }, "Node & Worker"),
+        kv("Local npub", () => (store.nodeStatus.val && store.nodeStatus.val.npub) || "Not configured", "nodeNpub"),
+        kv("Loaded models", loadedModelsSummary, "nodeLoadedModels"),
+        kv("Worker idle-guard", nodeWorkerSummary, "nodeWorkerState"),
+        kv("Relays", () => {
+          const relays = store.nodeStatus.val && store.nodeStatus.val.relays;
+          if (!relays) return "—";
+          return `${relays.connected}/${relays.total} connected`;
+        }, "nodeRelays"),
+        kv("Hardware", nodeHardwareSummary, "nodeHardware"),
+        kv("Node status API", () => (store.nodeStatus.val ? "/v1/node/status" : store.nodeStatusError.val || "—"), "nodeStatusSource")
+      ),
+      t.div(
+        { class: "card" },
+        t.div({ class: "card-title" }, "Metrics snapshot (/metrics)"),
+        kv("Requests total", () => metricValue("requestsTotal"), "nodeMetricRequests"),
+        kv("Active requests", () => metricValue("activeRequests"), "nodeMetricActive"),
+        kv("Queue depth", () => metricValue("queueDepth"), "nodeMetricQueue"),
+        kv("Loaded models", () => metricValue("loadedModels"), "nodeMetricModels"),
+        kv("Tokens total", () => metricValue("tokensTotal"), "nodeMetricTokens"),
+        t.p(
+          { class: "preview-note", id: "nodeMetricsNote" },
+          () =>
+            store.metricsError.val
+              ? `Metrics unavailable: ${store.metricsError.val}`
+              : "Metrics are read from the same-origin Prometheus /metrics endpoint."
+        )
       )
     );
 
@@ -264,7 +329,7 @@
           t.div(
             { class: "field-head" },
             t.label({ for: "inspectorNpub" }, "Public key (npub)"),
-            t.span({ class: "val muted" }, "preview")
+            t.span({ class: "val muted" }, "public")
           ),
           t.div(
             { class: "input-row" },
@@ -273,15 +338,15 @@
               class: "mono-input",
               type: "text",
               disabled: true,
-              placeholder: "Not connected — coming soon",
-              "aria-label": "Nostr public key (preview)"
+              placeholder: "Not configured on this node",
+              "aria-label": "Nostr public key"
             }),
             t.button(
               {
                 class: "btn-mini",
                 type: "button",
                 disabled: true,
-                title: "Copy npub is coming soon"
+                title: "Copy npub is not available in this view"
               },
               "Copy"
             )
@@ -316,7 +381,7 @@
           )
         ),
         previewNote(
-          "Nostr identity is not configured in this build. Local key generation/import will be enabled when the Nostr transport lands."
+          "The public npub is reported by /v1/node/status when the node exposes a public identity; private keys never leave the server."
         )
       ),
       t.div(
@@ -386,6 +451,13 @@
         )
       )
     );
+
+    van.derive(() => {
+      const npubInput = document.getElementById("inspectorNpub");
+      if (!npubInput) return;
+      const npub = (store.nodeStatus.val && store.nodeStatus.val.npub) || "";
+      if (npubInput.value !== npub) npubInput.value = npub;
+    });
 
     const dvmPanel = t.div(
       {

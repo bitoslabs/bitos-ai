@@ -174,7 +174,7 @@ fn is_registry_file(path: &Path) -> bool {
 fn is_partial(path: &Path) -> bool {
     path.file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.contains(".part") || name.contains(".tmp"))
+        .is_some_and(crate::runtime::is_reserved_temp_name)
 }
 
 fn is_lock_file(path: &Path) -> bool {
@@ -187,17 +187,28 @@ fn partial_is_active(path: &Path) -> bool {
     let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
         return false;
     };
-    let lock_name = if let Some(stem) = name.strip_suffix(".part") {
-        format!("{stem}.lock")
-    } else if let Some(stem) = name.strip_suffix(".tmp") {
-        format!("{stem}.lock")
-    } else {
+    let Some((stem, pid_suffix)) = name
+        .strip_suffix(".part")
+        .map(|stem| (stem, None))
+        .or_else(|| name.strip_suffix(".tmp").map(|stem| (stem, None)))
+        .or_else(|| {
+            let (stem, suffix) = name.rsplit_once(".part.")?;
+            Some((stem, Some(suffix)))
+        })
+        .or_else(|| {
+            let (stem, suffix) = name.rsplit_once(".tmp.")?;
+            Some((stem, Some(suffix)))
+        })
+    else {
         return false;
     };
+    if let Some(pid) = pid_suffix {
+        return pid.parse::<u32>().is_ok_and(crate::runtime::process_alive);
+    }
     let Some(parent) = path.parent() else {
         return false;
     };
-    let lock = parent.join(lock_name);
+    let lock = parent.join(format!("{stem}.lock"));
     lock.exists() && !lock_is_stale(&lock)
 }
 
@@ -227,13 +238,13 @@ fn collect_unreferenced(
             if is_lock_file(&path) {
                 continue;
             }
+            if referenced.contains(&normalize(&path)) {
+                continue;
+            }
             if is_partial(&path) {
                 if include_partials && !partial_is_active(&path) {
                     out.push(path);
                 }
-                continue;
-            }
-            if referenced.contains(&normalize(&path)) {
                 continue;
             }
             if referenced_dirs

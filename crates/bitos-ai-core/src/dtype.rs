@@ -94,7 +94,8 @@ pub const fn bf16_bits_to_f32(bits: u16) -> f32 {
     f32::from_bits((bits as u32) << 16)
 }
 
-/// Convert `f32` to IEEE 754 binary16 (`f16`) bit representation.
+/// Convert `f32` to IEEE 754 binary16 (`f16`) bit representation
+/// using round-to-nearest, ties-to-even (including subnormals and overflow).
 #[must_use]
 pub fn f32_to_f16_bits(val: f32) -> u16 {
     let bits = val.to_bits();
@@ -111,20 +112,25 @@ pub fn f32_to_f16_bits(val: f32) -> u16 {
     }
 
     let unbiased = exp - 127;
-    if unbiased > 15 {
-        // Overflow to Inf
-        return sign | 0x7C00;
-    }
-    if unbiased < -24 {
-        // Underflow to signed zero
-        return sign;
+    if !(-25..=15).contains(&unbiased) {
+        // Overflow to Inf or underflow below half the smallest subnormal.
+        return if unbiased > 15 { sign | 0x7C00 } else { sign };
     }
     if unbiased < -14 {
-        // Subnormal f16
-        let full_mant = mant | 0x0080_0000;
-        let shift = (-14 - unbiased + 13) as u32;
-        let sub = (full_mant >> shift) as u16;
-        return sign | sub;
+        // Subnormal f16 (including the tie at 2^-25): scale to units of 2^-24
+        // and round to nearest-even, carrying into the smallest normal if needed.
+        let full_mant = (1u32 << 23) | mant;
+        let shift = (-1 - unbiased) as u32;
+        let q = full_mant >> shift;
+        let rem = full_mant & ((1u32 << shift) - 1);
+        let half = 1u32 << (shift - 1);
+        let round_up = rem > half || (rem == half && (q & 1) != 0);
+        let result = q + u32::from(round_up);
+        if result >= 0x0400 {
+            // Rounded up to the minimum normal 2^-14.
+            return sign | 0x0400;
+        }
+        return sign | (result as u16);
     }
 
     let h_exp = ((unbiased + 15) as u16) << 10;
@@ -186,5 +192,24 @@ mod tests {
         assert_eq!(f32_to_f16_bits(1.0), 0x3C00);
         assert!(f16_bits_to_f32(f32_to_f16_bits(f32::INFINITY)).is_infinite());
         assert!(f16_bits_to_f32(f32_to_f16_bits(f32::NAN)).is_nan());
+    }
+
+    #[test]
+    fn f16_subnormal_and_overflow_round_to_nearest_even() {
+        let unit = 2f32.powi(-24);
+        // Exact tie at 2^-25 rounds to zero (even).
+        assert_eq!(f32_to_f16_bits(0.5 * unit), 0x0000);
+        // Just above the tie rounds up to the smallest subnormal.
+        assert_eq!(f32_to_f16_bits(0.500_001 * unit), 0x0001);
+        // 1.5 units rounds to 2 units (even).
+        assert_eq!(f32_to_f16_bits(1.5 * unit), 0x0002);
+        // 1.4 units rounds to 1 unit.
+        assert_eq!(f32_to_f16_bits(1.4 * unit), 0x0001);
+        // Largest subnormal + half step carries into the smallest normal.
+        let carry = 1023.5 * unit;
+        assert_eq!(f32_to_f16_bits(carry), 0x0400);
+        // Large value overflows to infinity and non-finite values behave.
+        assert_eq!(f32_to_f16_bits(65536.0), 0x7C00);
+        assert_eq!(f32_to_f16_bits(-0.0), 0x8000);
     }
 }

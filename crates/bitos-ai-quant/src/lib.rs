@@ -3,6 +3,7 @@
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
 pub mod error;
+pub mod mapped;
 #[cfg(feature = "q4")]
 pub mod q4_0;
 #[cfg(feature = "q4")]
@@ -13,11 +14,11 @@ pub mod q8_0;
 use bitos_ai_core::Tensor;
 
 pub use error::{QuantError, QuantResult};
+pub use mapped::{BlockStorage, MappedBlock, MappedBlocks, SharedWeightBytes};
 #[cfg(feature = "q4")]
 pub use q4_0::{BlockQ4_0, Q4_0_BLOCK_SIZE, Q4_0Tensor};
 #[cfg(feature = "q4")]
 pub use q4_k::Q4_K_BLOCK_SIZE as Q4K_BLOCK_SIZE;
-#[cfg(feature = "q4")]
 #[cfg(feature = "q4")]
 pub use q4_k::{BlockQ4K, Q4_K_BLOCK_SIZE, Q4KTensor};
 #[cfg(feature = "q8")]

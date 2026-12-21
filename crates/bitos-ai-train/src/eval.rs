@@ -228,6 +228,7 @@ impl EvalSuite {
     /// Run this evaluation suite against `model` using `encode` to tokenize text prompts.
     ///
     /// Optionally also computes validation perplexity when `val_tokens` is provided.
+    #[allow(clippy::too_many_lines)]
     pub fn run<F>(
         &self,
         model_id: impl Into<String>,
@@ -243,11 +244,17 @@ impl EvalSuite {
 
         let perplexity = if let Some((tokens, seq_len)) = val_tokens {
             let (val_loss, ppl) = evaluate_perplexity(model, tokens, seq_len)?;
-            total_tokens += tokens.len();
+            let windows = if tokens.len() > seq_len {
+                (tokens.len() - seq_len).div_ceil(seq_len)
+            } else {
+                0
+            };
+            let evaluated = windows * seq_len;
+            total_tokens += evaluated;
             Some(PerplexityMetrics {
                 val_loss,
                 perplexity: ppl,
-                tokens_evaluated: tokens.len(),
+                tokens_evaluated: evaluated,
             })
         } else {
             None
@@ -267,30 +274,62 @@ impl EvalSuite {
             }
 
             let prompt_ids = encode(&task.prompt)?;
-            let mut best_idx = 0usize;
+            if prompt_ids.is_empty() {
+                return Err(TrainError::InvalidConfig(format!(
+                    "eval task `{}` prompt encoded to zero tokens",
+                    task.id
+                )));
+            }
+            if max_seq < 2 {
+                return Err(TrainError::InvalidConfig(format!(
+                    "model max_seq_len ({max_seq}) is too small to evaluate multiple-choice tasks"
+                )));
+            }
+            let mut best_idx = None;
             let mut best_score = f64::NEG_INFINITY;
-            let mut correct_logprob = 0.0f64;
+            let mut correct_logprob = None;
 
             for (idx, choice) in task.choices.iter().enumerate() {
                 let choice_ids = encode(choice)?;
                 if choice_ids.is_empty() {
-                    continue;
+                    return Err(TrainError::InvalidConfig(format!(
+                        "eval task `{}` choice {idx} encoded to zero tokens",
+                        task.id
+                    )));
                 }
                 let (p_slice, c_slice) =
                     truncate_pair_to_context(&prompt_ids, &choice_ids, max_seq);
+                if p_slice.is_empty() || c_slice.is_empty() {
+                    return Err(TrainError::InvalidConfig(format!(
+                        "eval task `{}` choice {idx} leaves no prompt/choice tokens within context",
+                        task.id
+                    )));
+                }
                 let lp = response_logprob(model, p_slice, c_slice)?;
-                let avg_lp = f64::from(lp.data().sum_all()?) / (c_slice.len().max(1) as f64);
+                let avg_lp = f64::from(lp.data().sum_all()?) / (c_slice.len() as f64);
                 total_tokens += p_slice.len() + c_slice.len();
 
                 if idx == task.correct_index {
-                    correct_logprob = avg_lp;
+                    correct_logprob = Some(avg_lp);
                 }
                 if avg_lp > best_score {
                     best_score = avg_lp;
-                    best_idx = idx;
+                    best_idx = Some(idx);
                 }
             }
 
+            let Some(best_idx) = best_idx else {
+                return Err(TrainError::InvalidConfig(format!(
+                    "eval task `{}` had no usable choices",
+                    task.id
+                )));
+            };
+            let correct_logprob = correct_logprob.ok_or_else(|| {
+                TrainError::InvalidConfig(format!(
+                    "eval task `{}` correct choice was not evaluated",
+                    task.id
+                ))
+            })?;
             let is_correct = usize::from(best_idx == task.correct_index);
             total_tasks += 1;
             total_correct += is_correct;
@@ -345,7 +384,7 @@ fn truncate_pair_to_context<'a>(
     } else {
         choice
     };
-    let max_prompt = max_seq.saturating_sub(c.len());
+    let max_prompt = max_seq.saturating_sub(c.len()).max(1);
     let p = if prompt.len() > max_prompt {
         &prompt[prompt.len() - max_prompt..]
     } else {

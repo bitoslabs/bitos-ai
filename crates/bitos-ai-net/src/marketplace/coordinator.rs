@@ -6,6 +6,7 @@ use crate::error::{NetError, NetResult};
 use crate::marketplace::escrow::EscrowLedger;
 use crate::marketplace::registry::WorkerRegistry;
 use crate::marketplace::scheduler::{JobAssignment, MarketplaceScheduler, SchedulingWeights};
+use crate::marketplace::swarm::SwarmJob;
 use crate::marketplace::types::{
     EscrowEntry, MarketplaceJobRequest, PaymentRail, SettlementRecord, WorkerProfile, WorkerStatus,
 };
@@ -35,6 +36,7 @@ pub struct MarketplaceCoordinator {
     escrow: EscrowLedger,
     active_jobs: HashMap<String, ActiveJob>,
     settlement_history: Vec<SettlementRecord>,
+    pub(crate) swarm_jobs: HashMap<String, SwarmJob>,
 }
 
 impl MarketplaceCoordinator {
@@ -47,6 +49,7 @@ impl MarketplaceCoordinator {
             escrow: EscrowLedger::new(),
             active_jobs: HashMap::new(),
             settlement_history: Vec::new(),
+            swarm_jobs: HashMap::new(),
         })
     }
 
@@ -59,6 +62,7 @@ impl MarketplaceCoordinator {
             escrow: EscrowLedger::new(),
             active_jobs: HashMap::new(),
             settlement_history: Vec::new(),
+            swarm_jobs: HashMap::new(),
         }
     }
 
@@ -339,7 +343,8 @@ impl MarketplaceCoordinator {
 mod tests {
     use super::*;
     use crate::marketplace::types::{
-        EscrowState, JobRequirements, PaymentRail, TokenEstimate, WorkerStatus,
+        EscrowState, JobRequirements, PaymentRail, SERVICE_LLM_INFERENCE, ServiceMode,
+        ServicePricing, TokenEstimate, WorkerStatus,
     };
 
     fn worker(
@@ -362,6 +367,10 @@ mod tests {
             status: WorkerStatus::Available,
             updated_at_ms: 0,
             reliability_bps,
+            service_types: vec![SERVICE_LLM_INFERENCE.to_owned()],
+            mode: ServiceMode::Paid,
+            pricing: ServicePricing::per_1k_tokens(price_msats_per_1k_tokens),
+            hardware_class: "cpu-x86".to_owned(),
         }
     }
 

@@ -192,6 +192,16 @@ fn compute_inv_freqs(
                     "YaRN requires factor >= 1.0 and original_max_seq_len > 0, got factor={factor}, orig={original_max_seq_len}"
                 )));
             }
+            if !beta_fast.is_finite()
+                || !beta_slow.is_finite()
+                || beta_fast <= 0.0
+                || beta_slow <= 0.0
+                || beta_fast <= beta_slow
+            {
+                return Err(ModelError::InvalidConfig(format!(
+                    "YaRN requires finite positive beta_fast > beta_slow, got beta_fast={beta_fast}, beta_slow={beta_slow}"
+                )));
+            }
             let f = f64::from(factor);
             let low = yarn_find_correction_dim(
                 f64::from(beta_fast),
@@ -219,6 +229,11 @@ fn compute_inv_freqs(
                 // High-frequency dims (ramp=0) keep base_freq; low-frequency dims (ramp=1) scale by 1/factor.
                 let blended = (1.0 - ramp) * base_freq + ramp * interp_freq;
                 freqs.push(blended);
+            }
+            if freqs.iter().any(|freq| !freq.is_finite() || *freq <= 0.0) {
+                return Err(ModelError::InvalidConfig(
+                    "YaRN produced non-finite or non-positive inverse frequencies".into(),
+                ));
             }
             let mscale = if f > 1.0 { 0.1 * f.ln() + 1.0 } else { 1.0 };
             Ok((freqs, mscale))

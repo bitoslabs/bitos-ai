@@ -175,6 +175,27 @@ pub fn cleanup_stale_runtime_states(paths: &StorePaths) -> StoreResult<Vec<PathB
     Ok(removed)
 }
 
+/// Returns `true` when `name` is a reserved temporary-file name (`*.part`,
+/// `*.tmp`, `*.part.<pid>`, `*.tmp.<pid>`).
+pub(crate) fn is_reserved_temp_name(name: &str) -> bool {
+    if let Some(ext) = std::path::Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        && (ext.eq_ignore_ascii_case("part") || ext.eq_ignore_ascii_case("tmp"))
+    {
+        return name.len() > 5;
+    }
+    for marker in [".part.", ".tmp."] {
+        if let Some((_, suffix)) = name.rsplit_once(marker)
+            && !suffix.is_empty()
+            && suffix.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
 /// List temporary `.part`/`.tmp` files inside store data dirs without deleting them.
 pub fn find_stale_temp_files(paths: &StorePaths) -> StoreResult<Vec<PathBuf>> {
     let mut found = Vec::new();
@@ -201,7 +222,8 @@ pub fn find_stale_temp_files(paths: &StorePaths) -> StoreResult<Vec<PathBuf>> {
                     .extension()
                     .and_then(|ext| ext.to_str())
                     .is_some_and(|ext| ext.eq_ignore_ascii_case("tmp"));
-                if lower.contains(".part.") || lower.contains(".tmp.") || tmp_ext {
+                let _ = (lower, tmp_ext);
+                if is_reserved_temp_name(name) {
                     found.push(path);
                 }
             }
@@ -221,10 +243,10 @@ pub fn cleanup_stale_temp_files(paths: &StorePaths) -> StoreResult<Vec<PathBuf>>
     Ok(removed)
 }
 
-/// Returns true when `path` is inside `root` (lexically, after normalizing `.` components).
+/// Returns true when `path` is inside `root` (lexically, after normalizing `.` and `..`).
 #[must_use]
 pub fn is_within(root: &Path, path: &Path) -> bool {
-    path.starts_with(root)
+    crate::store::lexical_normalize(path).starts_with(crate::store::lexical_normalize(root))
 }
 
 #[cfg(test)]

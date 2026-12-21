@@ -37,8 +37,13 @@ mod worker_impl {
 
     use crate::cli::WorkerArgs;
 
+    use std::ops::Range;
+
     #[cfg(feature = "p2p-quic")]
-    use bitos_ai_net::p2p::{P2pTicket, QuicP2pTransport, QuicTransportConfig};
+    use bitos_ai_net::p2p::{
+        ActivationCodec, P2pTicket, PipelineStage, QuicP2pTransport, QuicTransportConfig,
+        serve_pipeline_stage_once,
+    };
 
     #[cfg(feature = "p2p-quic")]
     use crate::pem_io;
@@ -56,7 +61,14 @@ mod worker_impl {
         CapabilityRegistry, RelayPool, WebSocketRelayTransport, keys::to_hex, x25519_pubkey,
     };
 
-    const VALID_ROLES: [&str; 5] = ["auto", "inference", "trainer", "draft", "coordinator"];
+    const VALID_ROLES: [&str; 6] = [
+        "auto",
+        "inference",
+        "trainer",
+        "draft",
+        "coordinator",
+        "bridge",
+    ];
     const DEFAULT_CPU_PERCENT: u8 = 10;
     const DEFAULT_USED_RAM_MB: u64 = 512;
     const DEFAULT_USED_VRAM_MB: u64 = 0;
@@ -94,9 +106,45 @@ mod worker_impl {
         if trimmed.eq_ignore_ascii_case("auto") {
             return Ok(None);
         }
+        if trimmed.contains("..") {
+            // Range syntax is valid for pipeline stages; report the total count of layers.
+            let range = parse_layer_range(raw)?;
+            return Ok(range.map(|range| range.end - range.start));
+        }
         match trimmed.parse::<usize>() {
             Ok(layers) if layers > 0 => Ok(Some(layers)),
-            _ => bail!("invalid worker layers `{raw}`; expected `auto` or a positive integer"),
+            _ => bail!(
+                "invalid worker layers `{raw}`; expected `auto`, a positive integer, or `start..end`"
+            ),
+        }
+    }
+
+    /// Parse a pipeline layer assignment: `auto`, a count `N` (`0..N`), or `start..end`.
+    fn parse_layer_range(raw: &str) -> Result<Option<Range<usize>>> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("auto") {
+            return Ok(None);
+        }
+        if let Some((start, end)) = trimmed.split_once("..") {
+            let parse_part = |part: &str, label: &str| -> Result<usize> {
+                part.trim().parse::<usize>().map_err(|_| {
+                    anyhow::anyhow!(
+                        "invalid worker layers `{raw}`; expected `auto`, a positive integer, or `start..end` with numeric {label}"
+                    )
+                })
+            };
+            let start = parse_part(start, "start")?;
+            let end = parse_part(end, "end")?;
+            if start >= end {
+                bail!("invalid worker layers `{raw}`: start must be less than end");
+            }
+            return Ok(Some(start..end));
+        }
+        match trimmed.parse::<usize>() {
+            Ok(layers) if layers > 0 => Ok(Some(0..layers)),
+            _ => bail!(
+                "invalid worker layers `{raw}`; expected `auto`, a positive integer, or `start..end`"
+            ),
         }
     }
 
@@ -507,6 +555,16 @@ mod worker_impl {
             x25519_pubkey_hex: Some(to_hex(&x25519_pubkey(keys))),
             status: NodeStatus::Offline,
             updated_at: 0,
+            service_types: vec![bitos_ai_net::marketplace::SERVICE_LLM_INFERENCE.to_owned()],
+            mode: bitos_ai_net::marketplace::ServiceMode::Free,
+            pricing: bitos_ai_net::marketplace::ServicePricing::free(),
+            hardware_class: if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+                "apple-m1".to_owned()
+            } else if cfg!(target_arch = "aarch64") {
+                "rpi5-8gb".to_owned()
+            } else {
+                "cpu-x86".to_owned()
+            },
         }
     }
 
@@ -761,6 +819,210 @@ mod worker_impl {
         );
     }
 
+    /// Serve remote pipeline stage RPCs over the bound QUIC transport until cancelled or
+    /// `max_cycles` successful requests have been served.
+    #[cfg(feature = "p2p-quic")]
+    fn serve_pipeline_loop(
+        transport: &QuicP2pTransport,
+        local_id: &str,
+        stage: &PipelineStage,
+        max_requests: Option<usize>,
+    ) {
+        let mut served = 0usize;
+        loop {
+            if max_requests.is_some_and(|limit| served >= limit) {
+                break;
+            }
+            match serve_pipeline_stage_once(transport, local_id, stage, ActivationCodec::F32) {
+                Ok(()) => {
+                    served += 1;
+                    println!(
+                        "Pipeline stage request served: layers={}..{} count={served}",
+                        stage.layer_range.start, stage.layer_range.end
+                    );
+                }
+                Err(err) => {
+                    tracing::debug!(error = %err, "pipeline stage request failed; continuing");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+        }
+    }
+
+    /// Validate an IoT bridge transport label and endpoint requirement.
+    fn validate_bridge_transport(transport: &str, endpoint: Option<&str>) -> Result<String> {
+        let normalized = transport.trim().to_ascii_lowercase();
+        match normalized.as_str() {
+            "simulated" => Ok(normalized),
+            "serial" | "mqtt" | "http" => {
+                if endpoint.is_none_or(|value| value.trim().is_empty()) {
+                    bail!(
+                        "IoT bridge transport `{normalized}` requires --bridge-endpoint (device path / broker URL / HTTP URL)"
+                    );
+                }
+                Ok(normalized)
+            }
+            other => bail!(
+                "invalid --bridge-transport `{other}`; expected simulated | serial | mqtt | http"
+            ),
+        }
+    }
+
+    /// Resolve the bridge device descriptor from CLI flags.
+    fn bridge_device_from_args(
+        args: &WorkerArgs,
+    ) -> Result<bitos_ai_net::marketplace::IotBridgeDevice> {
+        let mode = bitos_ai_net::marketplace::ServiceMode::parse(&args.bridge_mode)
+            .map_err(anyhow::Error::from)
+            .with_context(|| format!("invalid --bridge-mode `{}`", args.bridge_mode))?;
+        let device = bitos_ai_net::marketplace::IotBridgeDevice::esp32_simulated(
+            args.bridge_device_id.trim(),
+            args.bridge_metric.trim(),
+            args.bridge_unit.trim(),
+            mode,
+            args.bridge_price_msats,
+        );
+        device
+            .validate()
+            .map_err(anyhow::Error::from)
+            .context("invalid IoT bridge device configuration")?;
+        Ok(device)
+    }
+
+    /// Lightweight IoT gateway bridge mode (`--role bridge`).
+    ///
+    /// Advertises a `kind: 31990` `service: iot-sensor` capability when relays are
+    /// configured, and runs a deterministic simulated ESP32 sensor read for
+    /// self-test/demo cycles.
+    #[cfg(feature = "nostr")]
+    fn run_iot_bridge_mode(
+        args: &WorkerArgs,
+        keys: &NostrKeypair,
+        relays: Option<&[String]>,
+        reconnect_policy: &ReconnectPolicy,
+    ) -> Result<()> {
+        use bitos_ai_net::marketplace::{IotBridge, MockPaymentAdapter, SimulatedEsp32Sensor};
+
+        let transport =
+            validate_bridge_transport(&args.bridge_transport, args.bridge_endpoint.as_deref())?;
+        let device = bridge_device_from_args(args)?;
+        let mut bridge = IotBridge::new(
+            Box::new(SimulatedEsp32Sensor::new(
+                device.device_id.clone(),
+                device.metric.clone(),
+                device.unit.clone(),
+            )),
+            MockPaymentAdapter::new(42),
+        );
+        bridge
+            .register_device(device.clone())
+            .map_err(anyhow::Error::from)
+            .context("failed to register IoT bridge device")?;
+        let profile = bridge
+            .worker_profile(&device.device_id, &keys.pubkey_hex())
+            .map_err(anyhow::Error::from)
+            .context("failed to build IoT bridge worker profile")?;
+        println!("BitOS Intelligence IoT Bridge");
+        println!("  role: bridge");
+        println!("  device_id: {}", device.device_id);
+        println!("  service: {}", device.service);
+        println!("  hardware_class: {}", device.hardware_class);
+        println!("  mode: {}", device.mode.as_str());
+        println!(
+            "  pricing: {} msats ({})",
+            device.pricing.amount_msats,
+            device.pricing.unit.as_str()
+        );
+        println!("  metric: {} ({})", device.metric, device.unit);
+        println!("  transport: {transport}");
+        println!(
+            "  endpoint: {}",
+            args.bridge_endpoint.as_deref().unwrap_or("simulated")
+        );
+        println!("  node_pubkey: {}", keys.pubkey_hex());
+        let profile_json = serde_json::to_string(&profile)
+            .context("failed to serialize IoT bridge worker profile")?;
+        println!("  worker_profile: {profile_json}");
+
+        if let Some(relay_urls) = relays {
+            let ws = WebSocketRelayTransport::new(relay_urls.to_vec())
+                .context("failed to initialize Nostr WebSocket relay transport")?
+                .with_reconnect_policy(*reconnect_policy);
+            let pool = RelayPool::new(relay_urls.to_vec(), ws)
+                .context("failed to initialize Nostr relay pool")?;
+            let advertisement = bridge
+                .advertise_event(keys, &device.device_id)
+                .context("failed to build IoT bridge capability advertisement")?;
+            pool.publish(advertisement.clone())
+                .context("failed to publish IoT bridge capability advertisement")?;
+            println!(
+                "  advertised: kind={} event_id={} service={}",
+                advertisement.kind, advertisement.id, device.service
+            );
+        }
+
+        if args.max_cycles == Some(1) {
+            let response = bridge
+                .handle_request(
+                    Some(&device.device_id),
+                    Some(&device.metric),
+                    "bridge-selftest",
+                    args.bridge_price_msats,
+                )
+                .map_err(anyhow::Error::from)
+                .context("IoT bridge self-test sensor read failed")?;
+            println!("  selftest: {}", response.output_text);
+            if let Some(invoice) = response.invoice {
+                println!("  selftest_invoice: {}", invoice.invoice);
+            }
+        }
+        Ok(())
+    }
+
+    /// Non-Nostr fallback bridge mode (still validates flags and performs a simulated read).
+    #[cfg(not(feature = "nostr"))]
+    fn run_iot_bridge_mode(
+        args: &WorkerArgs,
+        keys: &NostrKeypair,
+        _relays: Option<&[String]>,
+        _reconnect_policy: &ReconnectPolicy,
+    ) -> Result<()> {
+        use bitos_ai_net::marketplace::{IotBridge, MockPaymentAdapter, SimulatedEsp32Sensor};
+        let transport =
+            validate_bridge_transport(&args.bridge_transport, args.bridge_endpoint.as_deref())?;
+        let device = bridge_device_from_args(args)?;
+        let mut bridge = IotBridge::new(
+            Box::new(SimulatedEsp32Sensor::new(
+                device.device_id.clone(),
+                device.metric.clone(),
+                device.unit.clone(),
+            )),
+            MockPaymentAdapter::new(42),
+        );
+        bridge
+            .register_device(device.clone())
+            .map_err(anyhow::Error::from)?;
+        println!("BitOS Intelligence IoT Bridge");
+        println!("  role: bridge");
+        println!("  device_id: {}", device.device_id);
+        println!("  service: {}", device.service);
+        println!("  mode: {}", device.mode.as_str());
+        println!("  transport: {transport}");
+        println!("  node_pubkey: {}", keys.pubkey_hex());
+        if args.max_cycles == Some(1) {
+            let response = bridge
+                .handle_request(
+                    Some(&device.device_id),
+                    Some(&device.metric),
+                    "bridge-selftest",
+                    args.bridge_price_msats,
+                )
+                .map_err(anyhow::Error::from)?;
+            println!("  selftest: {}", response.output_text);
+        }
+        Ok(())
+    }
+
     /// Run the volunteer worker runtime loop.
     #[allow(clippy::too_many_lines)]
     pub fn run_worker(args: &WorkerArgs) -> Result<()> {
@@ -771,15 +1033,31 @@ mod worker_impl {
         let guard_cfg = build_guard_config(args)?;
         let relays = parse_optional_relays(args.relays.as_deref())?;
         let keys = resolve_worker_keys()?;
-        let node_id = keys.pubkey_hex();
+        let node_id = match args.node_id.as_deref().map(str::trim) {
+            Some("") => bail!("--node-id must not be empty"),
+            Some(value) => value.to_owned(),
+            None => keys.pubkey_hex(),
+        };
         let npub = keys.npub().context("failed to encode worker npub")?;
+
+        if role == "bridge" {
+            return run_iot_bridge_mode(args, &keys, relays.as_deref(), &reconnect_policy);
+        }
 
         // Keep the QUIC transport binding alive for the full worker loop so the
         // endpoint continues accepting and serving P2P streams until shutdown.
         #[cfg(feature = "p2p-quic")]
         let p2p_binding = build_p2p_transport(args, &node_id)?;
         #[cfg(feature = "p2p-quic")]
-        let p2p_ticket = p2p_binding.as_ref().map(|(_, ticket)| ticket.clone());
+        let layer_range = if role == "inference" {
+            parse_layer_range(&args.layers)?
+        } else {
+            None
+        };
+        #[cfg(feature = "p2p-quic")]
+        let p2p_ticket = p2p_binding
+            .as_ref()
+            .map(|(_, ticket)| crate::cluster::ticket_with_layers(ticket, layer_range.as_ref()));
 
         #[cfg(not(feature = "p2p-quic"))]
         let _p2p_binding = build_p2p_transport(args, &node_id)?;
@@ -831,6 +1109,76 @@ mod worker_impl {
         match p2p_ticket.as_deref() {
             Some(ticket) => println!("  p2p_quic: enabled (ticket: {ticket})"),
             None => println!("  p2p_quic: disabled"),
+        }
+
+        #[cfg(feature = "p2p-quic")]
+        if let Some(range) = layer_range.clone() {
+            let Some((transport, _ticket)) = p2p_binding.as_ref() else {
+                bail!(
+                    "`worker --role inference --layers {}..{}` requires `--p2p-quic` with `--p2p-cert`/`--p2p-key`",
+                    range.start,
+                    range.end
+                );
+            };
+            let loaded = crate::model_io::load_local_model(
+                args.model.as_deref(),
+                args.tokenizer.as_deref(),
+                "bitos-nano-worker",
+            )
+            .context("failed to load model for pipeline inference stage")?;
+            let dense = loaded
+                .dequantize_f32()
+                .context("failed to load dense weights for pipeline stage")?;
+            let total_layers = dense.config().n_layers;
+            let is_first = range.start == 0;
+            let is_last = range.end == total_layers;
+            let stage = PipelineStage::from_model(
+                node_id.clone(),
+                &dense,
+                range.clone(),
+                is_first,
+                is_last,
+            )
+            .map_err(anyhow::Error::from)
+            .with_context(|| {
+                format!(
+                    "failed to build pipeline stage for layers {}..{} of {total_layers}",
+                    range.start, range.end
+                )
+            })?;
+            println!(
+                "Pipeline stage ready: layers={}..{} demo_model={} node={}",
+                range.start, range.end, loaded.model_name, node_id
+            );
+            serve_pipeline_loop(transport, &node_id, &stage, args.max_cycles);
+            return Ok(());
+        }
+
+        #[cfg(feature = "p2p-quic")]
+        if role == "trainer" && !args.peers.is_empty() {
+            let Some((transport, _ticket)) = p2p_binding.as_ref() else {
+                bail!(
+                    "`worker --role trainer` with `--peers` requires `--p2p-quic` with `--p2p-cert`/`--p2p-key`"
+                );
+            };
+            for raw in &args.peers {
+                let trimmed = raw.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let ticket = P2pTicket::decode(trimmed).with_context(|| {
+                    format!(
+                        "invalid --peers ticket `{trimmed}`: expected `bitos-p2p://<node_id>?direct=<addr>&relay=`"
+                    )
+                })?;
+                if ticket.node_id != node_id {
+                    transport
+                        .register_ticket(&ticket)
+                        .with_context(|| format!("failed to register peer `{}`", ticket.node_id))?;
+                }
+            }
+            crate::cmd_train::run_worker_trainer(args, transport, &node_id)?;
+            return Ok(());
         }
 
         #[cfg(feature = "nostr")]
@@ -905,6 +1253,16 @@ mod worker_impl {
             WorkerArgs {
                 role: "inference".to_owned(),
                 layers: "auto".to_owned(),
+                model: None,
+                tokenizer: None,
+                node_id: None,
+                train_data: None,
+                peers: Vec::new(),
+                sync_every: None,
+                shard_index: 0,
+                num_shards: 1,
+                train_rounds: 1,
+                train_output: None,
                 cluster_npub: None,
                 lan_mdns: true,
                 idle_only: true,
@@ -924,6 +1282,13 @@ mod worker_impl {
                 p2p_bootstrap: Vec::new(),
                 reconnect_initial_ms: None,
                 reconnect_max_ms: None,
+                bridge_device_id: "esp32-01".to_owned(),
+                bridge_metric: "temperature".to_owned(),
+                bridge_unit: "celsius".to_owned(),
+                bridge_mode: "free".to_owned(),
+                bridge_price_msats: 0,
+                bridge_transport: "simulated".to_owned(),
+                bridge_endpoint: None,
             }
         }
 
@@ -977,6 +1342,10 @@ mod worker_impl {
 
             assert_eq!(parse_layers("auto").unwrap(), None);
             assert_eq!(parse_layers(" 4 ").unwrap(), Some(4));
+            assert_eq!(parse_layer_range(" 4 ").unwrap(), Some(0..4));
+            assert_eq!(parse_layer_range("2..4").unwrap(), Some(2..4));
+            assert!(parse_layer_range("4..2").is_err());
+            assert!(parse_layer_range("a..4").is_err());
             assert!(parse_layers("0").is_err());
             assert!(parse_layers("-1").is_err());
             assert!(parse_layers("many").is_err());
@@ -1617,6 +1986,28 @@ mod worker_impl {
             assert!(rendered.contains("reconnect max delay must be >= initial delay"));
             assert!(rendered.contains("--reconnect-initial-ms=100"));
             assert!(rendered.contains("--reconnect-max-ms=50"));
+        }
+
+        #[test]
+        fn bridge_role_is_valid_and_builds_iot_device() {
+            assert_eq!(resolve_role("bridge").unwrap(), "bridge");
+            let mut args = base_args();
+            args.role = "bridge".to_owned();
+            args.bridge_mode = "paid".to_owned();
+            args.bridge_price_msats = 45;
+            args.bridge_transport = "http".to_owned();
+            assert!(validate_bridge_transport("http", None).is_err());
+            args.bridge_endpoint = Some("http://127.0.0.1:8081/sensor".to_owned());
+            assert_eq!(
+                validate_bridge_transport(&args.bridge_transport, args.bridge_endpoint.as_deref())
+                    .unwrap(),
+                "http"
+            );
+            let device = bridge_device_from_args(&args).unwrap();
+            assert_eq!(device.service, "iot-sensor");
+            assert_eq!(device.hardware_class, "esp32");
+            assert_eq!(device.pricing.amount_msats, 45);
+            assert_eq!(device.mode.as_str(), "paid");
         }
     }
 }

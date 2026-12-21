@@ -38,3 +38,50 @@ pub async fn chat_ui_handler() -> Response {
     );
     response
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_ui_exposes_node_worker_and_metrics_panels_offline() {
+        for marker in [
+            "Node & Worker",
+            "Metrics snapshot (/metrics)",
+            "nodeNpub",
+            "nodeLoadedModels",
+            "nodeWorkerState",
+            "nodeRelays",
+            "nodeMetricRequests",
+            "nodeMetricActive",
+            "nodeMetricModels",
+            "nodeMetricTokens",
+            "/v1/node/status",
+            "/metrics",
+            "/health/ready",
+            "fetchNodeStatus",
+            "fetchMetricsSnapshot",
+        ] {
+            assert!(
+                CHAT_UI_HTML.contains(marker),
+                "embedded UI missing `{marker}`"
+            );
+        }
+    }
+
+    #[test]
+    fn embedded_ui_has_no_external_assets_and_keeps_strict_csp() {
+        let html = CHAT_UI_HTML.to_ascii_lowercase();
+        assert!(!html.contains("<script src"), "external script tag found");
+        assert!(
+            !html.contains("<link "),
+            "external stylesheet/link tag found"
+        );
+        assert!(!html.contains("cdn."), "CDN reference found");
+        assert!(!html.contains("fetch(\"http://"));
+        assert!(!html.contains("fetch('http://"));
+        assert!(CHAT_UI_CSP.contains("default-src 'none'"));
+        assert!(CHAT_UI_CSP.contains("connect-src 'self'"));
+        assert!(CHAT_UI_CSP.contains("script-src 'unsafe-inline'"));
+    }
+}

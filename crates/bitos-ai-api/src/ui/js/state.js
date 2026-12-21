@@ -109,6 +109,10 @@
     const streamingMessageId = van.state(null);
     const streamingContent = van.state("");
     const apiKeyConfigured = van.state(false);
+    const nodeStatus = van.state(null);
+    const nodeStatusError = van.state("");
+    const metrics = van.state(null);
+    const metricsError = van.state("");
 
     van.derive(() => {
       persist({
@@ -290,6 +294,20 @@
       apiKeyConfigured.val = !!hasKey;
     }
 
+    function setNodeStatus(status) {
+      nodeStatus.val = status || null;
+      nodeStatusError.val = "";
+    }
+
+    function setNodeStatusError(message) {
+      nodeStatusError.val = message || "";
+    }
+
+    function setMetrics(snapshot) {
+      metrics.val = snapshot || null;
+      metricsError.val = snapshot && !snapshot.available ? snapshot.error || "unavailable" : "";
+    }
+
     return {
       chats,
       activeId,
@@ -307,6 +325,10 @@
       streamingMessageId,
       streamingContent,
       apiKeyConfigured,
+      nodeStatus,
+      nodeStatusError,
+      metrics,
+      metricsError,
       findChat,
       getActiveChat,
       createChat,
@@ -333,7 +355,10 @@
       clearStreaming,
       setBusy,
       setTheme,
-      setApiKeyConfigured
+      setApiKeyConfigured,
+      setNodeStatus,
+      setNodeStatusError,
+      setMetrics
     };
   }
 

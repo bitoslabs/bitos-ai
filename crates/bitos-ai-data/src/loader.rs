@@ -79,6 +79,9 @@ pub struct DataLoader<'a> {
     /// Starting token offsets for each packed window assigned to this `(split, rank)`.
     window_starts: Vec<usize>,
     cursor: usize,
+    shuffle: bool,
+    seed: u64,
+    epoch: u64,
 }
 
 impl<'a> DataLoader<'a> {
@@ -119,18 +122,21 @@ impl<'a> DataLoader<'a> {
             });
         }
         let total_windows = (shard.len() - 1) / stride;
-        let val_count = ((total_windows as f32) * config.val_ratio).round() as usize;
-        let train_count = total_windows.saturating_sub(val_count);
+        let val_count = ((total_windows as f32) * config.val_ratio)
+            .round()
+            .clamp(0.0, total_windows as f32) as usize;
 
-        let range = match split {
-            DatasetSplit::Train => 0..train_count,
-            DatasetSplit::Val => train_count..total_windows,
-        };
-
-        let mut all_starts: Vec<usize> = range.map(|w| w * stride).collect();
+        // Build/shuffle all windows first so the validation split is held out randomly
+        // rather than always being the final contiguous token windows.
+        let mut all_starts: Vec<usize> = (0..total_windows).map(|w| w * stride).collect();
         if config.shuffle {
             deterministic_shuffle(&mut all_starts, config.seed);
         }
+        let selected = match split {
+            DatasetSplit::Train => &all_starts[val_count..],
+            DatasetSplit::Val => &all_starts[..val_count],
+        };
+        let all_starts = selected.to_vec();
 
         // Distributed shard-offset partitioning: each rank gets a disjoint slice of windows.
         let window_starts: Vec<usize> = all_starts
@@ -145,6 +151,9 @@ impl<'a> DataLoader<'a> {
             batch_size: config.batch_size,
             window_starts,
             cursor: 0,
+            shuffle: config.shuffle,
+            seed: config.seed,
+            epoch: 0,
         })
     }
 
@@ -160,9 +169,19 @@ impl<'a> DataLoader<'a> {
         self.window_starts.len() / self.batch_size
     }
 
-    /// Reset iterator cursor to the beginning of the epoch.
+    /// Reset iterator cursor to the beginning of the next epoch.
+    ///
+    /// With shuffling enabled, each epoch uses a deterministic derived seed so repeated
+    /// epochs visit all assigned windows in a fresh order.
     pub fn reset(&mut self) {
         self.cursor = 0;
+        self.epoch = self.epoch.wrapping_add(1);
+        if self.shuffle {
+            let epoch_seed = self
+                .seed
+                .wrapping_add(self.epoch.wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            deterministic_shuffle(&mut self.window_starts, epoch_seed);
+        }
     }
 
     /// Yield the next packed `[B, T]` batch, or `None` when fewer than `batch_size` windows remain.

@@ -8,15 +8,23 @@ pub mod blossom;
 pub mod dto;
 pub mod error;
 #[cfg(feature = "http")]
+pub mod events;
+#[cfg(feature = "http")]
 pub(crate) mod http_middleware;
 #[cfg(feature = "http")]
 pub mod marketplace;
 #[cfg(feature = "http")]
 pub mod metrics;
 #[cfg(feature = "http")]
+pub mod node;
+#[cfg(feature = "http")]
+pub mod payments;
+#[cfg(feature = "http")]
 pub mod readiness;
 #[cfg(feature = "http")]
 pub mod routes;
+#[cfg(feature = "http")]
+pub mod runtime;
 #[cfg(feature = "http")]
 pub mod security;
 pub mod service;
@@ -31,6 +39,11 @@ pub mod ws;
 pub use blossom::{BlossomServerConfig, BlossomStore, serve_blossom};
 pub use error::{ApiError, ApiResult};
 #[cfg(feature = "http")]
+pub use events::{
+    EventBus, MARKETPLACE_EVENT_CAPACITY, MARKETPLACE_SSE_KEEPALIVE_SECS, MarketplaceEvent,
+    relay_status_event,
+};
+#[cfg(feature = "http")]
 pub use http_middleware::REQUEST_ID_HEADER;
 #[cfg(feature = "http")]
 pub use marketplace::{
@@ -40,6 +53,15 @@ pub use marketplace::{
 #[cfg(feature = "http")]
 pub use metrics::{ActiveRequestGuard, Metrics};
 #[cfg(feature = "http")]
+pub use node::{
+    DASHBOARD_DEV_ORIGIN, HardwareSummary, LruState, NodeLoadedModelStatus, NodeModelsStatus,
+    NodeStatusHandle, NodeStatusResponse, NodeStatusSnapshot, RelayConnectionStatus,
+    RelayStatusItem, RelaysStatus, WorkerGuardConfigSnapshot, WorkerIdleGuardState,
+    WorkerIdleGuardStatus, WorkerRuntimeStatsSnapshot, sanitize_public_npub,
+};
+#[cfg(feature = "http")]
+pub use payments::{PaymentsLedgerResponse, PaymentsLedgerSummary};
+#[cfg(feature = "http")]
 pub use readiness::{Readiness, ReadinessHandle};
 #[cfg(feature = "http")]
 pub use routes::{
@@ -48,7 +70,11 @@ pub use routes::{
     serve_with_security_and_shutdown, shutdown_signal,
 };
 #[cfg(feature = "http")]
-pub use security::{KIND_NIP98_HTTP_AUTH, RateLimiter, SecurityConfig, SecurityState};
+pub use runtime::{LoadedModelStatus, ModelLoader, ModelRuntime, ModelRuntimeStatus};
+#[cfg(feature = "http")]
+pub use security::{
+    ApiScope, KIND_NIP98_HTTP_AUTH, NamedApiKey, RateLimiter, SecurityConfig, SecurityState,
+};
 pub use service::{InferenceService, LocalInferenceService, ServiceChatMessage};
 #[cfg(feature = "http")]
 pub use tls::{

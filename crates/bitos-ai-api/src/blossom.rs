@@ -123,6 +123,7 @@ impl BlossomStore {
     pub fn router(self: Arc<Self>) -> Router {
         let limit = self.max_upload_bytes;
         Router::new()
+            .route("/health", get(health_handler))
             .route("/upload", put(upload_blob_handler))
             .route(
                 "/{sha256}",
@@ -333,6 +334,15 @@ fn blob_response_headers(sha: &str, content_length: u64) -> Result<HeaderMap, Bl
         })?,
     );
     Ok(headers)
+}
+
+/// `GET /health` — lightweight liveness probe for container orchestrators.
+async fn health_handler() -> Json<serde_json::Value> {
+    Json(serde_json::json!({
+        "status": "ok",
+        "service": "bitos-ai-blossom",
+        "version": env!("CARGO_PKG_VERSION"),
+    }))
 }
 
 async fn upload_blob_handler(

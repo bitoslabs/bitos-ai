@@ -37,6 +37,13 @@ impl RmsNorm {
             });
         }
         let last_axis = rank - 1;
+        let dim = x.dims()[last_axis];
+        if self.weight.dims() != [dim] {
+            return Err(CoreError::ShapeMismatch {
+                expected: self.weight.dims().to_vec(),
+                actual: vec![dim],
+            });
+        }
         let ms = x.mul(x)?.mean(last_axis, true)?;
         let inv_rms = ms.add_scalar(self.eps)?.sqrt()?;
         x.div(&inv_rms)?.mul(&self.weight)
@@ -89,6 +96,13 @@ impl LayerNorm {
             });
         }
         let last_axis = rank - 1;
+        let dim = x.dims()[last_axis];
+        if self.weight.dims() != [dim] || self.bias.dims() != [dim] {
+            return Err(CoreError::ShapeMismatch {
+                expected: self.weight.dims().to_vec(),
+                actual: vec![dim],
+            });
+        }
         let mean = x.mean(last_axis, true)?;
         let centered = x.sub(&mean)?;
         let var = centered.mul(&centered)?.mean(last_axis, true)?;

@@ -10,7 +10,7 @@ name = "bitos-ai"
 path = "src/main.rs"
 
 [features]
-default = ["cpu", "q8", "q4", "http", "ws", "nostr", "lan-mdns", "idle-guard"]
+default = ["cpu", "q8", "q4", "http", "ws", "nostr", "p2p-quic", "lan-mdns", "idle-guard"]
 cpu = ["bitos-ai-backend/cpu"]
 simd = ["bitos-ai-backend/simd"]
 metal = ["bitos-ai-backend/metal"]
@@ -32,6 +32,7 @@ parquet = ["bitos-ai-data/parquet"]
 [dependencies]
 anyhow.workspace = true
 clap.workspace = true
+clap_complete.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tokio = { workspace = true, optional = true }
@@ -40,6 +41,8 @@ tracing.workspace = true
 tracing-subscriber.workspace = true
 toml = "0.8"
 toml_edit = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+memmap2.workspace = true
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
 rustls-pemfile = { version = "2", optional = true }
 webpki-roots = "0.26"

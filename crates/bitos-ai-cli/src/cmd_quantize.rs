@@ -5,23 +5,26 @@
 //! keeps unaligned or rank < 2 tensors raw `F32`, and writes a self-contained `.btq` file.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::path::Path;
+use std::sync::Arc;
 
 use anyhow::{Context, Result, anyhow, bail};
-use bitos_ai_core::{Shape, Tensor};
+use bitos_ai_core::{Shape, Tensor, TensorStorage};
 use bitos_ai_model::{MODEL_CONFIG_METADATA_KEY, MmapSafetensors, ModelConfig, infer_model_config};
 use bitos_ai_quant::{
     BlockQ4_0, BlockQ4K, BlockQ8_0, Q4_0Tensor, Q4K_BLOCK_SIZE, Q4KTensor, Q8_0Tensor, QuantFormat,
-    QuantizedTensor,
+    QuantizedTensor, SharedWeightBytes,
 };
+use memmap2::Mmap;
 
 use crate::cli::{QuantMethodArg, QuantizeArgs};
 
 const MAGIC: &[u8; 4] = b"BTQ1";
-const ARTIFACT_VERSION: u32 = 2;
+const ARTIFACT_VERSION: u32 = 3;
 const LEGACY_ARTIFACT_VERSION: u32 = 1;
+const V2_ARTIFACT_VERSION: u32 = 2;
 const KIND_RAW_F32: u8 = 0;
 const KIND_QUANTIZED: u8 = 1;
 
@@ -228,6 +231,14 @@ fn serialize_artifact(
             .try_into()
             .context("tensor payload length exceeds u64::MAX")?;
         push_u64(&mut out, payload_len);
+        // Align each payload start to 8 bytes (v3+) so mapped F32/quantized
+        // blocks can be viewed zero-copy without copying.
+        let pad_len = (8 - ((out.len() + 4) % 8)) % 8;
+        push_u32(
+            &mut out,
+            u32::try_from(pad_len).context("payload padding exceeds u32::MAX")?,
+        );
+        out.resize(out.len() + pad_len, 0);
         out.extend_from_slice(&entry.payload);
     }
 
@@ -263,13 +274,31 @@ fn read_u64(data: &[u8], cursor: &mut usize, what: &str) -> Result<u64> {
 }
 
 /// Parse and validate a `.btq` artifact written by [`run_quantize`].
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn read_artifact(path: &Path) -> Result<QuantArtifact> {
     let data = fs::read(path)
         .with_context(|| format!("failed to read .btq artifact {}", path.display()))?;
     parse_artifact(&data).with_context(|| format!("invalid .btq artifact {}", path.display()))
 }
 
-fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
+struct ParsedEntry {
+    name: String,
+    dims: Vec<usize>,
+    kind: u8,
+    payload_offset: usize,
+    payload_len: usize,
+}
+
+struct ParsedLayout {
+    #[allow(dead_code)]
+    version: u32,
+    format_tag: u8,
+    metadata: BTreeMap<String, String>,
+    entries: Vec<ParsedEntry>,
+}
+
+#[allow(clippy::too_many_lines)]
+fn parse_layout(data: &[u8]) -> Result<ParsedLayout> {
     let mut cursor = 0usize;
 
     let magic = take(data, &mut cursor, 4, "magic")?;
@@ -278,9 +307,12 @@ fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
     }
 
     let version = read_u32(data, &mut cursor, "version")?;
-    if version != LEGACY_ARTIFACT_VERSION && version != ARTIFACT_VERSION {
+    if version != LEGACY_ARTIFACT_VERSION
+        && version != V2_ARTIFACT_VERSION
+        && version != ARTIFACT_VERSION
+    {
         bail!(
-            "unsupported .btq version {version} (supported: {LEGACY_ARTIFACT_VERSION} and {ARTIFACT_VERSION})"
+            "unsupported .btq version {version} (supported: {LEGACY_ARTIFACT_VERSION}, {V2_ARTIFACT_VERSION} and {ARTIFACT_VERSION})"
         );
     }
 
@@ -302,9 +334,13 @@ fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
             .context("invalid .btq metadata JSON (expected a JSON object with string values)")?
     };
 
-    // Each entry needs at least 4 + 4 + 1 + 8 = 17 bytes; guard against absurd counts
-    // before allocating capacity from untrusted input.
-    let min_entry_bytes = 17usize;
+    // Each entry needs at least header + payload length metadata bytes; guard against
+    // absurd counts before allocating capacity from untrusted input.
+    let min_entry_bytes = if version >= ARTIFACT_VERSION {
+        21usize
+    } else {
+        17
+    };
     let remaining = data.len().saturating_sub(cursor);
     if (tensor_count as usize) > remaining / min_entry_bytes {
         bail!(
@@ -312,7 +348,7 @@ fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
         );
     }
 
-    let mut tensors = Vec::with_capacity(tensor_count as usize);
+    let mut entries = Vec::with_capacity(tensor_count as usize);
     for index in 0..tensor_count {
         let name_len = read_u32(data, &mut cursor, "tensor name length")? as usize;
         let name_bytes = take(data, &mut cursor, name_len, "tensor name")?;
@@ -343,13 +379,28 @@ fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
         let payload_len = usize::try_from(payload_len_u64).with_context(|| {
             format!("tensor `{name}` payload length {payload_len_u64} does not fit usize")
         })?;
-        let payload = take(data, &mut cursor, payload_len, "tensor payload")?.to_vec();
 
-        tensors.push(QuantArtifactEntry {
+        if version >= ARTIFACT_VERSION {
+            let pad_len = read_u32(data, &mut cursor, "payload alignment padding")? as usize;
+            if pad_len > 7 {
+                bail!("tensor `{name}` has invalid payload padding {pad_len}");
+            }
+            let pad = take(data, &mut cursor, pad_len, "payload alignment padding")?;
+            if pad.iter().any(|&byte| byte != 0) {
+                bail!("tensor `{name}` payload alignment padding must be zero bytes");
+            }
+        }
+
+        let payload_offset = cursor;
+        let payload = take(data, &mut cursor, payload_len, "tensor payload")?;
+        debug_assert_eq!(payload.len(), payload_len);
+
+        entries.push(ParsedEntry {
             name,
             dims,
             kind,
-            payload,
+            payload_offset,
+            payload_len,
         });
     }
 
@@ -360,16 +411,277 @@ fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
         );
     }
 
-    Ok(QuantArtifact {
+    Ok(ParsedLayout {
+        version,
         format_tag,
         metadata,
+        entries,
+    })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
+fn parse_artifact(data: &[u8]) -> Result<QuantArtifact> {
+    let layout = parse_layout(data)?;
+    let _ = layout.version;
+    let tensors = layout
+        .entries
+        .into_iter()
+        .map(|entry| {
+            let end = entry.payload_offset + entry.payload_len;
+            QuantArtifactEntry {
+                name: entry.name,
+                dims: entry.dims,
+                kind: entry.kind,
+                payload: data[entry.payload_offset..end].to_vec(),
+            }
+        })
+        .collect();
+    Ok(QuantArtifact {
+        format_tag: layout.format_tag,
+        metadata: layout.metadata,
         tensors,
     })
 }
 
+struct BtqBacking {
+    mmap: Mmap,
+}
+
+impl AsRef<[u8]> for BtqBacking {
+    fn as_ref(&self) -> &[u8] {
+        &self.mmap
+    }
+}
+
+/// One mapped tensor descriptor inside a [`MappedArtifact`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MappedArtifactEntry {
+    pub name: String,
+    pub dims: Vec<usize>,
+    pub kind: u8,
+    pub payload_offset: usize,
+    pub payload_len: usize,
+}
+
+/// Zero-copy `mmap`-backed `.btq` artifact (v3 aligns payloads for direct block views).
+pub struct MappedArtifact {
+    backing: Arc<BtqBacking>,
+    pub format_tag: u8,
+    pub metadata: BTreeMap<String, String>,
+    pub entries: Vec<MappedArtifactEntry>,
+}
+
+impl std::fmt::Debug for MappedArtifact {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("MappedArtifact")
+            .field("format_tag", &self.format_tag)
+            .field("metadata", &self.metadata)
+            .field("entries", &self.entries)
+            .finish_non_exhaustive()
+    }
+}
+
+impl MappedArtifact {
+    /// Open and parse a `.btq` artifact via read-only `mmap` without copying payloads.
+    pub fn open(path: &Path) -> Result<Self> {
+        let file = File::open(path)
+            .with_context(|| format!("failed to open .btq artifact {}", path.display()))?;
+        // SAFETY: `.btq` artifact is opened read-only and treated as immutable.
+        #[allow(unsafe_code)]
+        let mmap = unsafe { Mmap::map(&file)? };
+        let layout = parse_layout(&mmap)
+            .with_context(|| format!("invalid .btq artifact {}", path.display()))?;
+        let entries = layout
+            .entries
+            .into_iter()
+            .map(|entry| MappedArtifactEntry {
+                name: entry.name,
+                dims: entry.dims,
+                kind: entry.kind,
+                payload_offset: entry.payload_offset,
+                payload_len: entry.payload_len,
+            })
+            .collect();
+        Ok(Self {
+            backing: Arc::new(BtqBacking { mmap }),
+            format_tag: layout.format_tag,
+            metadata: layout.metadata,
+            entries,
+        })
+    }
+
+    /// Address range `(start, end)` of the underlying memory map.
+    #[must_use]
+    #[allow(dead_code)]
+    pub fn mapped_range(&self) -> (usize, usize) {
+        let start = self.backing.mmap.as_ptr() as usize;
+        (start, start + self.backing.mmap.len())
+    }
+
+    /// Borrow the raw payload bytes of entry `index`.
+    pub fn entry_payload(&self, index: usize) -> Result<&[u8]> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or_else(|| anyhow!("mapped artifact entry {index} out of bounds"))?;
+        let end = entry.payload_offset + entry.payload_len;
+        Ok(&self.backing.mmap[entry.payload_offset..end])
+    }
+
+    /// Extract the embedded model config from artifact metadata.
+    pub fn model_config(&self) -> Result<ModelConfig> {
+        model_config_from_metadata(&self.metadata)
+    }
+
+    /// Decode all tensors into [`QuantizedTensor`] values, using zero-copy mapped
+    /// views for aligned raw `F32` and quantized block payloads.
+    pub fn decode_quantized_tensors(&self) -> Result<BTreeMap<String, QuantizedTensor>> {
+        let mut tensors = BTreeMap::new();
+        let weight_bytes: SharedWeightBytes = self.backing.clone();
+        for (index, entry) in self.entries.iter().enumerate() {
+            if tensors.contains_key(&entry.name) {
+                bail!("duplicate tensor `{}` in .btq artifact", entry.name);
+            }
+            let payload = self.entry_payload(index)?;
+            let tensor = decode_mapped_entry(entry, payload, self.format_tag, &weight_bytes)
+                .with_context(|| format!("failed to decode tensor `{}`", entry.name))?;
+            tensors.insert(entry.name.clone(), tensor);
+        }
+        Ok(tensors)
+    }
+}
+
+#[allow(clippy::too_many_lines)]
+fn decode_mapped_entry(
+    entry: &MappedArtifactEntry,
+    payload: &[u8],
+    format_tag: u8,
+    backing: &SharedWeightBytes,
+) -> Result<QuantizedTensor> {
+    let numel = checked_numel(&entry.name, &entry.dims)?;
+    match entry.kind {
+        KIND_RAW_F32 => {
+            let expected_len = numel.checked_mul(4).ok_or_else(|| {
+                anyhow!("raw tensor `{}` byte length overflows usize", entry.name)
+            })?;
+            if payload.len() != expected_len {
+                bail!(
+                    "raw tensor `{}` payload is {} bytes, expected {expected_len} bytes for shape {:?}",
+                    entry.name,
+                    payload.len(),
+                    entry.dims
+                );
+            }
+            let shape = Shape::new(entry.dims.clone());
+            if cfg!(target_endian = "little")
+                && (self_backing_ptr(backing, entry.payload_offset).is_multiple_of(4))
+                && let Ok(storage) =
+                    TensorStorage::from_mapped_f32(backing.clone(), entry.payload_offset, numel)
+            {
+                return Tensor::from_storage(shape, storage)
+                    .map(QuantizedTensor::F32)
+                    .with_context(|| format!("failed to build mapped tensor `{}`", entry.name));
+            }
+            let mut values = Vec::with_capacity(numel);
+            for chunk in payload.as_chunks::<4>().0 {
+                values.push(f32::from_le_bytes(*chunk));
+            }
+            Tensor::from_slice(&values, shape)
+                .with_context(|| format!("failed to decode raw tensor `{}`", entry.name))
+                .map(QuantizedTensor::F32)
+        }
+        KIND_QUANTIZED => {
+            if entry.dims.len() < 2 {
+                bail!(
+                    "quantized tensor `{}` must have rank >= 2, got shape {:?}",
+                    entry.name,
+                    entry.dims
+                );
+            }
+            let (block_size, block_bytes, label) = match format_tag {
+                FORMAT_TAG_Q8_0 => (32usize, BlockQ8_0::BYTE_SIZE, "Q8_0"),
+                FORMAT_TAG_Q4_0 => (32usize, BlockQ4_0::BYTE_SIZE, "Q4_0"),
+                FORMAT_TAG_Q4_K => (Q4K_BLOCK_SIZE, BlockQ4K::BYTE_SIZE, "Q4_K"),
+                other => bail!("unsupported .btq format tag {other}"),
+            };
+            let last_dim = entry.dims.last().copied().unwrap_or(0);
+            if last_dim == 0 || !last_dim.is_multiple_of(block_size) {
+                bail!(
+                    "quantized tensor `{}` shape {:?} is not aligned to {label} block size {block_size}",
+                    entry.name,
+                    entry.dims
+                );
+            }
+            let expected_blocks = numel / block_size;
+            let expected_len = expected_blocks.checked_mul(block_bytes).ok_or_else(|| {
+                anyhow!(
+                    "quantized tensor `{}` payload length overflows usize",
+                    entry.name
+                )
+            })?;
+            if payload.len() != expected_len {
+                bail!(
+                    "quantized tensor `{}` ({label}) payload is {} bytes, expected {expected_len} bytes for shape {:?} ({expected_blocks} blocks)",
+                    entry.name,
+                    payload.len(),
+                    entry.dims
+                );
+            }
+            let shape = Shape::new(entry.dims.clone());
+            let mapped_attempt = match format_tag {
+                FORMAT_TAG_Q8_0 => {
+                    Q8_0Tensor::from_mapped(shape.clone(), backing.clone(), entry.payload_offset)
+                        .map(QuantizedTensor::Q8_0)
+                }
+                FORMAT_TAG_Q4_0 => {
+                    Q4_0Tensor::from_mapped(shape.clone(), backing.clone(), entry.payload_offset)
+                        .map(QuantizedTensor::Q4_0)
+                }
+                FORMAT_TAG_Q4_K => {
+                    Q4KTensor::from_mapped(shape.clone(), backing.clone(), entry.payload_offset)
+                        .map(QuantizedTensor::Q4K)
+                }
+                other => bail!("unsupported .btq format tag {other}"),
+            };
+            if let Ok(tensor) = mapped_attempt {
+                return Ok(tensor);
+            }
+            match format_tag {
+                FORMAT_TAG_Q8_0 => Ok(QuantizedTensor::Q8_0(parse_q8_0_blocks(
+                    &entry.name,
+                    shape,
+                    payload,
+                )?)),
+                FORMAT_TAG_Q4_0 => Ok(QuantizedTensor::Q4_0(parse_q4_0_blocks(
+                    &entry.name,
+                    shape,
+                    payload,
+                )?)),
+                FORMAT_TAG_Q4_K => Ok(QuantizedTensor::Q4K(parse_q4_k_blocks(
+                    &entry.name,
+                    shape,
+                    payload,
+                )?)),
+                other => bail!("unsupported .btq format tag {other}"),
+            }
+        }
+        other => bail!("tensor `{}` has unsupported kind {other}", entry.name),
+    }
+}
+
+fn self_backing_ptr(backing: &SharedWeightBytes, byte_offset: usize) -> usize {
+    let raw: &[u8] = AsRef::<[u8]>::as_ref(backing.as_ref());
+    raw.as_ptr() as usize + byte_offset
+}
+
 /// Extract the embedded model config from a `.btq` artifact's metadata.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn artifact_model_config(artifact: &QuantArtifact) -> Result<ModelConfig> {
-    let config = ModelConfig::from_safetensors_metadata(&artifact.metadata)
+    model_config_from_metadata(&artifact.metadata)
+}
+
+fn model_config_from_metadata(metadata: &BTreeMap<String, String>) -> Result<ModelConfig> {
+    let config = ModelConfig::from_safetensors_metadata(metadata)
         .map_err(anyhow::Error::from)
         .context("invalid embedded model config metadata in .btq artifact")?;
     config.ok_or_else(|| {
@@ -1296,7 +1608,10 @@ mod tests {
             .unwrap();
 
             let raw_bytes = fs::read(&output).unwrap();
-            assert_eq!(u32::from_le_bytes(raw_bytes[4..8].try_into().unwrap()), 2);
+            assert_eq!(
+                u32::from_le_bytes(raw_bytes[4..8].try_into().unwrap()),
+                ARTIFACT_VERSION
+            );
             assert_eq!(raw_bytes[8], tag);
 
             let artifact = read_artifact(&output).unwrap();
@@ -1428,5 +1743,53 @@ mod tests {
         let metadata_start = 17;
         corrupt_metadata[metadata_start..metadata_start + metadata_len].fill(b'x');
         assert!(parse_artifact(&corrupt_metadata).is_err());
+    }
+
+    #[test]
+    fn mapped_artifact_reads_quantized_blocks_zero_copy_and_matches_owned() {
+        let dir = TempDirectory::new("mapped");
+        let source = build_source(dir.path());
+        let output = dir.path().join("model-mapped.btq");
+        run_quantize(&QuantizeArgs {
+            input: source,
+            output: output.clone(),
+            method: QuantMethodArg::Q8_0,
+        })
+        .unwrap();
+
+        let mapped = MappedArtifact::open(&output).unwrap();
+        let (map_start, map_end) = mapped.mapped_range();
+        let tensors = mapped.decode_quantized_tensors().unwrap();
+        let q_proj = tensors.get("model.layers.0.attn.q_proj.weight").unwrap();
+        let QuantizedTensor::Q8_0(q8) = q_proj else {
+            panic!("expected Q8_0 tensor");
+        };
+        assert!(q8.is_mapped(), "v3 payloads must be mapped zero-copy");
+        let block_ptr = q8.blocks().as_ptr() as usize;
+        assert!(
+            block_ptr >= map_start && block_ptr < map_end,
+            "mapped quantized blocks must lie inside the artifact mmap"
+        );
+        let norm = tensors.get("model.norm.weight").unwrap();
+        let QuantizedTensor::F32(norm) = norm else {
+            panic!("expected raw F32 norm");
+        };
+        assert!(norm.storage().is_mapped());
+        let norm_ptr = norm.as_f32_slice().unwrap().as_ptr() as usize;
+        assert!(norm_ptr >= map_start && norm_ptr < map_end);
+
+        let owned_artifact = read_artifact(&output).unwrap();
+        let owned = decode_artifact_quantized_tensors(&owned_artifact).unwrap();
+        let act = Tensor::randn([2, 64], 5, DType::F32, Device::Cpu).unwrap();
+        let mapped_out = q_proj.matmul_f32(&act).unwrap();
+        let owned_out = owned
+            .get("model.layers.0.attn.q_proj.weight")
+            .unwrap()
+            .matmul_f32(&act)
+            .unwrap();
+        assert_eq!(
+            mapped_out.as_f32_slice().unwrap(),
+            owned_out.as_f32_slice().unwrap()
+        );
     }
 }
