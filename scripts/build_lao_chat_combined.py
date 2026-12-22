@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import re
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -25,19 +26,26 @@ DEFAULT_SYSTEM_PROMPT = (
     "You are BitOS Seed, a helpful local-first AI assistant from BitOS Intelligence."
 )
 
+# Priority order: earlier sources win when two rows share the same normalized user prompt.
 SOURCES = [
-    ("lao_chat_mini", CORPUS_DIR / "lao_chat_mini.jsonl"),
-    ("lao_chat", CORPUS_DIR / "lao_chat.jsonl"),
-    ("lao_domains", CORPUS_DIR / "lao_domains.jsonl"),
     ("seed_sft", CORPUS_DIR / "seed_sft.jsonl"),
+    ("lao_chat_mini", CORPUS_DIR / "lao_chat_mini.jsonl"),
+    ("lao_domains", CORPUS_DIR / "lao_domains.jsonl"),
+    ("lao_chat", CORPUS_DIR / "lao_chat.jsonl"),
+]
+
+# Known typo & identity normalizations applied to every message.
+TEXT_FIXES: list[tuple[str, str]] = [
+    ("ຂໍຫ້ອຍໆ ", ""),
+    ("ຂໍຫ້ອຍໆ", ""),
+    ("BitOS AI", "BitOS Seed"),
+    ("lao-nano-1", "BitOS Seed"),
 ]
 
 # Extra casual greetings in English and romanized Lao (Lao-in-Latin)
 EXTRA_CASUAL: list[tuple[str, str]] = [
     ("hi", "ສະບາຍດີ! ຂ້ອຍແມ່ນ BitOS Seed. ມີຫຍັງໃຫ້ຂ້ອຍຊ່ວຍມື້ນີ້ບໍ່?"),
-    ("Hi!", "Hi! I am BitOS Seed. How can I help you today?"),
-    ("hello", "Hello! ສະບາຍດີ! I can help in Lao, Thai, and English."),
-    ("hey", "ສະບາຍດີ! ມີຫຍັງໃຫ້ຊ່ວຍບໍ່?"),
+    ("hey", "ສະບາຍດີ! ມີຫຍັງໃຫ້ຂ້ອຍຊ່ວຍບໍ່?"),
     ("sabaide", "ສະບາຍດີ! ຍິນດີທີ່ໄດ້ລົມກັບເຈົ້າ. ມີຫຍັງໃຫ້ຂ້ອຍຊ່ວຍບໍ່?"),
     ("sabaidee", "ສະບາຍດີ! ເຈົ້າສະບາຍດີບໍ່? ມີຫຍັງໃຫ້ຂ້ອຍຊ່ວຍບໍ່?"),
     ("sabaidee bor", "ສະບາຍດີຂອບໃຈ! ແລ້ວເຈົ້າເດ ສະບາຍດີບໍ່?"),
@@ -46,12 +54,12 @@ EXTRA_CASUAL: list[tuple[str, str]] = [
     ("chao chue yang", "ຂ້ອຍແມ່ນ BitOS Seed, ຜູ້ຊ່ວຍ AI ແບບ local-first ຈາກ BitOS Intelligence."),
     ("pen naeo dai", "ສະບາຍດີຂອບໃຈ! ມື້ນີ້ຂ້ອຍພ້ອມຊ່ວຍເຈົ້າແລ້ວ."),
     ("la kon", "ລາກ່ອນ! ແລ້ວພົບກັນໃໝ່ ຂໍໃຫ້ໂຊກດີ."),
-    ("Who are you?", "I am BitOS Seed, a helpful local-first AI assistant from BitOS Intelligence."),
-    ("What is your name?", "My name is BitOS Seed."),
-    ("ເຈົ້າຊື່ຫຍັງ?", "ຂ້ອຍຊື່ BitOS Seed, ຜູ້ຊ່ວຍ AI ແບບ local-first ທີ່ສື່ສານພາສາລາວໄດ້."),
     ("ຂ້ອຍຊື່ຫຍັງ?", "ຂ້ອຍຍັງບໍ່ຮູ້ຊື່ຂອງເຈົ້າເທື່ອ. ເຈົ້າຊື່ຫຍັງ?"),
     ("ຂອບໃຈເດີ້", "ບໍ່ເປັນຫຍັງເດີ້! ມີຫຍັງໃຫ້ຊ່ວຍອີກບໍ່?"),
 ]
+
+_PUNCT_RE = re.compile(r"[\s?!.,\"'\u201c\u201d]+")
+_MULTISPACE_RE = re.compile(r"[ \t]{2,}")
 
 
 def sha256_file(path: Path) -> str:
@@ -62,22 +70,45 @@ def sha256_file(path: Path) -> str:
     return h.hexdigest()
 
 
-def normalize_messages(raw_messages: list[dict]) -> list[dict[str, str]]:
-    """Replace or prepend the system prompt with DEFAULT_SYSTEM_PROMPT."""
+def clean_text(text: str) -> tuple[str, int]:
+    fixes = 0
+    out = text.strip()
+    for bad, good in TEXT_FIXES:
+        if bad in out:
+            out = out.replace(bad, good)
+            fixes += 1
+    out = _MULTISPACE_RE.sub(" ", out)
+    return out.strip(), fixes
+
+
+def prompt_key(messages: list[dict[str, str]]) -> str:
+    """Normalized key from the first user turn (plus turn count so multi-turn stays distinct)."""
+    first_user = _PUNCT_RE.sub("", messages[1]["content"].lower())
+    return f"{len(messages)}:{first_user}"
+
+
+def normalize_messages(raw_messages: list[dict]) -> tuple[list[dict[str, str]], int]:
+    """Replace or prepend the system prompt with DEFAULT_SYSTEM_PROMPT and clean text."""
+    total_fixes = 0
     cleaned: list[dict[str, str]] = [{"role": "system", "content": DEFAULT_SYSTEM_PROMPT}]
     for msg in raw_messages:
         role = str(msg.get("role", "")).strip()
-        content = str(msg.get("content", "")).strip()
-        if role in ("user", "assistant", "tool") and content:
-            cleaned.append({"role": role, "content": content})
-    return cleaned
+        raw_content = str(msg.get("content", ""))
+        if role in ("user", "assistant", "tool"):
+            content, fixes = clean_text(raw_content)
+            total_fixes += fixes
+            if content:
+                cleaned.append({"role": role, "content": content})
+    return cleaned, total_fixes
 
 
 def main() -> None:
-    seen: set[str] = set()
+    seen_prompts: set[str] = set()
     output_rows: list[str] = []
     source_counts: dict[str, int] = {}
     duplicates = 0
+    total_fixes = 0
+    role_errors = 0
 
     for name, path in SOURCES:
         if not path.is_file():
@@ -93,14 +124,23 @@ def main() -> None:
                 raw_msgs = rec.get("messages")
                 if not isinstance(raw_msgs, list):
                     continue
-                msgs = normalize_messages(raw_msgs)
-                if len(msgs) < 3:
+                msgs, fixes = normalize_messages(raw_msgs)
+                total_fixes += fixes
+                if len(msgs) < 3 or len(msgs) % 2 != 1:
+                    role_errors += 1
                     continue
-                key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
-                if key in seen:
+                valid_roles = all(
+                    msgs[i]["role"] == ("user" if i % 2 == 1 else "assistant")
+                    for i in range(1, len(msgs))
+                )
+                if not valid_roles:
+                    role_errors += 1
+                    continue
+                key = prompt_key(msgs)
+                if key in seen_prompts:
                     duplicates += 1
                     continue
-                seen.add(key)
+                seen_prompts.add(key)
                 output_rows.append(
                     json.dumps({"source": name, "messages": msgs}, ensure_ascii=False)
                 )
@@ -109,16 +149,18 @@ def main() -> None:
 
     extra_count = 0
     for user_text, assistant_text in EXTRA_CASUAL:
-        msgs = [
-            {"role": "system", "content": DEFAULT_SYSTEM_PROMPT},
-            {"role": "user", "content": user_text},
-            {"role": "assistant", "content": assistant_text},
-        ]
-        key = json.dumps(msgs, ensure_ascii=False, sort_keys=True)
-        if key in seen:
+        msgs, fixes = normalize_messages(
+            [
+                {"role": "user", "content": user_text},
+                {"role": "assistant", "content": assistant_text},
+            ]
+        )
+        total_fixes += fixes
+        key = prompt_key(msgs)
+        if key in seen_prompts:
             duplicates += 1
             continue
-        seen.add(key)
+        seen_prompts.add(key)
         output_rows.append(
             json.dumps({"source": "extra_casual", "messages": msgs}, ensure_ascii=False)
         )
@@ -132,6 +174,8 @@ def main() -> None:
         "system_prompt": DEFAULT_SYSTEM_PROMPT,
         "total_conversations": len(output_rows),
         "duplicates_removed": duplicates,
+        "text_fixes_applied": total_fixes,
+        "role_errors_skipped": role_errors,
         "sources": source_counts,
         "file": {
             "path": str(OUT_PATH.relative_to(ROOT)),
@@ -144,7 +188,8 @@ def main() -> None:
     )
     print(
         f"Wrote {len(output_rows)} unique conversations "
-        f"(removed {duplicates} duplicates) -> {OUT_PATH.relative_to(ROOT)} "
+        f"(removed {duplicates} duplicates, applied {total_fixes} text fixes, "
+        f"skipped {role_errors} role errors) -> {OUT_PATH.relative_to(ROOT)} "
         f"({OUT_PATH.stat().st_size} bytes)"
     )
     print("Sources:", source_counts)
