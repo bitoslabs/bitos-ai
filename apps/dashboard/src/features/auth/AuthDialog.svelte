@@ -14,6 +14,7 @@
   } from "@lucide/svelte";
   import Modal from "$components/Modal.svelte";
   import Tabs from "$components/Tabs.svelte";
+  import { router } from "$lib/router.svelte";
   import { auth } from "$state/auth.svelte";
   import { ui } from "$state/ui.svelte";
   import CreateNostrAccount from "./CreateNostrAccount.svelte";
@@ -232,6 +233,18 @@
         <span class="badge badge-ok">API key</span>
       {/if}
       <div class="ml-auto flex items-center gap-2">
+        {#if auth.mode !== "none"}
+          <button
+            type="button"
+            class="btn btn-ghost btn-sm"
+            onclick={() => {
+              open = false;
+              router.navigate("/settings/identity");
+            }}
+          >
+            Profile
+          </button>
+        {/if}
         {#if auth.apiKey}
           <button type="button" class="btn btn-ghost btn-sm" onclick={clearApiKey}>Clear key</button>
         {/if}

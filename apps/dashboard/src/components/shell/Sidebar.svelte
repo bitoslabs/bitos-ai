@@ -27,6 +27,13 @@
     return null;
   };
 
+  let avatarFailed = $state(false);
+  const avatarUrl = $derived(auth.avatarUrl);
+  $effect(() => {
+    void avatarUrl;
+    avatarFailed = false;
+  });
+
   function isActive(path: string): boolean {
     return router.path === path;
   }
@@ -34,6 +41,15 @@
   function go(path: string): void {
     router.navigate(path);
     ui.setMobileNav(false);
+  }
+
+  function openIdentity(): void {
+    ui.setMobileNav(false);
+    if (auth.mode === "none") {
+      ui.authDialogOpen = true;
+    } else {
+      router.navigate("/settings/identity");
+    }
   }
 </script>
 
@@ -141,21 +157,30 @@
         <button
           type="button"
           class="flex w-full items-center gap-2.5 rounded-[var(--radius-control)] border border-line bg-surface px-2.5 py-2 text-left transition hover:border-(--border-bright)"
-          onclick={() => go("/settings")}
+          onclick={openIdentity}
+          title={auth.mode === "none" ? "Sign in or connect identity" : "View & edit profile"}
         >
-          <span class="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent">
-            <Zap class="size-3.5" />
-          </span>
-          <span class="min-w-0">
+          {#if avatarUrl && !avatarFailed}
+            <img
+              src={avatarUrl}
+              alt=""
+              class="size-7 shrink-0 rounded-full object-cover ring-1 ring-line"
+              referrerpolicy="no-referrer"
+              onerror={() => (avatarFailed = true)}
+            />
+          {:else}
+            <span class="grid size-7 shrink-0 place-items-center rounded-lg bg-accent-soft text-accent">
+              <Zap class="size-3.5" />
+            </span>
+          {/if}
+          <span class="min-w-0 flex-1">
             <span class="block truncate text-[11.5px] font-semibold text-fg">
-              {auth.mode === "none" ? "Watch / Disconnected" : auth.identityLabel}
+              {auth.mode === "none" ? "Sign in / Connect" : auth.displayName}
             </span>
             <span class="block truncate text-[10px] text-muted-2">
-              {auth.nodeHealth === "online"
-                ? "Node online"
-                : auth.nodeHealth === "offline"
-                  ? "Node offline"
-                  : "Node not checked"} · {auth.permissions.role}
+              {auth.mode === "none"
+                ? "Extension, QR, or local key"
+                : `${auth.signerLabel} · ${auth.permissions.role}`}
             </span>
           </span>
         </button>

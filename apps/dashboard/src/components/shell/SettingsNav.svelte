@@ -35,7 +35,7 @@
       label: "Node",
       items: [
         { label: "Endpoints", to: "/settings/endpoints", icon: Server, description: "Saved bitos-ai serve endpoints and API keys." },
-        { label: "Identity & Security", to: "/settings/identity", icon: ShieldCheck, description: "NIP-07 signer, watch mode and node security summary." },
+        { label: "Identity & Security", to: "/settings/identity", icon: ShieldCheck, description: "Profile, NIP-07, Remote/QR, local key, backups and node security." },
       ],
     },
   ];
@@ -73,9 +73,32 @@
     ui.setMobileNav(false);
   }
 
-  const identityText = $derived(
-    auth.mode === "none" ? "Watch / Disconnected" : auth.npub ? shortKey(auth.npub, 12) : auth.identityLabel,
+  let avatarFailed = $state(false);
+  const avatarUrl = $derived(auth.avatarUrl);
+  $effect(() => {
+    void avatarUrl;
+    avatarFailed = false;
+  });
+
+  const identityTitle = $derived(
+    auth.mode === "none"
+      ? "Sign in / Connect"
+      : auth.profile?.displayName || auth.profile?.name || (auth.npub ? shortKey(auth.npub, 10) : auth.identityLabel),
   );
+  const identitySubtitle = $derived(
+    auth.mode === "none"
+      ? "Extension, QR, or local key"
+      : auth.profile?.nip05 || auth.signerLabel,
+  );
+
+  function openProfile(): void {
+    if (auth.mode === "none") {
+      ui.setMobileNav(false);
+      ui.authDialogOpen = true;
+    } else {
+      go("/settings/identity");
+    }
+  }
 </script>
 
 <div class="flex h-full min-h-0 flex-col">
@@ -116,11 +139,25 @@
       <p class="dash-eyebrow px-2 pb-1.5">Profile</p>
       <button
         type="button"
-        class="flex w-full items-center gap-2.5 rounded-[var(--radius-control)] px-2 py-1.5 text-left transition hover:bg-surface-2"
-        onclick={() => go("/settings/identity")}
+        class="flex w-full items-center gap-2.5 rounded-[var(--radius-control)] border border-transparent px-2 py-2 text-left transition hover:border-line hover:bg-surface-2"
+        onclick={openProfile}
+        title={auth.mode === "none" ? "Open sign-in modal" : "Open Identity & Profile"}
       >
-        <img src="/static/bitos-icon.svg" alt="" class="size-7 shrink-0 object-contain" aria-hidden="true" />
-        <span class="min-w-0 flex-1 truncate text-xs font-semibold text-fg">{identityText}</span>
+        {#if avatarUrl && !avatarFailed}
+          <img
+            src={avatarUrl}
+            alt=""
+            class="size-8 shrink-0 rounded-full object-cover ring-1 ring-line"
+            referrerpolicy="no-referrer"
+            onerror={() => (avatarFailed = true)}
+          />
+        {:else}
+          <img src="/static/bitos-icon.svg" alt="" class="size-8 shrink-0 object-contain" aria-hidden="true" />
+        {/if}
+        <span class="min-w-0 flex-1">
+          <span class="block truncate text-xs font-semibold text-fg">{identityTitle}</span>
+          <span class="block truncate text-[10.5px] text-muted-2">{identitySubtitle}</span>
+        </span>
         <ArrowUpRight class="size-3.5 shrink-0 text-muted-2" />
       </button>
     </div>
