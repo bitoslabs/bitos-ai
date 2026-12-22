@@ -250,7 +250,51 @@ as SFT/data quality improves.
 
 ---
 
-## 6. Next Steps
+## 6. Checkpoint Provenance & Publishing
+
+`scripts/seed_checkpoint.py` verifies the checkpoint weights, tokenizer, and
+dataset package SHA-256 hashes, runs the held-out evaluation gate, and writes a
+`bitos-ai.seed-checkpoint-manifest.v1` provenance manifest containing the
+embedded model config, parameter count, training metadata, gate report,
+canonical/global IDs (`bitos-seed-<tier>` / `bitoslabs/bitos-seed-<tier>`),
+and a ready-to-run `hub publish` plan:
+
+```bash
+python3 scripts/seed_checkpoint.py manifest \
+  --weights data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --model-id bitos-seed-nano --tier nano --version 0.1.0 \
+  --gate-min-records 12 --gate-max-loss 9.7 --gate-max-ppl 15000 \
+  --output data/checkpoints/bitos-seed-nano-0.1.0.manifest.json
+
+# Dry-run or execute Blossom/Nostr publication (publisher nsec stays in env)
+BITOS_AI_NOSTR_NSEC=nsec1... python3 scripts/seed_checkpoint.py publish \
+  --manifest data/checkpoints/bitos-seed-nano-0.1.0.manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Makefile equivalents
+make seed-checkpoint-selftest
+make seed-checkpoint RELEASE=1 \
+  CHECKPOINT_ARGS="--gate-min-records 12 --gate-max-loss 9.7 --gate-max-ppl 15000"
+make seed-checkpoint-publish CHECKPOINT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+- Add `--register` to the manifest command to also import the verified checkpoint
+  into the local model store under its canonical ID.
+- `publish` re-verifies the manifest's weights/tokenizer hashes and refuses to
+  publish a checkpoint whose held-out gate did not pass (override only for
+  non-production experiments with `--allow-failed-gate`).
+- Quantized `.btq` artifacts keep the same canonical model ID; the script
+  derives the `q8_0`/`q4_0`/`q4_k` label from the `.btq` header and records it
+  in metadata/tags.
+- The contributor `nsec` is passed to `hub publish` only via
+  `BITOS_AI_NOSTR_NSEC` / `--nsec` and is never printed or written into the
+  manifest. Weights are uploaded to Blossom and referenced by SHA-256; only
+  the signed kind `31995` manifest goes to Nostr relays.
+
+---
+
+## 7. Next Steps
 
 1. Continue SFT (`seed` is still an early checkpoint) and add reviewed,
    licensed content for all domains; preserve source metadata (ADR-006).
@@ -258,5 +302,6 @@ as SFT/data quality improves.
 3. Scale domain pretraining with real corpora (`data/corpus/topics/`) before
    SFT, and gate every checkpoint with `bitos-ai eval --gate` on
    `evaluation/seed_eval.jsonl`.
-4. Add checkpoint/eval scripts and publish model + dataset provenance manifests
-   for Blossom/Hub distribution.
+4. Run `scripts/seed_checkpoint.py manifest` / `publish` for published
+   checkpoints and dataset provenance manifests over Blossom/Hub (hosted relay
+   and Blossom publication still pending actual reviewed releases).

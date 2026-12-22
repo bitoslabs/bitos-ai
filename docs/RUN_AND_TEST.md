@@ -113,6 +113,9 @@ Run `make help` to print all targets.
 | `make pipeline` | `tokenizer` → `data` → `train` |
 | `make e2e-local` | `pipeline` + non-interactive chat smoke |
 | `make eval` | Evaluate `MODEL` with `--suite` |
+| `make seed-checkpoint` | Verify hashes + held-out gate + write checkpoint provenance manifest |
+| `make seed-checkpoint-publish` | Verify manifest and publish via Blossom/Nostr (`CHECKPOINT_ARGS=...`) |
+| `make seed-checkpoint-selftest` | Offline checkpoint manifest/publish pipeline self-test |
 | `make chat` / `make chat-demo` | Interactive local chat with built-in demo model |
 | `make chat-model` | Interactive local chat with `MODEL` + tokenizer |
 | `make serve` | Start HTTP API server with `MODEL` |
@@ -424,6 +427,41 @@ The script generates per-backend `[device]` config overrides under
 `bitos-ai --config ... bench <model> --tokenizer ... --json`, and records the
 host platform plus checkpoint hashes. For edge/Raspberry Pi runs, point
 `--binary` at the edge-profile build (`make build-edge`).
+
+### Checkpoint provenance, gate & publishing (`BITOS_SEED.md`)
+
+`scripts/seed_checkpoint.py` validates `.safetensors`/`.btq` weights,
+tokenizer, and `data/bitos_seed/v0.1` package hashes, runs the held-out gate,
+optionally registers the canonical model ID, and writes a
+`bitos-ai.seed-checkpoint-manifest.v1` manifest with a signed-ready Hub publish
+plan (`bitoslabs/bitos-seed-<tier>`). `.btq` artifacts keep the same model ID
+with derived quantization metadata; `publish` refuses checkpoints without a
+passing held-out gate.
+
+```bash
+python3 scripts/seed_checkpoint.py --self-test
+
+python3 scripts/seed_checkpoint.py manifest \
+  --weights data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --model-id bitos-seed-nano --tier nano --version 0.1.0 \
+  --gate-min-records 12 --gate-max-loss 9.7 --gate-max-ppl 15000 \
+  --output data/checkpoints/bitos-seed-nano-0.1.0.manifest.json
+
+# Add --register to import into the local model store under bitos-seed-nano
+# (set BITOS_AI_HOME to isolate the store used during tests).
+
+# Publisher nsec is read from BITOS_AI_NOSTR_NSEC (never printed/written)
+python3 scripts/seed_checkpoint.py publish \
+  --manifest data/checkpoints/bitos-seed-nano-0.1.0.manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-checkpoint-selftest
+make seed-checkpoint RELEASE=1 \
+  CHECKPOINT_ARGS="--gate-min-records 12 --gate-max-loss 9.7 --gate-max-ppl 15000"
+make seed-checkpoint-publish CHECKPOINT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
 
 ### Step 6 — Quantize (optional)
 

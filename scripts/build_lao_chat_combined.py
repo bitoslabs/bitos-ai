@@ -27,7 +27,9 @@ DEFAULT_SYSTEM_PROMPT = (
 )
 
 # Priority order: earlier sources win when two rows share the same normalized user prompt.
+# `lao_facts_sft` is first so verified concise factual/math answers override verbose duplicates.
 SOURCES = [
+    ("lao_facts_sft", CORPUS_DIR / "lao_facts_sft.jsonl"),
     ("seed_sft", CORPUS_DIR / "seed_sft.jsonl"),
     ("lao_chat_mini", CORPUS_DIR / "lao_chat_mini.jsonl"),
     ("lao_domains", CORPUS_DIR / "lao_domains.jsonl"),
@@ -38,6 +40,7 @@ SOURCES = [
 TEXT_FIXES: list[tuple[str, str]] = [
     ("ຂໍຫ້ອຍໆ ", ""),
     ("ຂໍຫ້ອຍໆ", ""),
+    ("BitOS Local", "BitOS Seed"),
     ("BitOS AI", "BitOS Seed"),
     ("lao-nano-1", "BitOS Seed"),
 ]

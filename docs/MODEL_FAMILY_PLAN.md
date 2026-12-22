@@ -223,6 +223,8 @@ weights inside relay events — ADR-004).
       and self-tested; Mini 30M CPU smoke checkpoint + `bench --json` verified;
       full tier training and Metal/edge hardware runs pending)
 - [ ] Publish checkpoints as `bitos-seed-mini`, `bitos-seed-small`, `bitos-seed-base`
+      (`scripts/seed_checkpoint.py` provenance/gate/Hub-publish pipeline ready;
+      full tier training and publication pending)
 
 ### Phase 3 — Instruct & domain fine-tunes
 - [ ] `bitos-seed-instruct` chat/business assistant from Base
@@ -232,7 +234,11 @@ weights inside relay events — ADR-004).
 - [ ] Quantized `.btq` variants with unchanged model IDs
 
 ### Phase 4 — Ecosystem & publication
-- [ ] Hub/Blossom manifests, checksums, licenses, provenance for every artifact
+- [/] Hub/Blossom manifests, checksums, licenses, provenance for every artifact
+      (`scripts/seed_checkpoint.py` verifies weights/tokenizer/dataset hashes +
+      held-out gate, writes `bitos-ai.seed-checkpoint-manifest.v1` with
+      canonical/global IDs and a Hub publish plan, and refuses failed gates;
+      actual Blossom/Nostr publication pending reviewed releases)
 - [ ] `bitos-seed-thla` Thai+Lao specialization
 - [ ] Optional `bitos-seed-life` general assistant once data exists
 

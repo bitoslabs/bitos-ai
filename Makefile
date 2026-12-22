@@ -56,6 +56,15 @@ BENCH_BACKENDS ?= cpu
 BENCH_PROMPT_TOKENS ?= 16
 BENCH_OUTPUT_TOKENS ?= 8
 
+# Checkpoint provenance/gate/publish options (`scripts/seed_checkpoint.py`)
+CHECKPOINT_MODEL ?= $(MODEL)
+CHECKPOINT_TOKENIZER ?= $(TOKENIZER_LAO)
+CHECKPOINT_MODEL_ID ?= bitos-seed-nano
+CHECKPOINT_VERSION ?= 0.1.0
+CHECKPOINT_LICENSE ?= Apache-2.0
+CHECKPOINT_OUTPUT ?= $(DATA_DIR)/checkpoints/$(CHECKPOINT_MODEL_ID)-$(CHECKPOINT_VERSION).manifest.json
+CHECKPOINT_ARGS ?=
+
 # Server / network options
 BIND ?= 127.0.0.1:8080
 ENDPOINT ?= http://$(BIND)
@@ -69,6 +78,7 @@ ARGS ?=
 	fmt fmt-check clippy test test-backend test-chat test-e2e test-multi-e2e e2e-verify all-features \
 	edge-check e2e e2e-local pipeline tokenizer data data-nostr-sync train \
 	tier-selftest tier-pipeline tier-bench \
+	seed-checkpoint-selftest seed-checkpoint seed-checkpoint-publish \
 	bench-m1 eval chat chat-demo chat-model hello hello-lao serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
 	clean-artifacts check-corpus external-info build-ext run
@@ -109,6 +119,9 @@ help:
 	@echo "  make tier-pipeline     Tier tokenizer/data/train/bench pipeline (TIER=mini|small|base)"
 	@echo "  make tier-bench        Benchmark tier checkpoint across BENCH_BACKENDS=cpu,metal"
 	@echo "  make tier-selftest     Validate tier configs and pipeline math offline"
+	@echo "  make seed-checkpoint   Verify hashes + held-out gate + write provenance manifest"
+	@echo "  make seed-checkpoint-publish  Publish manifest via Blossom/Nostr (CHECKPOINT_ARGS=...)"
+	@echo "  make seed-checkpoint-selftest Validate checkpoint pipeline offline"
 	@echo "  make e2e-local         pipeline + non-interactive chat smoke"
 	@echo "  make eval              Evaluate $(MODEL)"
 	@echo "  make quantize          Quantize $(MODEL) -> $(QUANTIZED)"
@@ -297,6 +310,26 @@ tier-bench: $(BUILD_TARGET)
 		--backends $(BENCH_BACKENDS) \
 		--bench-prompt-tokens "$(BENCH_PROMPT_TOKENS)" \
 		--bench-output-tokens "$(BENCH_OUTPUT_TOKENS)"
+
+seed-checkpoint-selftest:
+	python3 scripts/seed_checkpoint.py --self-test
+
+seed-checkpoint: $(BUILD_TARGET)
+	python3 scripts/seed_checkpoint.py manifest \
+		--binary "$(abspath $(BIN))" \
+		--weights "$(CHECKPOINT_MODEL)" \
+		--tokenizer "$(CHECKPOINT_TOKENIZER)" \
+		--model-id "$(CHECKPOINT_MODEL_ID)" \
+		--version "$(CHECKPOINT_VERSION)" \
+		--license "$(CHECKPOINT_LICENSE)" \
+		--output "$(CHECKPOINT_OUTPUT)" \
+		$(CHECKPOINT_ARGS)
+
+seed-checkpoint-publish:
+	python3 scripts/seed_checkpoint.py publish \
+		--binary "$(abspath $(BIN))" \
+		--manifest "$(CHECKPOINT_OUTPUT)" \
+		$(CHECKPOINT_ARGS)
 
 e2e: info test-e2e
 	@printf '/help\n/model\n/exit\n' | $(BIN) chat --mode local
