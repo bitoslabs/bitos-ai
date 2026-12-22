@@ -1,0 +1,35 @@
+# Asset bundle order for `GET /` (single self-contained HTML page).
+# Paths are relative to `src/ui/`. Used by `build.rs`.
+
+# Stylesheets: cascade order (tokens -> base -> components -> responsive).
+css/tokens.css
+css/base.css
+css/layout.css
+css/sidebar.css
+css/conversation.css
+css/composer.css
+css/inspector.css
+css/overlays.css
+css/preview.css
+css/responsive.css
+
+# Scripts: dependency and boot order.
+vendor/van-1.6.2.nomodule.min.js
+js/config.js
+js/utils.js
+js/theme.js
+js/icons.js
+js/state.js
+js/api.js
+js/markdown.js
+js/ui/toast.js
+js/ui/drawers.js
+js/ui/confirm.js
+js/ui/api-key-dialog.js
+js/ui/palette.js
+js/ui/sidebar.js
+js/ui/header.js
+js/ui/conversation.js
+js/ui/composer.js
+js/ui/inspector.js
+js/app.js

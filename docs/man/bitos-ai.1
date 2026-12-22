@@ -1,0 +1,112 @@
+.TH BITOS-AI 1 "2026-12-21" "bitos-ai 0.1.0" "User Commands"
+.SH NAME
+bitos-ai \- BitOS Intelligence local-first AI runtime and decentralized compute CLI
+.SH SYNOPSIS
+.B bitos-ai
+[\fI\,GLOBAL OPTIONS\/\fR] \fI\,COMMAND\/\fR [\fI\,ARGS\/\fR]
+.SH DESCRIPTION
+BitOS Intelligence is a native Rust local-first AI runtime, OpenAI-compatible API
+server, trainer, model store, and Nostr/QUIC decentralized compute node.
+.SH GLOBAL OPTIONS
+.TP
+.B \-\-config \fIPATH\fR
+Path to TOML configuration file (default: configs/default.toml, env BITOS_AI_CONFIG).
+.TP
+.B \-\-allow-demo
+Allow falling back to the deterministic demo model when \-\-model is omitted.
+.TP
+.B \-V, \-\-version
+Print version together with commit, target triple, profile, build date, and features.
+.TP
+.B \-h, \-\-help
+Print help for the top-level command or any subcommand.
+.SH COMMANDS
+.TP
+.B info [\-\-json]
+Show hardware, enabled features, backend, model presets, build metadata, and store paths.
+.TP
+.B config show|validate|init|path
+Inspect, validate, or initialize the runtime configuration.
+.TP
+.B doctor [\-\-json] [\-\-fix] [\-\-bundle [PATH]]
+Diagnose configuration, backend, store permissions, models, and server readiness.
+\fB\-\-bundle\fR writes a redacted `.tar.gz` support archive without secrets or model weights.
+.TP
+.B ps [\-\-json]
+List running server processes from runtime state files.
+.TP
+.B model list|show|import|remove|verify|default|path|pull|gc
+Manage registered models in the local store ($BITOS_AI_HOME).
+.TP
+.B train
+Run pre-training, SFT, DPO, LoRA, or DiLoCo distributed training.
+.TP
+.B eval
+Run perplexity, multilingual, reasoning, and hallucination benchmarks.
+.TP
+.B quantize
+Quantize safetensors weights to Q8_0 or Q4_0/Q4_K `.btq` artifacts.
+.TP
+.B chat
+Interactive streaming chat client (local, remote HTTP/WS, or Nostr DVM).
+.TP
+.B serve
+Start the OpenAI-compatible HTTP/HTTPS/SSE and WebSocket API server.
+.TP
+.B blossom
+Serve a self-hosted BUD-01 Blossom content-addressed blob endpoint.
+.TP
+.B nostr dvm
+Run a Nostr NIP-90 DVM provider node.
+.TP
+.B hub publish|search|pull|verify
+Publish, discover, and download community models and datasets.
+.TP
+.B lora merge|publish|list|pull|fetch
+Merge and distribute `.btla` LoRA adapters.
+.TP
+.B worker
+Join a LAN mDNS or QUIC/Nostr compute cluster.
+.TP
+.B marketplace
+Interact with the compute marketplace HTTP API.
+.TP
+.B p2p keygen|signal|discover
+QUIC P2P cluster certificate and signaling utilities.
+.TP
+.B completion bash|zsh|fish|powershell
+Generate shell completion scripts.
+.SH ENVIRONMENT
+.TP
+.B BITOS_AI_HOME
+Local model store and configuration root.
+.TP
+.B BITOS_AI_CONFIG
+Path to TOML configuration file.
+.TP
+.B BITOS_AI_API_KEY
+Bearer API key used by remote CLI clients.
+.TP
+.B BITOS_AI_LOG_FORMAT
+Log output format (`text` or `json`); `BITOS_AI_LOG` and `BITOS_AI_LOG_FILE` configure filtering and output.
+.SH FILES
+.TP
+.I configs/default.toml
+Default configuration file.
+.TP
+.I $BITOS_AI_HOME/models/registry.json
+Model registry (schema v2, backward-compatible with v1).
+.SH EXAMPLES
+.TP
+.B bitos-ai serve \-\-model <id|path> \-\-api-key secret \-\-max-loaded-models 2
+Start the API server with authentication and multi-model LRU caching.
+.TP
+.B bitos-ai doctor \-\-bundle /tmp/diag.tar.gz
+Collect a redacted support bundle for bug reports.
+.TP
+.B bitos-ai completion zsh > ~/.zfunc/_bitos-ai
+Install zsh completion.
+.SH SEE ALSO
+.BR bitos-ai(1)
+and project documentation in docs/FEATURES_AND_OPTIONS.md, docs/RUN_AND_TEST.md,
+and docs/COMPATIBILITY.md.

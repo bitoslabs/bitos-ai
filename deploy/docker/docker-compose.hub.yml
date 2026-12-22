@@ -1,0 +1,125 @@
+# One-command BitOS Ecosystem Hub stack (T-15.7, D-08.4):
+#   Nostr Relay + Blossom + bitos-ai serve + apps/dashboard behind one nginx reverse proxy.
+#
+# Usage (from the repository root):
+#   docker compose -f deploy/docker/docker-compose.hub.yml up --build
+#   open http://localhost:8080
+#
+# Supply secrets via environment or deploy/docker/.env (never commit real keys):
+#   BITOS_API_KEY   optional owner/admin Bearer key for bitos-ai serve
+#   DASHBOARD_PORT  host port for the dashboard (default 8080)
+name: bitos-hub
+
+services:
+  relay:
+    image: ${NOSTR_RELAY_IMAGE:-scsibug/nostr-rs-relay:latest}
+    restart: unless-stopped
+    volumes:
+      - ./nostr-relay.toml:/usr/local/etc/nostr-rs-relay/config.toml:ro
+      - relay-data:/data
+    expose:
+      - "8080"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "timeout 2 bash -c 'exec 3<>/dev/tcp/127.0.0.1/8080' || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+
+  blossom:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ${BITOS_AI_IMAGE:-bitoslabs/bitos-ai:local}
+    command: ["blossom", "--bind", "0.0.0.0:9095", "--data-dir", "/var/lib/bitos-ai/blossom"]
+    restart: unless-stopped
+    environment:
+      BITOS_AI_HOME: /var/lib/bitos-ai
+      BITOS_AI_LAN_MDNS: "false"
+      BITOS_PUBLIC_URL: ${BITOS_PUBLIC_URL:-http://localhost:8080}
+    volumes:
+      - blossom-data:/var/lib/bitos-ai
+    expose:
+      - "9095"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:9095/health || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      relay:
+        condition: service_healthy
+
+  bitos-ai:
+    build:
+      context: ../..
+      dockerfile: Dockerfile
+    image: ${BITOS_AI_IMAGE:-bitoslabs/bitos-ai:local}
+    command: ["serve", "--bind", "0.0.0.0:8080", "--config", "/etc/bitos-ai/config.toml", "--shutdown-grace-secs", "30"]
+    restart: unless-stopped
+    environment:
+      BITOS_AI_HOME: /var/lib/bitos-ai
+      BITOS_AI_API_KEY: ${BITOS_API_KEY:-}
+      BITOS_PUBLIC_URL: ${BITOS_PUBLIC_URL:-http://localhost:8080}
+      BITOS_AI_NOSTR_RELAYS: ws://relay:8080
+      BITOS_AI_BLOSSOM_SERVER: http://blossom:9095
+      BITOS_AI_READY_DELAY_MS: "500"
+      RUST_LOG: ${RUST_LOG:-info}
+    volumes:
+      - bitos-ai-data:/var/lib/bitos-ai
+    expose:
+      - "8080"
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/health/ready || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    depends_on:
+      relay:
+        condition: service_healthy
+      blossom:
+        condition: service_healthy
+
+  dashboard:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile.dashboard
+    image: ${DASHBOARD_IMAGE:-bitoslabs/dashboard:local}
+    restart: unless-stopped
+    ports:
+      - "${DASHBOARD_PORT:-8080}:8080"
+    expose:
+      - "8080"
+    read_only: true
+    tmpfs:
+      - /tmp
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    healthcheck:
+      test: ["CMD-SHELL", "wget -q -O /dev/null http://127.0.0.1:8080/healthz || exit 1"]
+      interval: 15s
+      timeout: 5s
+      retries: 5
+      start_period: 10s
+    depends_on:
+      bitos-ai:
+        condition: service_healthy
+      blossom:
+        condition: service_healthy
+      relay:
+        condition: service_healthy
+
+volumes:
+  relay-data:
+  blossom-data:
+  bitos-ai-data:

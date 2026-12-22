@@ -1,0 +1,354 @@
+<script lang="ts">
+  import { onMount } from "svelte";
+  import { Clock, Copy, Inbox, Layers, Lock, RotateCcw, Search } from "@lucide/svelte";
+  import Badge from "$components/Badge.svelte";
+  import Button from "$components/Button.svelte";
+  import Card from "$components/Card.svelte";
+  import EmptyState from "$components/EmptyState.svelte";
+  import PageHeader from "$components/PageHeader.svelte";
+  import StatusDot from "$components/StatusDot.svelte";
+  import Toggle from "$components/Toggle.svelte";
+  import { router } from "$lib/router.svelte";
+  import {
+    cn,
+    copyText,
+    formatAgo,
+    formatBps,
+    formatBytes,
+    formatCountdown,
+    formatNumber,
+    shortKey,
+  } from "$lib/utils";
+  import { jobs } from "$state/jobs.svelte";
+  import { relays } from "$state/relays.svelte";
+  import { ui } from "$state/ui.svelte";
+  import AutoAcceptPanel from "./AutoAcceptPanel.svelte";
+  import {
+    SERVICE_CATALOG,
+    buildTaskViews,
+    countModes,
+    eventsStatusInfo,
+    filterTasks,
+    modeLabel,
+    type ModeFilter,
+    type TaskMode,
+  } from "./claimable-helpers";
+
+  let now = $state(Date.now());
+  let mode = $state<ModeFilter>("all");
+  let minBidInput = $state("0");
+  let service = $state("all");
+  let search = $state("");
+  let wotOnly = $state(relays.wotEnabled);
+
+  const allTasks = $derived(buildTaskViews(jobs.jobs, jobs.autoAccept));
+  const matchCount = $derived(allTasks.filter((task) => task.matchesRule).length);
+  const minBidSats = $derived.by(() => {
+    const parsed = Number(minBidInput);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : 0;
+  });
+  const filtered = $derived(
+    filterTasks(allTasks, { mode, minBidSats, service, search, wotOnly }),
+  );
+  const counts = $derived(countModes(allTasks));
+  const eventsInfo = $derived(eventsStatusInfo(jobs.eventsStatus));
+  const serviceList = $derived([
+    ...new Set<string>([...SERVICE_CATALOG, ...allTasks.map((task) => task.job.service)]),
+  ]);
+  const hasFilters = $derived(
+    mode !== "all" || minBidSats > 0 || service !== "all" || search.trim() !== "" || wotOnly,
+  );
+
+  const modeOrder: ModeFilter[] = ["all", "paid", "free", "pool"];
+  const modeLabels: Record<ModeFilter, string> = {
+    all: "All",
+    paid: "Paid",
+    free: "Free",
+    pool: "Pool",
+  };
+  const modeChips = $derived(
+    modeOrder.map((item) => ({ id: item, label: modeLabels[item], count: counts[item] })),
+  );
+
+  function modeTone(value: TaskMode): "ok" | "accent" | "info" {
+    if (value === "free") return "ok";
+    if (value === "pool") return "info";
+    return "accent";
+  }
+
+  function clearFilters(): void {
+    mode = "all";
+    minBidInput = "0";
+    service = "all";
+    search = "";
+    if (wotOnly) {
+      wotOnly = false;
+      relays.setWot(false);
+    }
+  }
+
+  async function copyJobId(id: string): Promise<void> {
+    const ok = await copyText(id);
+    ui.toast(ok ? "Job ID copied" : "Copy failed", {
+      tone: ok ? "success" : "error",
+      dedupeKey: "copy-job-id",
+    });
+  }
+
+  function onWotChange(value: boolean): void {
+    wotOnly = value;
+    relays.setWot(value);
+  }
+
+  onMount(() => {
+    const timer = setInterval(() => {
+      now = Date.now();
+    }, 1000);
+    return () => clearInterval(timer);
+  });
+</script>
+
+<div class="space-y-5">
+  <PageHeader
+    eyebrow="Provider"
+    title="Open Claimable Task Board"
+    description="Live board of submitted kind:5000 / kind:5050 requests and Swarm chunks matching your provider capabilities."
+    icon={Inbox}
+  >
+    {#snippet actions()}
+      <Badge tone={eventsInfo.tone}>
+        <StatusDot
+          state={eventsInfo.dot}
+          pulse={jobs.eventsStatus === "open" || jobs.eventsStatus === "connecting"}
+        />
+        {eventsInfo.label}
+      </Badge>
+      {#if jobs.demoMode}
+        <Badge tone="warn">Demo jobs</Badge>
+      {:else}
+        <Badge tone="ok">Live jobs</Badge>
+      {/if}
+    {/snippet}
+  </PageHeader>
+
+  <Card padded={true}>
+    <div class="flex flex-col gap-3">
+      <div class="flex flex-wrap items-center gap-1.5" role="group" aria-label="Filter tasks by mode">
+        {#each modeChips as chip (chip.id)}
+          <button
+            type="button"
+            aria-pressed={mode === chip.id}
+            class={cn(
+              "inline-flex items-center gap-1.5 rounded-full border px-3 py-1 text-[11px] font-semibold transition-colors",
+              mode === chip.id
+                ? "border-transparent bg-[var(--accent-soft)] text-accent"
+                : "border-line bg-surface text-muted hover:text-fg",
+            )}
+            onclick={() => (mode = chip.id)}
+          >
+            {chip.label}
+            <span class="tabular opacity-70">{chip.count}</span>
+          </button>
+        {/each}
+      </div>
+
+      <div class="grid gap-2.5 sm:grid-cols-2 lg:grid-cols-4">
+        <label class="relative block min-w-0 sm:col-span-2 lg:col-span-1">
+          <span class="sr-only">Search tasks</span>
+          <Search class="pointer-events-none absolute left-2.5 top-1/2 size-3.5 -translate-y-1/2 text-muted-2" />
+          <input
+            class="input !pl-8"
+            placeholder="Search tasks, requesters…"
+            bind:value={search}
+            aria-label="Search tasks"
+          />
+        </label>
+
+        <label class="block min-w-0">
+          <span class="sr-only">Minimum bid in sats</span>
+          <input
+            class="input tabular"
+            type="number"
+            min="0"
+            step="1"
+            placeholder="Min bid (sats)"
+            value={minBidInput}
+            oninput={(event) => (minBidInput = event.currentTarget.value)}
+            aria-label="Minimum bid in sats"
+          />
+        </label>
+
+        <label class="block min-w-0">
+          <span class="sr-only">Service</span>
+          <select
+            class="input"
+            value={service}
+            onchange={(event) => (service = event.currentTarget.value)}
+            aria-label="Filter by service"
+          >
+            <option value="all">All services</option>
+            {#each serviceList as item (item)}
+              <option value={item}>{item}</option>
+            {/each}
+          </select>
+        </label>
+
+        <div class="flex min-w-0 items-center rounded-[var(--radius-control)] border border-line bg-surface px-3 py-1.5">
+          <Toggle
+            checked={wotOnly}
+            label="WoT trust only"
+            description="Reputation ≥ 80% (local estimate)"
+            onchange={onWotChange}
+          />
+        </div>
+      </div>
+
+      <div class="flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-2">
+        <div class="flex flex-wrap items-center gap-x-3 gap-y-1">
+          <span class="inline-flex items-center gap-1.5">
+            <span class="size-1.5 rounded-full bg-accent"></span>
+            {allTasks.length} open task{allTasks.length === 1 ? "" : "s"}
+          </span>
+          <span>{matchCount} match auto-accept rule</span>
+          {#if filtered.length !== allTasks.length}
+            <span>{filtered.length} shown</span>
+          {/if}
+        </div>
+        {#if hasFilters}
+          <Button variant="ghost" size="sm" icon={RotateCcw} onclick={clearFilters}>
+            Clear filters
+          </Button>
+        {/if}
+      </div>
+    </div>
+  </Card>
+
+  <div class="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
+    <div class="min-w-0">
+      {#if allTasks.length === 0}
+        <EmptyState
+          title="No open tasks right now"
+          description="Submitted kind:5000 / kind:5050 requests matching your capabilities will appear here live as SSE or relay events arrive."
+          icon={Inbox}
+        >
+          <Button variant="outline" size="sm" onclick={() => router.navigate("/tasks")}>
+            Submit a test task
+          </Button>
+          <Button variant="ghost" size="sm" onclick={() => router.navigate("/onboarding")}>
+            Onboarding wizard
+          </Button>
+        </EmptyState>
+      {:else if filtered.length === 0}
+        <EmptyState
+          title="No tasks match these filters"
+          description="Loosen the bid, mode, service, or search filters to see more open tasks."
+          icon={Search}
+        >
+          <Button variant="outline" size="sm" icon={RotateCcw} onclick={clearFilters}>
+            Clear filters
+          </Button>
+        </EmptyState>
+      {:else}
+        <div class="space-y-3">
+          {#each filtered as task (task.job.id)}
+            <article class="app-card min-w-0 p-4" aria-label={`Task ${task.job.id}`}>
+              <div class="flex flex-wrap items-start justify-between gap-2">
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <Badge tone="accent">{task.job.service}</Badge>
+                  <Badge tone={modeTone(task.mode)}>{modeLabel(task.mode)}</Badge>
+                  {#if task.job.e2ee}
+                    <Badge tone="info"><Lock class="size-3" /> E2EE</Badge>
+                  {/if}
+                  {#if task.matchesRule}
+                    <Badge tone="ok">Matches rule</Badge>
+                  {:else}
+                    <Badge tone="muted">Outside rule</Badge>
+                  {/if}
+                </div>
+                <div class="flex items-center gap-1.5 text-[10.5px] text-muted-2">
+                  <Clock class="size-3" />
+                  {#if now > task.deadlineAt}
+                    <span class="font-semibold text-[var(--err)]">expired</span>
+                  {:else}
+                    <span class="tabular">{formatCountdown(task.deadlineAt, now)} left</span>
+                  {/if}
+                </div>
+              </div>
+
+              {#if task.job.prompt}
+                <p class="mt-3 line-clamp-2 text-xs leading-relaxed text-toned">{task.job.prompt}</p>
+              {/if}
+
+              <dl class="mt-3 grid grid-cols-2 gap-x-4 gap-y-2.5 sm:grid-cols-4">
+                <div class="min-w-0">
+                  <dt class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">
+                    Requester
+                  </dt>
+                  <dd class="mt-0.5 flex flex-wrap items-center gap-1.5">
+                    <span class="truncate font-mono text-[11px] text-fg" title={task.job.requester}>
+                      {shortKey(task.job.requester, 8)}
+                    </span>
+                    <Badge tone={task.trusted ? "ok" : "muted"}>
+                      {formatBps(task.reputationBps)}
+                    </Badge>
+                  </dd>
+                </div>
+                <div class="min-w-0">
+                  <dt class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">Bid</dt>
+                  <dd class="mt-0.5 text-[11px] font-semibold text-fg">
+                    {#if task.mode === "free"}
+                      FREE · 0 sats
+                    {:else}
+                      <span class="tabular">{formatNumber(task.job.bidSats)} sats</span>
+                    {/if}
+                  </dd>
+                </div>
+                <div class="min-w-0">
+                  <dt class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">
+                    Payload
+                  </dt>
+                  <dd class="mt-0.5 text-[11px] text-fg">{formatBytes(task.job.payloadBytes)}</dd>
+                </div>
+                <div class="min-w-0">
+                  <dt class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">
+                    Split / chunks
+                  </dt>
+                  <dd class="mt-0.5 inline-flex items-center gap-1 text-[11px] text-fg">
+                    <Layers class="size-3 text-muted-2" />
+                    {#if task.job.split}
+                      Swarm · {task.job.chunksTotal} chunks
+                    {:else}
+                      Single provider · 1 chunk
+                    {/if}
+                  </dd>
+                </div>
+              </dl>
+
+              <div class="mt-3 flex flex-wrap items-center justify-between gap-2 border-t border-line pt-2.5">
+                <div class="flex min-w-0 flex-wrap items-center gap-x-3 gap-y-1 text-[10.5px] text-muted-2">
+                  <span class="truncate font-mono" title={task.job.id}>{task.job.id}</span>
+                  <span>age {formatAgo(task.job.createdAt, now)}</span>
+                  {#if task.job.chunksTotal > 1}
+                    <span class="tabular">{task.job.chunksVerified}/{task.job.chunksTotal} verified</span>
+                  {/if}
+                </div>
+                <Button
+                  variant="ghost"
+                  size="sm"
+                  icon={Copy}
+                  onclick={() => copyJobId(task.job.id)}
+                >
+                  Copy ID
+                </Button>
+              </div>
+            </article>
+          {/each}
+        </div>
+      {/if}
+    </div>
+
+    <div class="min-w-0 xl:sticky xl:top-20 xl:self-start">
+      <AutoAcceptPanel {matchCount} openCount={allTasks.length} />
+    </div>
+  </div>
+</div>

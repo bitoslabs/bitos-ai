@@ -1,25 +1,32 @@
 //! High-performance inference, sampling, streaming, continuous batching, and speculative decoding (EPIC-07).
 
-/// Sampling configuration for autoregressive token generation.
-#[derive(Debug, Clone)]
-pub struct SamplingConfig {
-    pub temperature: f32,
-    pub top_k: usize,
-    pub top_p: f32,
-    pub min_p: f32,
-    pub repetition_penalty: f32,
-    pub max_new_tokens: usize,
-}
+#![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
-impl Default for SamplingConfig {
-    fn default() -> Self {
-        Self {
-            temperature: 0.7,
-            top_k: 40,
-            top_p: 0.9,
-            min_p: 0.05,
-            repetition_penalty: 1.1,
-            max_new_tokens: 256,
-        }
-    }
-}
+pub mod agent;
+pub mod batching;
+pub mod engine;
+pub mod error;
+pub mod inference_model;
+pub mod quantized;
+pub mod sampler;
+pub mod speculative;
+pub mod stream;
+pub mod structured;
+
+pub use batching::{
+    BatchCompletion, BatchRequest, BatchStepEvent, ContinuousBatchScheduler, PrefixCache,
+    PrefixCacheStats,
+};
+pub use engine::{GenerationEngine, GenerationOutput, StopReason};
+pub use error::{InferError, InferResult};
+pub use inference_model::InferenceModel;
+pub use quantized::QuantizedTransformer;
+pub use sampler::{Sampler, SamplingConfig, StandardSampler};
+pub use speculative::{
+    SpeculativeConfig, SpeculativeDecoder, SpeculativeMetrics, SpeculativeOutput,
+};
+pub use stream::{StreamChunk, TokenStream, Utf8StreamDecoder, generate_stream};
+pub use structured::{
+    ConstrainedDecoder, JsonGrammarState, JsonSchema, ToolCall, ToolDefinition,
+    generate_json_constrained, parse_tool_calls, validate_tool_call,
+};

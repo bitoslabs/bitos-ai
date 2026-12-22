@@ -1,6 +1,6 @@
 # Contributing to BitOS Intelligence
 
-Thank you for contributing to **BitOS Intelligence** (`bitoslabs/bitos-intelligence`).
+Thank you for contributing to **BitOS Intelligence** (`bitoslabs/bitos-ai`).
 
 ## Workflow
 1. Pick an open task from [`docs/EPICS_AND_TASKS.md`](docs/EPICS_AND_TASKS.md) (referencing its Task ID, e.g. `T-02.1`).

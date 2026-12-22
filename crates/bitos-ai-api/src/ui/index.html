@@ -1,0 +1,35 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="color-scheme" content="dark light">
+<meta name="theme-color" content="#09090b">
+<script>
+(function () {
+  var theme = "dark";
+  try {
+    var saved = JSON.parse(localStorage.getItem("bitos_chat_ui_v1") || "{}");
+    if (saved.theme === "light" || saved.theme === "dark") {
+      theme = saved.theme;
+    } else if (window.matchMedia && window.matchMedia("(prefers-color-scheme: light)").matches) {
+      theme = "light";
+    }
+  } catch (_) {}
+  document.documentElement.setAttribute("data-theme", theme);
+  var meta = document.querySelector('meta[name="theme-color"]');
+  if (meta) meta.setAttribute("content", theme === "light" ? "#f3f5f8" : "#09090b");
+})();
+</script>
+<title>BitOS AI Chat</title>
+<style>
+/*__STYLES__*/
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script>
+/*__SCRIPTS__*/
+</script>
+</body>
+</html>

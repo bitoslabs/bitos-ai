@@ -10,7 +10,7 @@ name = "bitos-ai"
 path = "src/main.rs"
 
 [features]
-default = ["cpu", "q8", "q4", "http", "ws", "nostr", "lan-mdns", "idle-guard"]
+default = ["cpu", "q8", "q4", "http", "ws", "nostr", "p2p-quic", "lan-mdns", "idle-guard"]
 cpu = ["bitos-ai-backend/cpu"]
 simd = ["bitos-ai-backend/simd"]
 metal = ["bitos-ai-backend/metal"]
@@ -20,23 +20,53 @@ candle = ["bitos-ai-backend/candle"]
 burn = ["bitos-ai-backend/burn"]
 q8 = ["bitos-ai-quant/q8"]
 q4 = ["bitos-ai-quant/q4"]
-http = ["bitos-ai-api/http"]
-ws = ["bitos-ai-api/ws"]
-nostr = ["bitos-ai-net/nostr"]
+http = ["dep:bitos-ai-api", "bitos-ai-api/http", "dep:tokio", "dep:rustls-pemfile"]
+ws = ["dep:bitos-ai-api", "bitos-ai-api/ws"]
+nostr = ["bitos-ai-net/nostr", "bitos-ai-net/nostr-ws"]
 nostr-payments = ["bitos-ai-net/nostr-payments"]
-p2p-quic = ["bitos-ai-net/p2p-quic"]
+p2p-quic = ["bitos-ai-net/p2p-quic", "dep:rustls-pemfile"]
 lan-mdns = ["bitos-ai-net/lan-mdns"]
-idle-guard = ["bitos-ai-net/idle-guard"]
+idle-guard = ["bitos-ai-net/idle-guard", "dep:sysinfo"]
 parquet = ["bitos-ai-data/parquet"]
 
 [dependencies]
+anyhow.workspace = true
+clap.workspace = true
+clap_complete.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tokio = { workspace = true, optional = true }
+rayon.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+toml = "0.8"
+toml_edit = "0.22"
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+memmap2.workspace = true
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pemfile = { version = "2", optional = true }
+webpki-roots = "0.26"
+data-encoding = "2"
+libc = "0.2"
+unicode-width.workspace = true
+sysinfo = { version = "0.33", optional = true }
 bitos-ai-core.workspace = true
 bitos-ai-backend.workspace = true
 bitos-ai-tokenizer.workspace = true
 bitos-ai-model.workspace = true
+bitos-ai-store.workspace = true
 bitos-ai-data.workspace = true
 bitos-ai-train.workspace = true
 bitos-ai-infer.workspace = true
 bitos-ai-quant.workspace = true
 bitos-ai-net.workspace = true
-bitos-ai-api.workspace = true
+bitos-ai-api = { workspace = true, optional = true }
+bitos-ai-sdk.workspace = true
+
+[dev-dependencies]
+futures-util.workspace = true
+rustls-pemfile = "2"
+tungstenite = { version = "0.29", features = ["handshake"] }
+
+[lints]
+workspace = true

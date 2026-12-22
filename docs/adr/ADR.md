@@ -1,6 +1,6 @@
 # Architecture Decision Records (ADR) — BitOS Intelligence
 
-This document records the core architectural decisions for **BitOS Intelligence** (`bitoslabs/bitos-intelligence`).
+This document records the core architectural decisions for **BitOS Intelligence** (`bitoslabs/bitos-ai`).
 
 ---
 

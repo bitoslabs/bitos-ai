@@ -1,0 +1,282 @@
+<script lang="ts">
+  import { Layers, Lock, Send } from "@lucide/svelte";
+  import { onMount } from "svelte";
+  import Badge from "$components/Badge.svelte";
+  import Button from "$components/Button.svelte";
+  import Card from "$components/Card.svelte";
+  import Toggle from "$components/Toggle.svelte";
+  import type { JobRecord } from "$lib/types";
+  import { formatBytes, formatNumber } from "$lib/utils";
+  import { jobs } from "$state/jobs.svelte";
+  import { ui } from "$state/ui.svelte";
+  import {
+    clearTaskPrefill,
+    estimatePayloadBytes,
+    isValidService,
+    JOB_SERVICE_OPTIONS,
+    readTaskPrefill,
+    serviceLabel,
+  } from "./tasks-helpers";
+
+  let {
+    onsubmitted,
+  }: {
+    onsubmitted?: (job: JobRecord) => void;
+  } = $props();
+
+  let service = $state("general-compute");
+  let prompt = $state("");
+  let blossomHash = $state("");
+  let bidSats = $state(0);
+  let split = $state(false);
+  let chunks = $state(4);
+  let e2ee = $state(true);
+  let submitting = $state(false);
+  let prefillNode = $state<string | null>(null);
+  let prefillService = $state<string | null>(null);
+
+  const serviceHint = $derived(
+    JOB_SERVICE_OPTIONS.find((option) => option.value === service)?.hint ?? "Custom service identifier.",
+  );
+  const fullPrompt = $derived.by(() => {
+    const message = prompt.trim();
+    const blossom = blossomHash.trim();
+    if (blossom && message) return `${message}\n\nBlossom: ${blossom}`;
+    if (blossom) return `Blossom: ${blossom}`;
+    return message;
+  });
+  const payloadBytes = $derived(estimatePayloadBytes(fullPrompt));
+  const safeBid = $derived(Number.isFinite(bidSats) ? Math.max(0, Math.round(bidSats)) : 0);
+  const effectiveChunks = $derived(split ? Math.min(32, Math.max(2, Math.round(chunks) || 2)) : 1);
+  const perChunkSats = $derived(split ? safeBid / effectiveChunks : safeBid);
+  const canSubmit = $derived(!submitting && fullPrompt.trim().length > 0);
+
+  const bidPresets = [0, 10, 50, 120];
+
+  onMount(() => {
+    const prefill = readTaskPrefill();
+    if (!prefill) return;
+    if (prefill.service && isValidService(prefill.service)) {
+      service = prefill.service;
+      prefillService = prefill.service;
+    }
+    if (prefill.node) prefillNode = prefill.node;
+    clearTaskPrefill();
+    if (prefill.node || prefill.service) {
+      ui.toast("Task prefill loaded", {
+        tone: "info",
+        description: [prefill.node, prefill.service].filter(Boolean).join(" · "),
+        dedupeKey: "task-prefill",
+      });
+    }
+  });
+
+  async function submit(): Promise<void> {
+    if (!canSubmit) return;
+    submitting = true;
+    try {
+      const job = await jobs.submitJob({
+        service,
+        prompt: fullPrompt,
+        bidSats: safeBid,
+        split,
+        chunks: effectiveChunks,
+        e2ee,
+        payloadBytes,
+      });
+      ui.toast("Job submitted", {
+        tone: "success",
+        description: `${serviceLabel(job.service)} · ${job.bidSats === 0 ? "free" : `${job.bidSats} sats`}`,
+        dedupeKey: "job-submit",
+      });
+      prompt = "";
+      blossomHash = "";
+      onsubmitted?.(job);
+    } catch (error) {
+      ui.toast("Submit failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Unknown error",
+        dedupeKey: "job-submit-error",
+      });
+    } finally {
+      submitting = false;
+    }
+  }
+</script>
+
+<Card
+  title="Submit job"
+  description="Publish a kind:5000 request or a kind:5050 Swarm request. Zero-bid jobs run on free community capacity."
+  icon={Send}
+  padded={true}
+>
+  {#if prefillNode || prefillService}
+    <div class="mb-4 flex flex-wrap items-center gap-2 rounded-[var(--radius-widget-sm)] border border-[var(--info-border)] bg-info-soft px-3 py-2 text-[11px] text-[var(--info)]">
+      <span class="font-semibold">Prefilled:</span>
+      {#if prefillNode}
+        <Badge tone="info">{prefillNode}</Badge>
+      {/if}
+      {#if prefillService}
+        <Badge tone="info">{serviceLabel(prefillService)}</Badge>
+      {/if}
+    </div>
+  {/if}
+
+  <form
+    class="space-y-4"
+    onsubmit={(event) => {
+      event.preventDefault();
+      void submit();
+    }}
+  >
+    <label class="block">
+      <span class="mb-1 block text-[11px] font-medium text-muted">Service</span>
+      <select class="input" aria-label="Job service" bind:value={service}>
+        {#each JOB_SERVICE_OPTIONS as option (option.value)}
+          <option value={option.value}>{option.label}</option>
+        {/each}
+      </select>
+      <span class="mt-1 block text-[10.5px] text-muted-2">{serviceHint}</span>
+    </label>
+
+    <label class="block">
+      <span class="mb-1 flex items-center justify-between gap-2">
+        <span class="text-[11px] font-medium text-muted">Prompt / payload</span>
+        <span class="font-mono text-[10px] text-muted-2">{formatBytes(payloadBytes)}</span>
+      </span>
+      <textarea
+        class="input h-auto min-h-[112px] resize-y py-2 leading-relaxed"
+        rows="4"
+        placeholder="Describe the task, paste input data, or reference a Blossom artifact…"
+        aria-label="Job prompt or payload"
+        bind:value={prompt}
+      ></textarea>
+    </label>
+
+    <label class="block">
+      <span class="mb-1 block text-[11px] font-medium text-muted">Blossom hash / input (optional)</span>
+      <input
+        class="input font-mono text-[11.5px]"
+        type="text"
+        placeholder="bafy… or sha256:… (attached to payload)"
+        aria-label="Blossom hash or input reference"
+        bind:value={blossomHash}
+      />
+      <span class="mt-1 block text-[10.5px] text-muted-2">
+        Large blobs stay on Blossom; only the content hash is referenced in the job request.
+      </span>
+    </label>
+
+    <div>
+      <div class="mb-1 flex items-center justify-between gap-2">
+        <label for="job-bid" class="text-[11px] font-medium text-muted">Bid (sats)</label>
+        <span class="text-[10.5px] text-muted-2">{safeBid === 0 ? "Free community job" : "Escrow locked on submit"}</span>
+      </div>
+      <input
+        id="job-bid"
+        class="input tabular"
+        type="number"
+        min="0"
+        step="1"
+        aria-label="Bid in sats"
+        bind:value={bidSats}
+      />
+      <div class="mt-1.5 flex flex-wrap gap-1.5">
+        {#each bidPresets as preset (preset)}
+          <button
+            type="button"
+            class="rounded-full border px-2.5 py-0.5 text-[10.5px] font-semibold transition-colors {safeBid === preset
+              ? 'border-[var(--accent-border)] bg-accent-soft text-accent'
+              : 'border-line bg-surface text-muted hover:text-fg'}"
+            aria-pressed={safeBid === preset}
+            onclick={() => (bidSats = preset)}
+          >
+            {preset === 0 ? "0 · Free" : `${preset} sats`}
+          </button>
+        {/each}
+      </div>
+    </div>
+
+    <div class="space-y-3 rounded-[var(--radius-widget-sm)] border border-line bg-surface p-3">
+      <Toggle
+        bind:checked={split}
+        label="Split across Swarm"
+        description="Pool mode: divide work into chunks and settle per verified chunk."
+      />
+      {#if split}
+        <label class="block border-t border-line pt-3">
+          <span class="mb-1 block text-[11px] font-medium text-muted">Chunk count</span>
+          <input
+            class="input tabular"
+            type="number"
+            min="2"
+            max="32"
+            step="1"
+            aria-label="Swarm chunk count"
+            bind:value={chunks}
+          />
+          <span class="mt-1 block text-[10.5px] text-muted-2">
+            {effectiveChunks} chunks · ~{formatNumber(perChunkSats, 1)} sats per verified chunk
+          </span>
+        </label>
+      {/if}
+      <div class="border-t border-line pt-3">
+        <Toggle
+          bind:checked={e2ee}
+          label="NIP-44 E2EE"
+          description="Encrypt the payload to the assigned worker (private DVM jobs need NIP-07)."
+        />
+      </div>
+    </div>
+
+    <div class="rounded-[var(--radius-widget)] border border-line bg-surface p-3.5">
+      <div class="mb-2 flex items-center justify-between gap-2">
+        <span class="text-[11px] font-semibold text-fg">Summary preview</span>
+        {#if safeBid === 0}
+          <Badge tone="accent">FREE</Badge>
+        {:else if split}
+          <Badge tone="info"><Layers class="size-3" /> SWARM</Badge>
+        {:else}
+          <Badge>PAID</Badge>
+        {/if}
+      </div>
+      <div class="grid grid-cols-2 gap-2.5 text-[11px]">
+        <div>
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">Payload</div>
+          <div class="mt-0.5 font-mono text-toned tabular">{formatNumber(payloadBytes)} bytes</div>
+        </div>
+        <div>
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">Estimated cost</div>
+          <div class="mt-0.5 font-mono font-semibold text-fg tabular">
+            {safeBid === 0 ? "0 sats (free)" : `${formatNumber(safeBid)} sats`}
+          </div>
+        </div>
+        <div>
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">Mode</div>
+          <div class="mt-0.5 text-toned">
+            {split ? `Swarm · ${effectiveChunks} chunks` : "Single provider"}
+          </div>
+        </div>
+        <div>
+          <div class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">Privacy</div>
+          <div class="mt-0.5 inline-flex items-center gap-1 text-toned">
+            {#if e2ee}
+              <Lock class="size-3 text-accent" /> NIP-44 E2EE
+            {:else}
+              Public request
+            {/if}
+          </div>
+        </div>
+      </div>
+      {#if split && safeBid > 0}
+        <p class="mt-2.5 border-t border-line pt-2 text-[10.5px] text-muted-2">
+          Escrow locks {formatNumber(safeBid)} sats and releases ~{formatNumber(perChunkSats, 1)} sats per verified chunk.
+        </p>
+      {/if}
+    </div>
+
+    <Button type="submit" variant="primary" icon={Send} loading={submitting} disabled={!canSubmit} class="w-full">
+      {submitting ? "Submitting…" : "Submit job"}
+    </Button>
+  </form>
+</Card>

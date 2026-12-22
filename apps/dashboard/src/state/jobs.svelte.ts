@@ -1,0 +1,506 @@
+import { DEMO_JOBS } from "$lib/demo-data";
+import type { JobRecord, MarketplaceEvent, ServiceType } from "$lib/types";
+import { uid } from "$lib/utils";
+import {
+  type NostrPoolClient,
+  parseFeedbackEvent,
+  parseJobRequestEvent,
+  parseResultEvent,
+} from "$services/nostr-client";
+import { auth } from "$state/auth.svelte";
+import { ui } from "$state/ui.svelte";
+
+export interface SubmitJobInput {
+  service: ServiceType;
+  prompt: string;
+  bidSats: number;
+  split: boolean;
+  chunks?: number;
+  e2ee?: boolean;
+  payloadBytes?: number;
+}
+
+export interface AutoAcceptRule {
+  enabled: boolean;
+  services: ServiceType[];
+  minBidSats: number;
+  modes: Array<"paid" | "free" | "pool">;
+  maxPayloadKb: number;
+}
+
+class JobsStore {
+  jobs = $state<JobRecord[]>(DEMO_JOBS.map((j) => ({ ...j, steps: [...j.steps] })));
+  demoMode = $state(true);
+  eventsConnected = $state(false);
+  eventsStatus = $state<"idle" | "connecting" | "open" | "reconnecting" | "closed">("idle");
+  activeFilter = $state<"all" | "active" | "settled" | "failed">("all");
+  swarmChunks = $state<
+    Record<
+      string,
+      Array<{
+        id: string;
+        worker: string;
+        status: "pending" | "running" | "verified" | "failed";
+        msats: number;
+        retries: number;
+      }>
+    >
+  >({
+    "demo-job-swarm-01": [
+      { id: "chunk-1", worker: "Mac mini M1", status: "verified", msats: 3000, retries: 0 },
+      { id: "chunk-2", worker: "Windows i3", status: "verified", msats: 3000, retries: 0 },
+      { id: "chunk-3", worker: "Mac mini M1", status: "verified", msats: 3000, retries: 1 },
+      { id: "chunk-4", worker: "Windows i3", status: "running", msats: 3000, retries: 0 },
+    ],
+  });
+  autoAccept = $state<AutoAcceptRule>({
+    enabled: false,
+    services: ["llm-inference"],
+    minBidSats: 0,
+    modes: ["free", "paid", "pool"],
+    maxPayloadKb: 64,
+  });
+  private stopEvents: (() => void) | null = null;
+  private unsubscribeNostr: (() => void) | null = null;
+
+  get activeJobs(): JobRecord[] {
+    return this.jobs.filter(
+      (j) => !["settled", "failed", "refunded", "cancelled"].includes(j.status),
+    );
+  }
+
+  get claimableTasks(): JobRecord[] {
+    return this.jobs.filter((j) => j.status === "submitted" && this.matchesAutoAccept(j));
+  }
+
+  get openTasksCount(): number {
+    return this.jobs.filter((j) => j.status === "submitted").length;
+  }
+
+  matchesAutoAccept(job: JobRecord): boolean {
+    const rule = this.autoAccept;
+    if (!rule.services.includes(job.service)) return false;
+    if (job.bidSats < rule.minBidSats) return false;
+    if (job.payloadBytes > rule.maxPayloadKb * 1024) return false;
+    return true;
+  }
+
+  upsertJob(job: JobRecord): void {
+    const idx = this.jobs.findIndex((j) => j.id === job.id);
+    if (idx >= 0) {
+      this.jobs = this.jobs.map((j, i) => (i === idx ? mergeJob(j, job) : j));
+    } else {
+      this.jobs = [job, ...this.jobs];
+      this.demoMode = false;
+    }
+  }
+
+  updateJob(
+    id: string,
+    patch: Partial<JobRecord>,
+    step?: { label: string; detail?: string },
+  ): void {
+    this.jobs = this.jobs.map((job) => {
+      if (job.id !== id) return job;
+      const steps = step
+        ? [...job.steps, { label: step.label, at: Date.now(), detail: step.detail }]
+        : job.steps;
+      return { ...job, ...patch, steps, updatedAt: Date.now() };
+    });
+  }
+
+  advanceDemoJob(id: string): void {
+    const job = this.jobs.find((j) => j.id === id);
+    if (!job) return;
+    if (job.status === "submitted") {
+      this.updateJob(
+        id,
+        { status: "claimed", worker: "demo-mac-mini-m1", progress: 0.1 },
+        { label: "Claimed by Mac mini M1" },
+      );
+    } else if (job.status === "claimed" || job.status === "running") {
+      const nextProgress = Math.min(1, job.progress + 0.2);
+      const chunksVerified = Math.min(job.chunksTotal, Math.round(nextProgress * job.chunksTotal));
+      this.updateJob(
+        id,
+        {
+          status: nextProgress >= 1 ? "verifying" : "running",
+          progress: nextProgress,
+          chunksVerified,
+        },
+        {
+          label:
+            nextProgress >= 1
+              ? "Stream complete · verifying"
+              : `Progress ${Math.round(nextProgress * 100)}%`,
+        },
+      );
+    } else if (job.status === "verifying") {
+      this.updateJob(
+        id,
+        {
+          status: "settled",
+          progress: 1,
+          chunksVerified: job.chunksTotal,
+          output: job.output ?? "Output verified and delivered.",
+        },
+        { label: `Settled · ${job.bidSats} sats` },
+      );
+    }
+  }
+
+  async submitJob(input: SubmitJobInput): Promise<JobRecord> {
+    const now = Date.now();
+    const jobId = uid("job");
+    const payloadBytes = input.payloadBytes ?? new TextEncoder().encode(input.prompt).length;
+    const job: JobRecord = {
+      id: jobId,
+      service: input.service,
+      requester: auth.npub ?? "local",
+      worker: null,
+      bidSats: Math.max(0, Math.round(input.bidSats)),
+      status: "submitted",
+      split: input.split,
+      payloadBytes,
+      createdAt: now,
+      updatedAt: now,
+      progress: 0,
+      chunksTotal: input.split ? Math.max(2, input.chunks ?? 4) : 1,
+      chunksVerified: 0,
+      prompt: input.prompt,
+      steps: [
+        {
+          label: input.split
+            ? "Swarm request submitted (kind:5050)"
+            : "Request submitted (kind:5000)",
+          at: now,
+        },
+      ],
+      e2ee: input.e2ee,
+    };
+    this.jobs = [job, ...this.jobs];
+    this.demoMode = false;
+    if (input.split) {
+      this.swarmChunks = {
+        ...this.swarmChunks,
+        [job.id]: Array.from({ length: job.chunksTotal }, (_, i) => ({
+          id: `chunk-${i + 1}`,
+          worker: "unassigned",
+          status: "pending" as const,
+          msats: job.chunksTotal > 0 ? Math.floor((job.bidSats * 1000) / job.chunksTotal) : 0,
+          retries: 0,
+        })),
+      };
+    }
+    if (input.split) {
+      return job;
+    }
+    const estimatedTokens = Math.max(1, Math.ceil(payloadBytes / 4));
+    const budgetMsats = Math.max(1000, job.bidSats * 1000);
+    try {
+      const receipt = (await auth.api.submitMarketplaceJob({
+        job_id: job.id,
+        requester_id: job.requester,
+        requirements: {
+          model: this.defaultModelForService(input.service),
+          min_vram_mb: 0,
+          max_latency_ms: null,
+          max_price_msats_per_1k_tokens: null,
+          min_compute_score: null,
+        },
+        tokens: { input_tokens: 1, max_output_tokens: estimatedTokens },
+        max_budget_msats: budgetMsats,
+        payment_rail: "Lightning",
+        max_wait_ms: 30_000,
+        created_at_ms: now,
+        now_ms: now,
+      })) as {
+        assignment?: { job_id?: string; worker_id?: string };
+        escrow?: { state?: string };
+      };
+      const assignedJobId = receipt?.assignment?.job_id ?? job.id;
+      const workerId = receipt?.assignment?.worker_id ?? null;
+      const finalJob: JobRecord = {
+        ...job,
+        id: assignedJobId,
+        worker: workerId,
+        status: "claimed",
+        progress: 0.05,
+        steps: [
+          ...job.steps,
+          {
+            label: workerId ? `Assigned to ${workerId}` : "Accepted by marketplace",
+            at: Date.now(),
+          },
+        ],
+      };
+      if (assignedJobId !== job.id) {
+        this.jobs = this.jobs.map((j) => (j.id === job.id ? finalJob : j));
+      } else {
+        this.jobs = this.jobs.map((j) => (j.id === job.id ? finalJob : j));
+      }
+      return finalJob;
+    } catch {
+      // Backend unavailable or no matching worker/escrow: keep local tracker state.
+      return job;
+    }
+  }
+
+  private defaultModelForService(service: ServiceType): string {
+    const defaults: Record<string, string> = {
+      "llm-inference": "seed",
+      "image-gen": "sdxl-turbo",
+      "iot-sensor": "esp32-sensor",
+      "data-relay": "relay",
+      "general-compute": "seed",
+    };
+    return defaults[service] ?? "seed";
+  }
+
+  startMarketplaceEvents(): void {
+    this.stopEvents?.();
+    this.eventsStatus = "connecting";
+    this.stopEvents = auth.api.subscribeMarketplaceEvents(
+      (event: MarketplaceEvent) => this.applyMarketplaceEvent(event),
+      (state) => {
+        this.eventsStatus = state;
+        this.eventsConnected = state === "open";
+      },
+    );
+  }
+
+  stopMarketplaceEvents(): void {
+    this.stopEvents?.();
+    this.stopEvents = null;
+    this.eventsConnected = false;
+    this.eventsStatus = "idle";
+  }
+
+  applyMarketplaceEvent(event: MarketplaceEvent): void {
+    const p = event.payload;
+    const type = event.type || String(p.type ?? "");
+    const at = Number(p.timestamp_ms ?? event.at);
+    if (type === "worker_updated") {
+      return;
+    }
+    if (type === "job_updated") {
+      const action = String(p.action ?? "updated");
+      const assignment = (p.assignment ?? {}) as Record<string, unknown>;
+      const escrow = (p.escrow ?? {}) as Record<string, unknown>;
+      const swarm = (p.swarm_job ?? null) as Record<string, unknown> | null;
+      const parent = (swarm?.parent ?? {}) as Record<string, unknown>;
+      const jobId = String(p.job_id ?? assignment.job_id ?? parent.job_id ?? "");
+      if (!jobId) return;
+      const mappedStatus: Record<string, JobRecord["status"]> = {
+        submitted: "claimed",
+        assigned: "claimed",
+        completed: "settled",
+        failed: "failed",
+        cancelled: "refunded",
+        expired: "refunded",
+        updated: "running",
+      };
+      const nextStatus = mappedStatus[action] ?? "running";
+      const workerId = assignment.worker_id ? String(assignment.worker_id) : null;
+      const existing = this.jobs.find((j) => j.id === jobId);
+      if (swarm && Array.isArray(swarm.chunks)) {
+        const chunks = (swarm.chunks as Array<Record<string, unknown>>).map((chunk, index) => {
+          const rentals = (chunk.submissions as Array<Record<string, unknown>> | undefined) ?? [];
+          const lastWorker =
+            rentals.length > 0 ? String(rentals[rentals.length - 1].worker_id ?? "") : "";
+          const rawStatus = String(chunk.status ?? "Pending").toLowerCase();
+          const status: "pending" | "running" | "verified" | "failed" =
+            rawStatus === "verified"
+              ? "verified"
+              : rawStatus === "timedout" || rawStatus === "failed"
+                ? "failed"
+                : rawStatus === "claimed" || rawStatus === "submitted"
+                  ? "running"
+                  : "pending";
+          return {
+            id: `chunk-${index + 1}`,
+            worker: String(chunk.assigned_worker ?? lastWorker ?? "unassigned") || "unassigned",
+            status,
+            msats: Number(chunk.payout_msats ?? 0),
+            retries: Number(chunk.attempts ?? 0),
+          };
+        });
+        this.swarmChunks = { ...this.swarmChunks, [jobId]: chunks };
+      }
+      const totalChunks = Number(parent.chunk_count ?? existing?.chunksTotal ?? 1);
+      if (existing) {
+        this.updateJob(
+          jobId,
+          {
+            status: action === "submitted" ? "claimed" : nextStatus,
+            worker: workerId ?? existing.worker,
+            progress: action === "completed" ? 1 : existing.progress,
+            chunksTotal: totalChunks,
+            receiptRef:
+              escrow.settlement_ref !== undefined && escrow.settlement_ref !== null
+                ? String(escrow.settlement_ref)
+                : existing.receiptRef,
+          },
+          {
+            label: `SSE job_updated · ${action}`,
+            detail: workerId ? `worker ${workerId}` : undefined,
+          },
+        );
+      } else {
+        const locked = Number(escrow.locked_msats ?? 0);
+        this.jobs = [
+          {
+            id: jobId,
+            service: String(parent.service ?? assignment.service ?? "general-compute"),
+            requester: String(parent.requester_id ?? escrow.requester_id ?? "unknown"),
+            worker: workerId,
+            bidSats: Math.round(locked / 1000),
+            status: action === "submitted" ? "claimed" : nextStatus,
+            split: Boolean(parent.split ?? swarm),
+            payloadBytes: Number(parent.payload_bytes ?? 0),
+            createdAt: Number(parent.created_at_ms ?? at),
+            updatedAt: at,
+            progress: action === "completed" ? 1 : 0,
+            chunksTotal: totalChunks,
+            chunksVerified: 0,
+            steps: [{ label: `SSE job_updated · ${action}`, at }],
+          },
+          ...this.jobs,
+        ];
+      }
+      return;
+    }
+    if (type === "chunk_progress") {
+      const jobId = String(p.job_id ?? "");
+      if (!jobId) return;
+      const index = Number(p.chunk_index ?? 0);
+      const total = Math.max(1, Number(p.total_chunks ?? this.swarmChunks[jobId]?.length ?? 1));
+      const verified = Math.max(0, Number(p.verified_chunks ?? 0));
+      const workerId = p.worker_id ? String(p.worker_id) : undefined;
+      const current =
+        this.swarmChunks[jobId] ??
+        Array.from({ length: total }, (_, i) => ({
+          id: `chunk-${i + 1}`,
+          worker: "unassigned",
+          status: "pending" as const,
+          msats: 0,
+          retries: 0,
+        }));
+      const normalized =
+        current.length === total
+          ? current
+          : Array.from(
+              { length: total },
+              (_, i) =>
+                current[i] ?? {
+                  id: `chunk-${i + 1}`,
+                  worker: "unassigned",
+                  status: "pending" as const,
+                  msats: 0,
+                  retries: 0,
+                },
+            );
+      const updatedChunks = normalized.map((chunk, i) =>
+        i === index
+          ? {
+              ...chunk,
+              status: (p.chunk_verified ? "verified" : "running") as typeof chunk.status,
+              worker: workerId ?? chunk.worker,
+            }
+          : chunk,
+      );
+      this.swarmChunks = { ...this.swarmChunks, [jobId]: updatedChunks };
+      const existing = this.jobs.find((j) => j.id === jobId);
+      if (existing) {
+        this.updateJob(
+          jobId,
+          {
+            status: p.job_complete ? "verifying" : "running",
+            chunksTotal: total,
+            chunksVerified: verified,
+            progress: Math.min(1, verified / total),
+          },
+          { label: `Chunk ${index + 1}/${total} ${p.chunk_verified ? "verified" : "submitted"}` },
+        );
+      }
+      return;
+    }
+    if (type === "settlement_recorded") {
+      const record = (p.record ?? {}) as Record<string, unknown>;
+      const split = (p.split_settlement ?? {}) as Record<string, unknown>;
+      const jobId = String(record.job_id ?? split.job_id ?? "");
+      if (!jobId) return;
+      const settled = Number(record.settled_msats ?? split.distributed_msats ?? 0);
+      const ref = String(record.proof_reference ?? split.settlement_ref ?? "");
+      const existing = this.jobs.find((j) => j.id === jobId);
+      if (existing) {
+        this.updateJob(
+          jobId,
+          { status: "settled", progress: 1, receiptRef: ref || existing.receiptRef },
+          { label: `Settlement recorded · ${settled} msats` },
+        );
+      }
+    }
+  }
+
+  subscribeNostr(client: NostrPoolClient, relayUrls: string[]): void {
+    this.unsubscribeNostr?.();
+    if (relayUrls.length === 0) return;
+    this.unsubscribeNostr = client.subscribe(
+      [{ kinds: [5000, 5050, 6000, 6050, 7000], limit: 100 }],
+      {
+        relays: relayUrls,
+        onEvent: (event) => {
+          if (event.kind === 5000 || event.kind === 5050) {
+            const parsed = parseJobRequestEvent(event);
+            if (parsed) {
+              this.upsertJob(parsed);
+              ui.toast("New claimable task", {
+                tone: "info",
+                description: `${parsed.service} · ${parsed.bidSats} sats`,
+                dedupeKey: `task-${parsed.id}`,
+              });
+            }
+          } else if (event.kind === 7000) {
+            const feedback = parseFeedbackEvent(event);
+            if (feedback) {
+              this.updateJob(
+                feedback.jobId,
+                { status: feedback.status, progress: feedback.progress },
+                { label: feedback.message || `Feedback: ${feedback.status}` },
+              );
+            }
+          } else {
+            const result = parseResultEvent(event);
+            if (result) {
+              this.updateJob(
+                result.jobId,
+                { status: result.status, output: result.output, progress: 1 },
+                { label: "Result received" },
+              );
+            }
+          }
+        },
+      },
+    );
+  }
+
+  unsubscribeNostrEvents(): void {
+    this.unsubscribeNostr?.();
+    this.unsubscribeNostr = null;
+  }
+
+  setAutoAccept(rule: Partial<AutoAcceptRule>): void {
+    this.autoAccept = { ...this.autoAccept, ...rule };
+  }
+}
+
+function mergeJob(existing: JobRecord, incoming: JobRecord): JobRecord {
+  const steps = [...existing.steps];
+  for (const step of incoming.steps) {
+    if (!steps.some((s) => s.label === step.label && s.at === step.at)) steps.push(step);
+  }
+  return { ...existing, ...incoming, steps };
+}
+
+export const jobs = new JobsStore();

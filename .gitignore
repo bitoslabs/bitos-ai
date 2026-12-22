@@ -5,6 +5,14 @@
 .idea/
 .vscode/
 
+# Local notes, scratch files, and Python caches
+/notes/
+/local-notes/
+/scratch/
+__pycache__/
+*.pyc
+.venv/
+
 # Large models, datasets, and training runs
 /data/*
 !/data/.gitkeep
@@ -19,10 +27,20 @@ logs/
 *.bin
 *.gguf
 *.ckpt
+*.btq
+*.btla
+*.part
 
-# Local secrets (e.g. Nostr nsec keys, API keys)
+# Local secrets (e.g. Nostr nsec keys, API keys, TLS keys)
 .env
-.env.local
+.env.*
+!.env.example
+!.env.e2e.example
 *.nsec
+*.key
+*.pem
+!crates/**/tests/fixtures/*.pem
+certs/
 
 /docs/archive
+device.md

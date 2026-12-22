@@ -7,3 +7,11 @@ repository.workspace = true
 
 [dependencies]
 bitos-ai-core.workspace = true
+memmap2.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+thiserror.workspace = true
+
+[lints]
+workspace = true

@@ -1,0 +1,30 @@
+# Raspberry Pi 5 (8 GB, ARM64 edge node) preset.
+#
+# Usage (from the repository root):
+#   make build-edge
+#   ./target/release/bitos-ai --config configs/rpi5-edge.toml worker --role auto --max-cycles 3
+#
+# Keep the edge profile lightweight: CPU SIMD + Q8/Q4 quantization + LAN mDNS +
+# Nostr + idle-guard. For an HTTP/Blossom/QUIC coordinator build add
+# `--features "http,ws,p2p-quic"` (see docs/E2E_MULTI_DEVICE.md).
+
+[device]
+backend = "cpu"
+threads = 4                 # Raspberry Pi 5 has 4 Cortex-A76 cores
+dtype = "f32"
+
+[model]
+preset = "nano"
+
+[network.nostr]
+enabled = false
+relays = []                 # offline/LAN-first by default; pass --relays for Nostr
+
+[worker]
+role = "auto"
+lan_mdns_discovery = true
+idle_only = true
+max_cpu_percent = 60
+max_ram_mb = 3072
+max_temp_celsius = 70
+pause_on_battery = false
