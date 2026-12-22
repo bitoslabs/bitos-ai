@@ -17,14 +17,20 @@
   import RelaysView from "$features/monitor/relays/RelaysView.svelte";
   import WalletView from "$features/wallet/WalletView.svelte";
   import { router } from "$lib/router.svelte";
-  import { NostrPoolClient } from "$services/nostr-client";
+  import { sharedNostrPoolClient } from "$services/nostr-client";
   import { auth } from "$state/auth.svelte";
+  import { hub } from "$state/hub.svelte";
   import { jobs } from "$state/jobs.svelte";
   import { nodes } from "$state/nodes.svelte";
   import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
 
-  const nostrClient = new NostrPoolClient();
+  const nostrClient = sharedNostrPoolClient;
+  nostrClient.setHooks({
+    onRelayEvent: (url) => relays.recordEvent(url),
+    onRelayConnect: (url) => relays.markConnected(url),
+    onRelayDisconnect: (url, reason) => relays.markDisconnected(url, reason),
+  });
   let started = false;
 
   onMount(() => {
@@ -36,6 +42,7 @@
     jobs.startMarketplaceEvents();
     nodes.subscribeNostr(nostrClient, relays.readUrls);
     jobs.subscribeNostr(nostrClient, relays.readUrls);
+    hub.subscribeNostr(nostrClient, relays.readUrls);
   });
 
   onDestroy(() => {
@@ -43,6 +50,7 @@
     jobs.stopMarketplaceEvents();
     jobs.unsubscribeNostrEvents();
     nodes.unsubscribeNostrEvents();
+    hub.unsubscribeNostrEvents();
     nostrClient.close();
   });
 
@@ -51,6 +59,7 @@
     if (!started) return;
     nodes.subscribeNostr(nostrClient, urls);
     jobs.subscribeNostr(nostrClient, urls);
+    hub.subscribeNostr(nostrClient, urls);
   });
 
   const views: Record<string, any> = {

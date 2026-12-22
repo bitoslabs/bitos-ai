@@ -372,6 +372,8 @@ export interface NostrEventLike {
 
 export interface JobRecord {
   id: string;
+  /** Signed NIP-90 event id when the request was published to Nostr relays. */
+  nostrEventId?: string;
   service: ServiceType;
   requester: string;
   worker: string | null;

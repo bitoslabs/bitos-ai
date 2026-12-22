@@ -195,3 +195,59 @@ describe("RelaysStore monitoring and cluster", () => {
     expect(relays.clusterLabel).toBeNull();
   });
 });
+
+describe("RelaysStore live pool integration", () => {
+  it("tracks pool connections and rolling event counts", async () => {
+    const relays = await freshRelays();
+    const url = "wss://relay.damus.io";
+    relays.markConnected(url);
+    expect(relays.statusFor(url).state).toBe("connected");
+    expect(relays.connectedCount).toBe(1);
+
+    relays.recordEvent(url);
+    relays.recordEvent(url);
+    expect(relays.statusFor(url).eventsPerMin).toBe(2);
+    relays.pruneEventRates();
+    expect(relays.statusFor(url).eventsPerMin).toBe(2);
+
+    relays.markDisconnected(url, "socket closed");
+    expect(relays.statusFor(url)).toMatchObject({ state: "error", lastError: "socket closed" });
+    expect(relays.connectedCount).toBe(0);
+    relays.recordEvent(url);
+    expect(relays.statusFor(url).eventsPerMin).toBe(2);
+  });
+
+  it("keeps a pool-connected relay online when a probe fails", async () => {
+    const relays = await freshRelays();
+    relays.markConnected("wss://bad.example");
+    await relays.probeOne("wss://bad.example");
+    expect(relays.statusFor("wss://bad.example")).toMatchObject({
+      state: "connected",
+      lastError: null,
+    });
+  });
+
+  it("reconciles pool status for configured relays only", async () => {
+    const relays = await freshRelays();
+    relays.syncPoolStatus(
+      new Map([
+        ["wss://relay.damus.io", true],
+        ["wss://unknown.example", true],
+      ]),
+    );
+    expect(relays.statusFor("wss://relay.damus.io").state).toBe("connected");
+    expect(relays.statusFor("wss://unknown.example").state).toBe("disconnected");
+
+    relays.syncPoolStatus(new Map([["wss://relay.damus.io", false]]));
+    expect(relays.statusFor("wss://relay.damus.io").state).toBe("disconnected");
+  });
+
+  it("clears event counters when a relay is removed", async () => {
+    const relays = await freshRelays();
+    const url = "wss://relay.damus.io";
+    relays.markConnected(url);
+    relays.recordEvent(url);
+    relays.removeRelay(url);
+    expect(relays.statusFor(url)).toMatchObject({ state: "disconnected", eventsPerMin: 0 });
+  });
+});

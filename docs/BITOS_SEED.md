@@ -185,6 +185,30 @@ python3 scripts/build_bitos_seed_dataset.py
   --output data/seed.safetensors
 ```
 
+### Instruct SFT pipeline (`bitos-seed-instruct`)
+
+`scripts/seed_instruct_pipeline.py` runs the same two-stage recipe (base SFT →
+focused identity SFT), verifies the base checkpoint/dataset/tokenizer hashes,
+gates the final checkpoint, and writes a `bitos-ai.seed-checkpoint-manifest.v1`
+manifest with a canonical `bitos-seed-instruct` ID and Hub publish plan:
+
+```bash
+python3 scripts/seed_instruct_pipeline.py run \
+  --base-model data/checkpoints/bitos-seed-base.safetensors --tier base \
+  --model-id bitos-seed-instruct --version 0.1.0 \
+  --sft-max-steps 314 --identity-max-steps 300 \
+  --gate-min-records 12 \
+  --work-dir data/seed_instruct/bitos-seed-instruct
+
+# Or via Make targets
+make seed-instruct-selftest
+make seed-instruct INSTRUCT_BASE_MODEL=data/seed.safetensors INSTRUCT_TIER=nano
+make seed-instruct-publish INSTRUCT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+Use `--skip-identity` for a single-stage SFT run or `--skip-train` to gate and
+manifest an existing `stage1.safetensors`/`instruct.safetensors` pair.
+
 ### Pretraining on the seed text shard
 
 ```bash
@@ -286,11 +310,35 @@ make seed-checkpoint-publish CHECKPOINT_ARGS="--relays wss://relay.example --blo
   non-production experiments with `--allow-failed-gate`).
 - Quantized `.btq` artifacts keep the same canonical model ID; the script
   derives the `q8_0`/`q4_0`/`q4_k` label from the `.btq` header and records it
-  in metadata/tags.
+  in metadata/tags. `scripts/seed_quantize_pipeline.py` generates and gates the
+  variants (see below).
 - The contributor `nsec` is passed to `hub publish` only via
   `BITOS_AI_NOSTR_NSEC` / `--nsec` and is never printed or written into the
   manifest. Weights are uploaded to Blossom and referenced by SHA-256; only
   the signed kind `31995` manifest goes to Nostr relays.
+
+### Quantized `.btq` variants
+
+```bash
+python3 scripts/seed_quantize_pipeline.py run \
+  --weights data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --model-id bitos-seed-nano --tier nano --version 0.1.0 \
+  --methods q8_0,q4_0,q4_k --gate-min-records 12 \
+  --work-dir data/seed_quantized/bitos-seed-nano
+```
+
+Each variant keeps the canonical model ID (`bitos-seed-nano`) and records its
+quantization in metadata/tags, has a per-variant `manifest.json` compatible
+with `scripts/seed_checkpoint.py publish`, and is evaluated with the held-out
+gate. Seed Nano results (12 records / 580 reference tokens; dense baseline NLL
+`9.6111`, ppl `14,929.46`):
+
+| Variant | Bytes | Compression | Mean NLL | Perplexity |
+| :--- | ---: | ---: | ---: | ---: |
+| `q8_0` | 13,735,568 | 3.76× | 9.6060 | 14,853.03 |
+| `q4_0` | 7,280,272 | 7.1× | 9.6238 | 15,121.08 |
+| `q4_k` | 7,280,272 | 7.1× | 9.6338 | 15,272.30 |
 
 ---
 

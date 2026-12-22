@@ -1,13 +1,17 @@
 import { DEMO_JOBS } from "$lib/demo-data";
-import type { JobRecord, MarketplaceEvent, ServiceType } from "$lib/types";
-import { uid } from "$lib/utils";
+import type { JobRecord, MarketplaceEvent, NostrEventLike, ServiceType } from "$lib/types";
+import { shortKey, uid } from "$lib/utils";
 import {
+  KIND_JOB_REQUEST,
+  KIND_JOB_REQUEST_PARAM,
   type NostrPoolClient,
   parseFeedbackEvent,
   parseJobRequestEvent,
   parseResultEvent,
+  signEventWithNip07,
 } from "$services/nostr-client";
 import { auth } from "$state/auth.svelte";
+import { relays } from "$state/relays.svelte";
 import { ui } from "$state/ui.svelte";
 
 export interface SubmitJobInput {
@@ -62,6 +66,21 @@ class JobsStore {
   });
   private stopEvents: (() => void) | null = null;
   private unsubscribeNostr: (() => void) | null = null;
+  private nostrClient: NostrPoolClient | null = null;
+  /** Once a real request exists, demo fixtures are dropped for good. */
+  private liveMode = false;
+
+  private enterLiveMode(): void {
+    if (this.liveMode) return;
+    this.liveMode = true;
+    this.jobs = [];
+    this.swarmChunks = {};
+  }
+
+  /** Resolve a job by local id or by its published NIP-90 event id. */
+  private findJob(id: string): JobRecord | undefined {
+    return this.jobs.find((j) => j.id === id || j.nostrEventId === id);
+  }
 
   get activeJobs(): JobRecord[] {
     return this.jobs.filter(
@@ -86,9 +105,18 @@ class JobsStore {
   }
 
   upsertJob(job: JobRecord): void {
-    const idx = this.jobs.findIndex((j) => j.id === job.id);
+    const idx = this.jobs.findIndex(
+      (j) => j.id === job.id || (j.nostrEventId !== undefined && j.nostrEventId === job.id),
+    );
     if (idx >= 0) {
+      const existing = this.jobs[idx];
       this.jobs = this.jobs.map((j, i) => (i === idx ? mergeJob(j, job) : j));
+      if (existing.id !== job.id && !this.swarmChunks[job.id] && this.swarmChunks[existing.id]) {
+        this.swarmChunks = {
+          ...this.swarmChunks,
+          [job.id]: this.swarmChunks[existing.id],
+        };
+      }
     } else {
       this.jobs = [job, ...this.jobs];
       this.demoMode = false;
@@ -101,7 +129,7 @@ class JobsStore {
     step?: { label: string; detail?: string },
   ): void {
     this.jobs = this.jobs.map((job) => {
-      if (job.id !== id) return job;
+      if (job.id !== id && job.nostrEventId !== id) return job;
       const steps = step
         ? [...job.steps, { label: step.label, at: Date.now(), detail: step.detail }]
         : job.steps;
@@ -153,7 +181,7 @@ class JobsStore {
     const now = Date.now();
     const jobId = uid("job");
     const payloadBytes = input.payloadBytes ?? new TextEncoder().encode(input.prompt).length;
-    const job: JobRecord = {
+    const initial: JobRecord = {
       id: jobId,
       service: input.service,
       requester: auth.npub ?? "local",
@@ -178,6 +206,26 @@ class JobsStore {
       ],
       e2ee: input.e2ee,
     };
+
+    // Publish the signed NIP-90 request to the configured write relays when possible.
+    const published = await this.publishRequestToRelays(initial, input);
+    const job: JobRecord = published
+      ? {
+          ...initial,
+          nostrEventId: published.id,
+          updatedAt: Date.now(),
+          steps: [
+            ...initial.steps,
+            {
+              label: `Published to ${relays.writeUrls.length} relay(s)`,
+              at: Date.now(),
+              detail: shortKey(published.id, 8),
+            },
+          ],
+        }
+      : initial;
+
+    this.enterLiveMode();
     this.jobs = [job, ...this.jobs];
     this.demoMode = false;
     if (input.split) {
@@ -191,8 +239,6 @@ class JobsStore {
           retries: 0,
         })),
       };
-    }
-    if (input.split) {
       return job;
     }
     const estimatedTokens = Math.max(1, Math.ceil(payloadBytes / 4));
@@ -234,15 +280,46 @@ class JobsStore {
           },
         ],
       };
-      if (assignedJobId !== job.id) {
-        this.jobs = this.jobs.map((j) => (j.id === job.id ? finalJob : j));
-      } else {
-        this.jobs = this.jobs.map((j) => (j.id === job.id ? finalJob : j));
-      }
+      this.jobs = this.jobs.map((j) => (j.id === job.id ? finalJob : j));
       return finalJob;
     } catch {
       // Backend unavailable or no matching worker/escrow: keep local tracker state.
       return job;
+    }
+  }
+
+  /**
+   * Sign and publish a NIP-90 request (`kind: 5000` / `5050`) to the write relays.
+   * Requires a NIP-07 signer; E2EE requests wait until a provider X25519 key is known.
+   */
+  private async publishRequestToRelays(
+    job: JobRecord,
+    input: SubmitJobInput,
+  ): Promise<NostrEventLike | null> {
+    if (!this.nostrClient || auth.mode !== "nip07") return null;
+    const relayUrls = relays.writeUrls;
+    if (relayUrls.length === 0 || input.e2ee) return null;
+    try {
+      const tags: string[][] = [
+        ["i", input.prompt, "text"],
+        ["service", input.service],
+        ["bid", String(Math.max(0, Math.round(job.bidSats * 1000))), "msats"],
+        ["output", "text/plain"],
+      ];
+      if (input.split) {
+        tags.push(["split", "true"], ["chunks", String(job.chunksTotal)]);
+      }
+      const signed = await signEventWithNip07({
+        kind: input.split ? KIND_JOB_REQUEST_PARAM : KIND_JOB_REQUEST,
+        created_at: Math.floor(job.createdAt / 1000),
+        tags,
+        content: "",
+      });
+      await this.nostrClient.publish(relayUrls, signed);
+      return signed;
+    } catch {
+      // Signing or publishing failed: the request still exists locally.
+      return null;
     }
   }
 
@@ -302,7 +379,7 @@ class JobsStore {
       };
       const nextStatus = mappedStatus[action] ?? "running";
       const workerId = assignment.worker_id ? String(assignment.worker_id) : null;
-      const existing = this.jobs.find((j) => j.id === jobId);
+      const existing = this.findJob(jobId);
       if (swarm && Array.isArray(swarm.chunks)) {
         const chunks = (swarm.chunks as Array<Record<string, unknown>>).map((chunk, index) => {
           const rentals = (chunk.submissions as Array<Record<string, unknown>> | undefined) ?? [];
@@ -348,6 +425,7 @@ class JobsStore {
         );
       } else {
         const locked = Number(escrow.locked_msats ?? 0);
+        this.enterLiveMode();
         this.jobs = [
           {
             id: jobId,
@@ -410,7 +488,7 @@ class JobsStore {
           : chunk,
       );
       this.swarmChunks = { ...this.swarmChunks, [jobId]: updatedChunks };
-      const existing = this.jobs.find((j) => j.id === jobId);
+      const existing = this.findJob(jobId);
       if (existing) {
         this.updateJob(
           jobId,
@@ -432,7 +510,7 @@ class JobsStore {
       if (!jobId) return;
       const settled = Number(record.settled_msats ?? split.distributed_msats ?? 0);
       const ref = String(record.proof_reference ?? split.settlement_ref ?? "");
-      const existing = this.jobs.find((j) => j.id === jobId);
+      const existing = this.findJob(jobId);
       if (existing) {
         this.updateJob(
           jobId,
@@ -445,6 +523,7 @@ class JobsStore {
 
   subscribeNostr(client: NostrPoolClient, relayUrls: string[]): void {
     this.unsubscribeNostr?.();
+    this.nostrClient = client;
     if (relayUrls.length === 0) return;
     this.unsubscribeNostr = client.subscribe(
       [{ kinds: [5000, 5050, 6000, 6050, 7000], limit: 100 }],
@@ -454,6 +533,7 @@ class JobsStore {
           if (event.kind === 5000 || event.kind === 5050) {
             const parsed = parseJobRequestEvent(event);
             if (parsed) {
+              this.enterLiveMode();
               this.upsertJob(parsed);
               ui.toast("New claimable task", {
                 tone: "info",
@@ -463,20 +543,42 @@ class JobsStore {
             }
           } else if (event.kind === 7000) {
             const feedback = parseFeedbackEvent(event);
-            if (feedback) {
+            if (feedback && this.findJob(feedback.jobId)) {
+              const existing = this.findJob(feedback.jobId);
               this.updateJob(
                 feedback.jobId,
-                { status: feedback.status, progress: feedback.progress },
-                { label: feedback.message || `Feedback: ${feedback.status}` },
+                {
+                  status: feedback.status,
+                  // Workers rarely report a numeric progress; never regress it to 0.
+                  progress:
+                    feedback.progress > 0 ? feedback.progress : (existing?.progress ?? 0),
+                  output:
+                    feedback.content && feedback.content.length > (existing?.output?.length ?? 0)
+                      ? feedback.content
+                      : existing?.output,
+                },
+                {
+                  label: feedback.encrypted
+                    ? `Encrypted feedback: ${feedback.status}`
+                    : (feedback.message || `Feedback: ${feedback.status}`).slice(0, 120),
+                },
               );
             }
           } else {
             const result = parseResultEvent(event);
-            if (result) {
+            if (result && this.findJob(result.jobId)) {
+              const existing = this.findJob(result.jobId);
               this.updateJob(
                 result.jobId,
-                { status: result.status, output: result.output, progress: 1 },
-                { label: "Result received" },
+                {
+                  status: result.status,
+                  output: result.encrypted
+                    ? (existing?.output ??
+                      "[NIP-44 encrypted result — decrypt in your NIP-07 wallet]")
+                    : result.output,
+                  progress: 1,
+                },
+                { label: result.encrypted ? "Encrypted result received" : "Result received" },
               );
             }
           }
@@ -500,7 +602,15 @@ function mergeJob(existing: JobRecord, incoming: JobRecord): JobRecord {
   for (const step of incoming.steps) {
     if (!steps.some((s) => s.label === step.label && s.at === step.at)) steps.push(step);
   }
-  return { ...existing, ...incoming, steps };
+  return {
+    ...existing,
+    ...incoming,
+    // A relay event id never replaces the locally tracked job id.
+    id: existing.id,
+    nostrEventId:
+      existing.nostrEventId ?? (incoming.id !== existing.id ? incoming.id : incoming.nostrEventId),
+    steps,
+  };
 }
 
 export const jobs = new JobsStore();

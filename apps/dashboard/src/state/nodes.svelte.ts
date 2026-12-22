@@ -67,18 +67,22 @@ export function mergeNodes(
 }
 
 class NodesStore {
-  nodes = $state<NodeListing[]>(DEMO_NODES.map((n) => ({ ...n })));
-  demoMode = $state(true);
+  /** Worker profiles from the local marketplace API. */
+  apiNodes = $state<NodeListing[]>([]);
   loading = $state(false);
   lastError = $state<string | null>(null);
   lastSyncAt = $state<number | null>(null);
   private nostrNodes = $state.raw<Record<string, NodeListing>>({});
   private unsubscribeNostr: (() => void) | null = null;
 
+  /** Demo fixtures are shown only while neither live source has produced a node. */
+  get demoMode(): boolean {
+    return this.apiNodes.length === 0 && Object.keys(this.nostrNodes).length === 0;
+  }
+
   get all(): NodeListing[] {
-    const nostrList = Object.values(this.nostrNodes);
-    if (this.demoMode) return mergeNodes([], nostrList, this.nodes);
-    return mergeNodes(this.nodes, nostrList, []);
+    const live = mergeNodes(this.apiNodes, Object.values(this.nostrNodes), []);
+    return live.length > 0 ? live : DEMO_NODES.map((n) => ({ ...n }));
   }
 
   async refreshFromApi(): Promise<void> {
@@ -87,13 +91,10 @@ class NodesStore {
     try {
       const result = await auth.api.marketplaceWorkers();
       const workers = Array.isArray(result) ? result : (result.workers ?? []);
-      const mapped = workers.map(workerToNode);
-      this.nodes = mapped;
-      this.demoMode = mapped.length === 0;
+      this.apiNodes = workers.map(workerToNode);
       this.lastSyncAt = Date.now();
     } catch (error) {
       this.lastError = error instanceof Error ? error.message : "failed to load workers";
-      this.demoMode = true;
     } finally {
       this.loading = false;
     }
@@ -107,7 +108,6 @@ class NodesStore {
       onEvent: (event) => {
         const parsed = parseServiceEvent(event);
         this.nostrNodes = { ...this.nostrNodes, [parsed.id]: parsed };
-        if (Object.keys(this.nostrNodes).length > 0) this.demoMode = false;
         this.lastSyncAt = Date.now();
       },
     });

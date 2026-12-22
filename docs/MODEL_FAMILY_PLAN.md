@@ -227,7 +227,11 @@ weights inside relay events — ADR-004).
       full tier training and publication pending)
 
 ### Phase 3 — Instruct & domain fine-tunes
-- [ ] `bitos-seed-instruct` chat/business assistant from Base
+- [/] `bitos-seed-instruct` chat/business assistant from Base
+      (`scripts/seed_instruct_pipeline.py` + `make seed-instruct*` runs base +
+      identity SFT stages, held-out gate, checkpoint manifest/register/publish
+      plan; self-tested and smoke-verified from archived Nano base; real Base
+      training and publication pending)
 - [/] Domain LoRA/fine-tunes (`garden`, `farmer`, `livestock`,
       `live-commerce`, `marketplace`, `pharmacy`, `business`, `general-instruct`,
       `thai-lao`); merge/eval adapters
@@ -235,7 +239,12 @@ weights inside relay events — ADR-004).
       `.btla` adapters, merge Linear/TIES/DARE, gate merged checkpoints, and
       verify/prepare LoRA Swarm publish; smoke/self-tests run; reviewed domain
       training and publication pending)
-- [ ] Quantized `.btq` variants with unchanged model IDs
+- [x] Quantized `.btq` variants with unchanged model IDs
+      (`scripts/seed_quantize_pipeline.py` + `make seed-quantize*` quantizes
+      `q8_0`/`q4_0`/`q4_k`, gates each variant, and emits provenance/publish
+      manifests; verified on `seed` Nano: q8_0 3.76× NLL 9.6060 / ppl 14,853.03,
+      q4_0/q4_k 7.1× NLL 9.6238/9.6338 / ppl 15,121.08/15,272.30; no weights
+      committed to git per ADR-006)
 
 ### Phase 4 — Ecosystem & publication
 - [/] Hub/Blossom manifests, checksums, licenses, provenance for every artifact

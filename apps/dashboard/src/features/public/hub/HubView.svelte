@@ -5,8 +5,8 @@
   import Button from "$components/Button.svelte";
   import EmptyState from "$components/EmptyState.svelte";
   import PageHeader from "$components/PageHeader.svelte";
-  import { DEMO_HUB_ITEMS } from "$lib/demo-data";
   import { cn, formatBytes, formatNumber } from "$lib/utils";
+  import { hub } from "$state/hub.svelte";
   import HubDetailDrawer from "./HubDetailDrawer.svelte";
   import HubItemCard from "./HubItemCard.svelte";
   import StatTile from "$components/StatTile.svelte";
@@ -28,7 +28,7 @@
   let selectedId = $state<string | null>(null);
   let detailOpen = $state(false);
 
-  const validated = $derived(validateHubItems(DEMO_HUB_ITEMS));
+  const validated = $derived(validateHubItems(hub.all));
   const items = $derived(validated.items);
   const licenses = $derived(licenseOptions(items));
   const tags = $derived(tagOptions(items));
@@ -104,7 +104,11 @@
     icon={Package}
   >
     {#snippet actions()}
-      <Badge tone="warn">Demo index</Badge>
+      {#if hub.demoMode}
+        <Badge tone="warn">Demo index</Badge>
+      {:else}
+        <Badge tone="ok">Live relay index</Badge>
+      {/if}
       <Badge tone="ok">{items.length} schema-verified</Badge>
       {#if validated.rejected > 0}
         <Badge tone="err">{validated.rejected} invalid dropped</Badge>

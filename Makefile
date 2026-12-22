@@ -74,6 +74,22 @@ DOMAIN_MERGE_DOMAINS ?= garden,farmer
 DOMAIN_MERGE_METHOD ?= linear
 DOMAIN_ARGS ?=
 
+# Quantized variant release pipeline options (`scripts/seed_quantize_pipeline.py`)
+QUANT_MODEL ?= $(MODEL)
+QUANT_MODEL_ID ?= bitos-seed-nano
+QUANT_TIER ?= nano
+QUANT_METHODS ?= all
+QUANT_METHOD ?= q4_0
+QUANT_WORK_DIR ?= $(DATA_DIR)/seed_quantized/$(QUANT_MODEL_ID)
+QUANT_ARGS ?=
+
+# Instruct SFT pipeline options (`scripts/seed_instruct_pipeline.py`)
+INSTRUCT_BASE_MODEL ?= $(MODEL)
+INSTRUCT_TIER ?= nano
+INSTRUCT_MODEL_ID ?= bitos-seed-instruct
+INSTRUCT_WORK_DIR ?= $(DATA_DIR)/seed_instruct/$(INSTRUCT_MODEL_ID)
+INSTRUCT_ARGS ?=
+
 # Server / network options
 BIND ?= 127.0.0.1:8080
 ENDPOINT ?= http://$(BIND)
@@ -89,6 +105,8 @@ ARGS ?=
 	tier-selftest tier-pipeline tier-bench \
 	seed-checkpoint-selftest seed-checkpoint seed-checkpoint-publish \
 	seed-domain-selftest seed-domain seed-domain-merge seed-domain-publish \
+	seed-quantize-selftest seed-quantize seed-quantize-publish \
+	seed-instruct-selftest seed-instruct seed-instruct-publish \
 	bench-m1 eval chat chat-demo chat-model hello hello-lao serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
 	clean-artifacts check-corpus external-info build-ext run
@@ -136,6 +154,12 @@ help:
 	@echo "  make seed-domain-merge Merge domain adapters (DOMAIN_MERGE_METHOD=linear|ties|dare)"
 	@echo "  make seed-domain-publish  Publish gated adapters (DOMAIN_ARGS=\"--relays ... --blossom ...\")"
 	@echo "  make seed-domain-selftest Validate domain LoRA pipeline offline"
+	@echo "  make seed-quantize     Quantize/gate/manifest q8_0,q4_0,q4_k variants (same model ID)"
+	@echo "  make seed-quantize-publish  Publish a gated variant manifest (QUANT_METHOD=q4_0 QUANT_ARGS=...)"
+	@echo "  make seed-quantize-selftest Validate quantized variants pipeline offline"
+	@echo "  make seed-instruct     Run base+identity SFT, gate, and manifest bitos-seed-instruct"
+	@echo "  make seed-instruct-publish  Publish the instruct manifest (INSTRUCT_ARGS=--relays ... --blossom ...)"
+	@echo "  make seed-instruct-selftest Validate instruct SFT pipeline offline"
 	@echo "  make e2e-local         pipeline + non-interactive chat smoke"
 	@echo "  make eval              Evaluate $(MODEL)"
 	@echo "  make quantize          Quantize $(MODEL) -> $(QUANTIZED)"
@@ -374,6 +398,45 @@ seed-domain-publish:
 		--binary "$(abspath $(BIN))" \
 		--report "$(DOMAIN_WORK_DIR)/report.json" \
 		$(DOMAIN_ARGS)
+
+seed-quantize-selftest:
+	python3 scripts/seed_quantize_pipeline.py --self-test
+
+seed-quantize: $(BUILD_TARGET)
+	python3 scripts/seed_quantize_pipeline.py run \
+		--binary "$(abspath $(BIN))" \
+		--weights "$(QUANT_MODEL)" \
+		--tokenizer "$(TOKENIZER_LAO)" \
+		--model-id "$(QUANT_MODEL_ID)" \
+		--tier "$(QUANT_TIER)" \
+		--methods "$(QUANT_METHODS)" \
+		--work-dir "$(QUANT_WORK_DIR)" \
+		$(QUANT_ARGS)
+
+seed-quantize-publish:
+	python3 scripts/seed_checkpoint.py publish \
+		--binary "$(abspath $(BIN))" \
+		--manifest "$(QUANT_WORK_DIR)/$(QUANT_METHOD)/manifest.json" \
+		$(QUANT_ARGS)
+
+seed-instruct-selftest:
+	python3 scripts/seed_instruct_pipeline.py --self-test
+
+seed-instruct: $(BUILD_TARGET)
+	python3 scripts/seed_instruct_pipeline.py run \
+		--binary "$(abspath $(BIN))" \
+		--base-model "$(INSTRUCT_BASE_MODEL)" \
+		--tier "$(INSTRUCT_TIER)" \
+		--model-id "$(INSTRUCT_MODEL_ID)" \
+		--tokenizer "$(TOKENIZER_LAO)" \
+		--work-dir "$(INSTRUCT_WORK_DIR)" \
+		$(INSTRUCT_ARGS)
+
+seed-instruct-publish:
+	python3 scripts/seed_checkpoint.py publish \
+		--binary "$(abspath $(BIN))" \
+		--manifest "$(INSTRUCT_WORK_DIR)/manifest.json" \
+		$(INSTRUCT_ARGS)
 
 e2e: info test-e2e
 	@printf '/help\n/model\n/exit\n' | $(BIN) chat --mode local

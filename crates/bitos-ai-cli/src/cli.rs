@@ -854,10 +854,13 @@ pub struct EvalArgs {
     pub json: bool,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum QuantMethodArg {
+    #[value(name = "q8_0", alias = "q8-0")]
     Q8_0,
+    #[value(name = "q4_0", alias = "q4-0")]
     Q4_0,
+    #[value(name = "q4_k", alias = "q4k")]
     Q4K,
 }
 
@@ -3148,5 +3151,59 @@ mod tests {
             panic!("expected doctor subcommand");
         };
         assert_eq!(args.bundle, Some(PathBuf::from("/tmp/diag.tar.gz")));
+    }
+
+    #[test]
+    fn parses_quantize_canonical_methods_and_legacy_aliases() {
+        for (raw, expected) in [
+            ("q8_0", QuantMethodArg::Q8_0),
+            ("q4_0", QuantMethodArg::Q4_0),
+            ("q4_k", QuantMethodArg::Q4K),
+            ("q8-0", QuantMethodArg::Q8_0),
+            ("q4-0", QuantMethodArg::Q4_0),
+            ("q4k", QuantMethodArg::Q4K),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "bitos-ai",
+                "quantize",
+                "--input",
+                "model.safetensors",
+                "--output",
+                "model.btq",
+                "--method",
+                raw,
+            ])
+            .unwrap_or_else(|err| panic!("expected quantize method `{raw}` to parse: {err}"));
+            let Commands::Quantize(args) = parsed.command else {
+                panic!("expected quantize subcommand");
+            };
+            assert_eq!(args.method, expected, "method `{raw}` mapped incorrectly");
+        }
+        let default = Cli::try_parse_from([
+            "bitos-ai",
+            "quantize",
+            "--input",
+            "model.safetensors",
+            "--output",
+            "model.btq",
+        ])
+        .expect("default quantize method");
+        let Commands::Quantize(args) = default.command else {
+            panic!("expected quantize subcommand");
+        };
+        assert_eq!(args.method, QuantMethodArg::Q4_0);
+        assert!(
+            Cli::try_parse_from([
+                "bitos-ai",
+                "quantize",
+                "--input",
+                "model.safetensors",
+                "--output",
+                "model.btq",
+                "--method",
+                "bogus"
+            ])
+            .is_err()
+        );
     }
 }

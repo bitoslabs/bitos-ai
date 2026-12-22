@@ -120,6 +120,12 @@ Run `make help` to print all targets.
 | `make seed-domain-merge` | Merge domain adapters with Linear/TIES/DARE and gate |
 | `make seed-domain-publish` | Publish gated domain adapters to the LoRA Swarm |
 | `make seed-domain-selftest` | Offline domain LoRA pipeline self-test |
+| `make seed-instruct` | Run base+identity SFT, gate, and manifest `bitos-seed-instruct` |
+| `make seed-instruct-publish` | Publish the instruct manifest via Blossom/Nostr |
+| `make seed-instruct-selftest` | Offline instruct SFT pipeline self-test |
+| `make seed-quantize` | Quantize/gate/manifest `q8_0`,`q4_0`,`q4_k` `.btq` variants with unchanged IDs |
+| `make seed-quantize-publish` | Publish one gated variant manifest via Blossom/Nostr |
+| `make seed-quantize-selftest` | Offline quantized variants pipeline self-test |
 | `make chat` / `make chat-demo` | Interactive local chat with built-in demo model |
 | `make chat-model` | Interactive local chat with `MODEL` + tokenizer |
 | `make serve` | Start HTTP API server with `MODEL` |
@@ -501,6 +507,70 @@ make seed-domain DOMAIN=garden,farmer DOMAIN_ARGS="--max-steps 50"
 make seed-domain-merge DOMAIN_MERGE_DOMAINS=garden,farmer DOMAIN_MERGE_METHOD=ties
 make seed-domain-publish DOMAIN_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
 ```
+
+### Instruct SFT pipeline (`MODEL_FAMILY_PLAN` Phase 3)
+
+`scripts/seed_instruct_pipeline.py` builds `bitos-seed-instruct` from a base
+checkpoint with the two-stage recipe (all-domain SFT then focused identity
+SFT), verifies artifact/dataset hashes, runs the held-out gate on the final
+checkpoint, and writes a `bitos-ai.seed-checkpoint-manifest.v1` manifest plus
+Hub publish plan. Use `--skip-identity` for a single SFT stage or `--skip-train`
+to gate existing outputs.
+
+```bash
+python3 scripts/seed_instruct_pipeline.py --self-test
+
+python3 scripts/seed_instruct_pipeline.py run \
+  --base-model data/checkpoints/bitos-seed-base.safetensors --tier base \
+  --model-id bitos-seed-instruct --version 0.1.0 \
+  --sft-max-steps 314 --identity-max-steps 300 \
+  --gate-min-records 12 \
+  --work-dir data/seed_instruct/bitos-seed-instruct
+
+python3 scripts/seed_checkpoint.py publish \
+  --manifest data/seed_instruct/bitos-seed-instruct/manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-instruct-selftest
+make seed-instruct INSTRUCT_BASE_MODEL=data/seed.safetensors INSTRUCT_TIER=nano
+make seed-instruct-publish INSTRUCT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+### Quantized `.btq` variants release pipeline (`MODEL_FAMILY_PLAN` Phase 3)
+
+`scripts/seed_quantize_pipeline.py` quantizes a `.safetensors` checkpoint into
+one or more `.btq` variants, keeps the canonical model ID unchanged (adding
+quantization metadata/tags), runs the held-out gate on every variant, and
+writes per-variant provenance manifests compatible with
+`seed_checkpoint.py publish`. `--register` is allowed when exactly one method
+is selected because the local store keys artifacts by canonical model ID.
+
+```bash
+python3 scripts/seed_quantize_pipeline.py --self-test
+
+python3 scripts/seed_quantize_pipeline.py run \
+  --weights data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --model-id bitos-seed-nano --tier nano --version 0.1.0 \
+  --methods q8_0,q4_0,q4_k --gate-min-records 12 \
+  --work-dir data/seed_quantized/bitos-seed-nano
+
+# Publish any gated variant through the checkpoint publish flow
+python3 scripts/seed_checkpoint.py publish \
+  --manifest data/seed_quantized/bitos-seed-nano/q4_0/manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-quantize-selftest
+make seed-quantize RELEASE=1 QUANT_ARGS="--gate-min-records 12"
+make seed-quantize-publish QUANT_METHOD=q4_0 QUANT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+Seed Nano baseline (12 records / 580 reference tokens): dense NLL `9.6111` /
+ppl `14,929.46`; `q8_0` 13,735,568 bytes (3.76×) NLL `9.6060` / ppl
+`14,853.03`; `q4_0` and `q4_k` 7,280,272 bytes (7.1×) NLL `9.6238` / `9.6338`
+and ppl `15,121.08` / `15,272.30`.
 
 ### Step 6 — Quantize (optional)
 

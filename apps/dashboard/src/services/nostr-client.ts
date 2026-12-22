@@ -1,5 +1,6 @@
 import type {
   HardwareKind,
+  HubItem,
   JobRecord,
   NodeListing,
   NodeMode,
@@ -10,6 +11,7 @@ import { shortKey, uid } from "$lib/utils";
 import { SimplePool, finalizeEvent, nip19, nip44, verifyEvent } from "nostr-tools";
 
 export const KIND_SERVICE_ANNOUNCEMENT = 31990;
+export const KIND_HUB_MANIFEST = 31995;
 export const KIND_JOB_REQUEST = 5000;
 export const KIND_JOB_REQUEST_PARAM = 5050;
 export const KIND_JOB_RESULT = 6000;
@@ -133,6 +135,10 @@ function normalizeHardware(
 }
 
 function parsePriceSats(raw: string | undefined, content: Record<string, unknown>): number {
+  const pricing = content.pricing as Record<string, unknown> | undefined;
+  const pricingMsats =
+    pricing && typeof pricing.amount_msats === "number" ? pricing.amount_msats : undefined;
+  if (pricingMsats !== undefined) return Math.max(0, Math.round(pricingMsats / 1000));
   const candidate = raw ?? content.price ?? content.price_sats ?? content.priceSats;
   if (typeof candidate === "number" && Number.isFinite(candidate)) return Math.max(0, candidate);
   if (typeof candidate === "string") {
@@ -142,17 +148,36 @@ function parsePriceSats(raw: string | undefined, content: Record<string, unknown
   return 0;
 }
 
+/** Parse a `pricing` tag formatted as `<amount_msats>:<unit>` (BitOS node announcements). */
+function parsePricingTag(raw: string | undefined): { msats: number; unit: string } | null {
+  if (!raw) return null;
+  const [amount, unit] = raw.split(":");
+  const msats = Number(amount);
+  if (!Number.isFinite(msats)) return null;
+  return { msats: Math.max(0, msats), unit: (unit ?? "").trim() };
+}
+
 /** Parse a NIP-90 / 31990 kind:31990 service & node capability event into a NodeListing. */
 export function parseServiceEvent(event: NostrEventLike): NodeListing {
   const content = safeJson(event.content);
   const tags = tagValues(event, "t").map((t) => t.toLowerCase());
+  const serviceTypes = Array.isArray(content.service_types)
+    ? (content.service_types as unknown[]).map(String)
+    : [];
   const service = normalizeService(
-    tagValue(event, "service") ?? (content.service as string | undefined),
+    tagValue(event, "service") ?? serviceTypes[0] ?? (content.service as string | undefined),
     tags,
   );
-  const priceSats = parsePriceSats(tagValue(event, "price"), content);
+  const pricingTag = parsePricingTag(tagValue(event, "pricing"));
+  const priceSats =
+    pricingTag !== null && pricingTag.unit !== "free"
+      ? Math.max(0, Math.round(pricingTag.msats / 1000))
+      : parsePriceSats(tagValue(event, "price"), content);
   const mode = normalizeMode(tagValue(event, "mode"), content, priceSats);
-  const hardware = normalizeHardware(tagValue(event, "hardware"), content);
+  const hardware = normalizeHardware(
+    tagValue(event, "hardware") ?? (content.hardware_class as string | undefined),
+    content,
+  );
   const models =
     tagValues(event, "model").length > 0
       ? tagValues(event, "model")
@@ -161,9 +186,10 @@ export function parseServiceEvent(event: NostrEventLike): NodeListing {
         : tagValue(event, "m")
           ? [tagValue(event, "m") as string]
           : [];
+  const quantTags = [...tagValues(event, "quantization"), ...tagValues(event, "quant")];
   const quantizations =
-    tagValues(event, "quantization").length > 0
-      ? tagValues(event, "quantization")
+    quantTags.length > 0
+      ? quantTags
       : Array.isArray(content.quantizations)
         ? (content.quantizations as unknown[]).map(String)
         : [];
@@ -182,6 +208,11 @@ export function parseServiceEvent(event: NostrEventLike): NodeListing {
     (content.display_name as string | undefined) ??
     `Node ${shortKey(event.pubkey, 6)}`;
   const d = tagValue(event, "d") ?? event.id;
+  const unit =
+    tagValue(event, "unit") ??
+    pricingTag?.unit ??
+    (content.unit as string | undefined) ??
+    "per-request";
 
   return {
     id: d,
@@ -193,7 +224,7 @@ export function parseServiceEvent(event: NostrEventLike): NodeListing {
     models,
     quantizations,
     priceSats,
-    unit: tagValue(event, "unit") ?? (content.unit as string | undefined) ?? "per-request",
+    unit,
     latencyMs: Number.isFinite(latencyMs) ? latencyMs : null,
     reliabilityBps,
     status,
@@ -205,6 +236,93 @@ export function parseServiceEvent(event: NostrEventLike): NodeListing {
   };
 }
 
+/** Parse a `kind: 31995` Hub manifest into a validated [`HubItem`] (ADR-004 / ADR-006). */
+export function parseHubManifestEvent(event: NostrEventLike): HubItem | null {
+  if (event.kind !== KIND_HUB_MANIFEST) return null;
+  const content = safeJson(event.content);
+  const rawKind = String(content.kind ?? "").toLowerCase();
+  const type: HubItem["type"] | null =
+    rawKind === "dataset"
+      ? "dataset"
+      : rawKind === "lora_adapter"
+        ? "lora"
+        : rawKind === "model"
+          ? "model"
+          : null;
+  if (!type) return null;
+  const id = typeof content.id === "string" ? content.id.trim() : "";
+  const license = typeof content.license === "string" ? content.license.trim() : "";
+  if (!id || !license) return null;
+
+  const files = Array.isArray(content.files)
+    ? (content.files as Array<Record<string, unknown>>)
+    : [];
+  const validFiles = files.filter(
+    (file) => typeof file.sha256 === "string" && /^[0-9a-f]{64}$/i.test(file.sha256),
+  );
+  if (validFiles.length === 0) return null;
+
+  const sha256 = String(validFiles[0].sha256);
+  const sizeBytes = validFiles.reduce((sum, file) => {
+    const size = Number(file.size_bytes);
+    return sum + (Number.isFinite(size) && size > 0 ? size : 0);
+  }, 0);
+  const mirrors = [
+    ...new Set(
+      validFiles.flatMap((file) =>
+        Array.isArray(file.mirrors) ? file.mirrors.map(String).filter(Boolean) : [],
+      ),
+    ),
+  ];
+  const version = typeof content.version === "string" ? content.version : "";
+  const languages = Array.isArray(content.languages) ? content.languages.map(String) : [];
+  const manifestTags = Array.isArray(content.tags) ? content.tags.map(String) : [];
+  const provenance = typeof content.provenance === "string" ? content.provenance.trim() : "";
+  const description =
+    [version ? `v${version}` : "", languages.length > 0 ? languages.join("/") : "", provenance]
+      .filter(Boolean)
+      .join(" · ") || `${type} artifact`;
+  const updatedAt =
+    Number(content.updated_at) > 0 ? Number(content.updated_at) * 1000 : event.created_at * 1000;
+
+  return {
+    id,
+    type,
+    name: id.split("/").pop() || id,
+    description,
+    license,
+    sha256,
+    sizeBytes,
+    tags: [...new Set([...manifestTags, ...languages])],
+    mirrors,
+    author:
+      (typeof content.publisher_pubkey === "string" && content.publisher_pubkey) || event.pubkey,
+    updatedAt,
+  };
+}
+
+/** Bid tag `[bid, amount, unit]`: Rust publishers send msats; legacy clients send sats. */
+function parseBidSats(event: NostrEventLike, content: Record<string, unknown>): number {
+  const bidTag = event.tags.find((t) => t[0] === "bid");
+  if (bidTag) {
+    const amount = Number(bidTag[1]);
+    if (Number.isFinite(amount)) {
+      const unit = (bidTag[2] ?? "").trim().toLowerCase();
+      if (unit === "msats" || unit === "msat") return Math.max(0, Math.round(amount / 1000));
+      return Math.max(0, amount);
+    }
+  }
+  const raw = content.bid_msats ?? content.bid ?? content.bid_sats ?? 0;
+  const value = Number(raw) || 0;
+  if (content.bid_msats !== undefined) return Math.max(0, Math.round(value / 1000));
+  return Math.max(0, value);
+}
+
+function isEncryptedEvent(event: NostrEventLike): boolean {
+  const value = tagValue(event, "encrypted");
+  return value !== undefined && value !== "" && value.toLowerCase() !== "false";
+}
+
 export function parseJobRequestEvent(event: NostrEventLike): JobRecord | null {
   if (event.kind !== KIND_JOB_REQUEST && event.kind !== KIND_JOB_REQUEST_PARAM) return null;
   const content = safeJson(event.content);
@@ -212,17 +330,27 @@ export function parseJobRequestEvent(event: NostrEventLike): JobRecord | null {
     tagValue(event, "service") ?? (content.service as string | undefined),
     [],
   );
-  const bidRaw = tagValue(event, "bid") ?? content.bid ?? content.bid_sats ?? 0;
-  const bidSats = Math.max(0, Number(bidRaw) || 0);
+  const bidSats = parseBidSats(event, content);
   const splitRaw = tagValue(event, "split") ?? content.split ?? false;
   const split = splitRaw === true || splitRaw === "true" || splitRaw === "1";
-  const payload = typeof event.content === "string" ? event.content : JSON.stringify(content);
+  const e2ee = isEncryptedEvent(event) || Boolean(content.encrypted);
+  // Rust publishers carry the prompt in the `i` input tag (ciphertext when encrypted).
+  const inputTag = tagValue(event, "i");
   const prompt =
     typeof content.prompt === "string"
       ? content.prompt
       : typeof content.input === "string"
         ? content.input
-        : undefined;
+        : !e2ee && inputTag !== undefined
+          ? inputTag
+          : e2ee
+            ? undefined
+            : typeof event.content === "string" && event.content.trim() !== ""
+              ? event.content
+              : undefined;
+  const payloadBytes =
+    new TextEncoder().encode(event.content).length +
+    (inputTag !== undefined ? new TextEncoder().encode(inputTag).length : 0);
   const createdAt = event.created_at * 1000;
   return {
     id: event.id,
@@ -232,7 +360,7 @@ export function parseJobRequestEvent(event: NostrEventLike): JobRecord | null {
     bidSats,
     status: "submitted",
     split,
-    payloadBytes: new TextEncoder().encode(payload).length,
+    payloadBytes,
     createdAt,
     updatedAt: createdAt,
     progress: 0,
@@ -240,7 +368,7 @@ export function parseJobRequestEvent(event: NostrEventLike): JobRecord | null {
     chunksVerified: 0,
     prompt,
     steps: [{ label: "Request published", at: createdAt }],
-    e2ee: Boolean(tagValue(event, "encrypted") ?? content.encrypted),
+    e2ee,
   };
 }
 
@@ -250,6 +378,9 @@ export interface FeedbackUpdate {
   status: JobRecord["status"];
   progress: number;
   message: string;
+  /** Plaintext partial output carried in the event content (snapshot, not a delta). */
+  content: string;
+  encrypted: boolean;
   at: number;
 }
 
@@ -258,22 +389,47 @@ export function parseFeedbackEvent(event: NostrEventLike): FeedbackUpdate | null
   const content = safeJson(event.content);
   const jobId = tagValue(event, "e") ?? (content.job_id as string | undefined) ?? "";
   if (!jobId) return null;
-  const statusRaw = String(tagValue(event, "status") ?? content.status ?? "running");
-  const status = (
-    [
-      "submitted",
-      "claimed",
-      "running",
-      "verifying",
-      "verified",
-      "settled",
-      "failed",
-      "refunded",
-      "cancelled",
-    ].includes(statusRaw)
-      ? statusRaw
-      : "running"
-  ) as JobRecord["status"];
+  const statusRaw = String(tagValue(event, "status") ?? content.status ?? "running").toLowerCase();
+  // Rust workers send `processing` / `partial` / `error`; dashboards send job statuses.
+  const statusMap: Record<string, JobRecord["status"]> = {
+    submitted: "submitted",
+    claimed: "claimed",
+    running: "running",
+    processing: "running",
+    partial: "running",
+    working: "running",
+    verifying: "verifying",
+    verify: "verifying",
+    verified: "verified",
+    done: "verified",
+    complete: "verified",
+    completed: "verified",
+    settled: "settled",
+    error: "failed",
+    failed: "failed",
+    refunded: "refunded",
+    cancelled: "cancelled",
+    canceled: "cancelled",
+  };
+  const status = statusMap[statusRaw] ?? "running";
+  const encrypted = isEncryptedEvent(event);
+  const rawContent = typeof event.content === "string" ? event.content : "";
+  const partial =
+    typeof content.partial_content === "string"
+      ? content.partial_content
+      : typeof content.content === "string"
+        ? content.content
+        : encrypted
+          ? ""
+          : rawContent.startsWith("{")
+            ? ""
+            : rawContent;
+  const message =
+    typeof content.message === "string"
+      ? content.message
+      : partial
+        ? partial
+        : String(tagValue(event, "status") ?? content.status ?? "");
   return {
     jobId,
     worker: event.pubkey,
@@ -282,7 +438,9 @@ export function parseFeedbackEvent(event: NostrEventLike): FeedbackUpdate | null
       0,
       Math.min(1, Number(content.progress ?? tagValue(event, "progress") ?? 0)),
     ),
-    message: String(content.message ?? tagValue(event, "status") ?? content.status ?? ""),
+    message,
+    content: encrypted ? "" : partial,
+    encrypted,
     at: event.created_at * 1000,
   };
 }
@@ -291,6 +449,7 @@ export function parseResultEvent(event: NostrEventLike): {
   jobId: string;
   worker: string;
   output: string;
+  encrypted: boolean;
   status: JobRecord["status"];
   at: number;
 } | null {
@@ -298,8 +457,10 @@ export function parseResultEvent(event: NostrEventLike): {
   const jobId = tagValue(event, "e") ?? "";
   if (!jobId) return null;
   const content = safeJson(event.content);
-  const output =
-    typeof content.output === "string"
+  const encrypted = isEncryptedEvent(event);
+  const output = encrypted
+    ? ""
+    : typeof content.output === "string"
       ? content.output
       : typeof content.result === "string"
         ? content.result
@@ -308,6 +469,7 @@ export function parseResultEvent(event: NostrEventLike): {
     jobId,
     worker: event.pubkey,
     output,
+    encrypted,
     status: event.kind === KIND_JOB_RESULT_PARAM ? "verified" : "settled",
     at: event.created_at * 1000,
   };
@@ -392,20 +554,49 @@ export function probeRelay(url: string, timeoutMs = 6000): Promise<RelayProbe> {
   });
 }
 
+export interface NostrPoolHooks {
+  /** Fired once per relay that delivered an event (before cross-relay dedupe). */
+  onRelayEvent?: (url: string, eventId: string) => void;
+  onRelayConnect?: (url: string) => void;
+  onRelayDisconnect?: (url: string, reason?: string) => void;
+}
+
 export interface SubscribeOptions {
   relays: string[];
   onEvent: (event: NostrEventLike) => void;
-  onRelayEvent?: (url: string, event: NostrEventLike) => void;
-  onClose?: () => void;
+  onRelayEvent?: (url: string, eventId: string) => void;
+  onClose?: (reasons: Array<{ url: string; reason: string }>) => void;
 }
 
 export class NostrPoolClient {
   private pool: SimplePool | null = null;
   private closers: Array<{ close: () => void }> = [];
+  private hooks: NostrPoolHooks;
+
+  constructor(hooks: NostrPoolHooks = {}) {
+    this.hooks = hooks;
+  }
+
+  /** Merge runtime hooks (e.g. relay-store callbacks) into the shared client. */
+  setHooks(hooks: NostrPoolHooks): void {
+    this.hooks = { ...this.hooks, ...hooks };
+  }
 
   private ensurePool(): SimplePool {
-    if (!this.pool) this.pool = new SimplePool({ enablePing: true, enableReconnect: true });
+    if (!this.pool) {
+      const pool = new SimplePool({ enablePing: true, enableReconnect: true });
+      // Connection hooks are public pool fields at runtime; the constructor type is narrower.
+      pool.onRelayConnectionSuccess = (url: string) => this.hooks.onRelayConnect?.(url);
+      pool.onRelayConnectionFailure = (url: string) =>
+        this.hooks.onRelayDisconnect?.(url, "connection failed");
+      this.pool = pool;
+    }
     return this.pool;
+  }
+
+  /** Live connection state for every relay the pool has opened. */
+  connectionStatus(): Map<string, boolean> {
+    return this.pool?.listConnectionStatus() ?? new Map<string, boolean>();
   }
 
   subscribe(filters: Array<Record<string, unknown>>, options: SubscribeOptions): () => void {
@@ -419,10 +610,22 @@ export class NostrPoolClient {
           if (event && typeof event.id === "string" && !verifyEvent(event as never)) return;
           options.onEvent(event);
         },
+        receivedEvent: (relay: { url?: string }, eventId: string) => {
+          const url = relay?.url;
+          if (!url) return;
+          this.hooks.onRelayEvent?.(url, eventId);
+          options.onRelayEvent?.(url, eventId);
+        },
         oneose: () => {
           // keep stream open
         },
-        onclose: () => options.onClose?.(),
+        onclose: (reasons: Array<{ url: string; reason: string }>) => {
+          for (const { url, reason } of reasons) {
+            if (!url || /closed by us/i.test(reason)) continue;
+            this.hooks.onRelayDisconnect?.(url, reason || undefined);
+          }
+          options.onClose?.(reasons);
+        },
       } as never,
     );
     this.closers.push(closer as unknown as { close: () => void });
@@ -451,7 +654,7 @@ export class NostrPoolClient {
       }
     }
     this.closers = [];
-    this.pool?.close([]);
+    this.pool?.destroy();
     this.pool = null;
   }
 }
@@ -498,3 +701,6 @@ export async function encryptNip44(
 }
 
 export { nip19 };
+
+/** Shared pool used by App subscriptions and one-shot services (e.g. DVM chat). */
+export const sharedNostrPoolClient = new NostrPoolClient();
