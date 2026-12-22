@@ -544,6 +544,16 @@ mod worker_impl {
         args: &WorkerArgs,
         p2p_ticket: Option<String>,
     ) -> NodeCapability {
+        let mut service_types: Vec<String> = Vec::new();
+        for raw in &args.services {
+            let service = raw.trim().to_ascii_lowercase();
+            if !service.is_empty() && !service_types.contains(&service) {
+                service_types.push(service);
+            }
+        }
+        if service_types.is_empty() {
+            service_types.push(bitos_ai_net::marketplace::SERVICE_LLM_INFERENCE.to_owned());
+        }
         NodeCapability {
             node_pubkey: keys.pubkey_hex(),
             models: vec!["bitos-nano".to_owned()],
@@ -555,7 +565,7 @@ mod worker_impl {
             x25519_pubkey_hex: Some(to_hex(&x25519_pubkey(keys))),
             status: NodeStatus::Offline,
             updated_at: 0,
-            service_types: vec![bitos_ai_net::marketplace::SERVICE_LLM_INFERENCE.to_owned()],
+            service_types,
             mode: bitos_ai_net::marketplace::ServiceMode::Free,
             pricing: bitos_ai_net::marketplace::ServicePricing::free(),
             hardware_class: if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
@@ -1252,6 +1262,7 @@ mod worker_impl {
         fn base_args() -> WorkerArgs {
             WorkerArgs {
                 role: "inference".to_owned(),
+                services: vec!["llm-inference".to_owned()],
                 layers: "auto".to_owned(),
                 model: None,
                 tokenizer: None,
@@ -1611,7 +1622,32 @@ mod worker_impl {
             assert_eq!(template.ram_mb, args.max_ram);
             assert_eq!(template.price_msats_per_1k_tokens, 0);
             assert_eq!(template.p2p_ticket, None);
+            assert_eq!(template.service_types, vec!["llm-inference".to_owned()]);
             assert!(template.x25519_pubkey_hex.is_some());
+        }
+
+        #[cfg(feature = "nostr")]
+        #[test]
+        fn capability_template_advertises_configured_services() {
+            let keys = NostrKeypair::generate_seeded(77);
+            let mut args = base_args();
+            args.services = vec![
+                " LLM-Inference ".to_owned(),
+                "embedding".to_owned(),
+                "embedding".to_owned(),
+                String::new(),
+            ];
+            let template = build_capability_template(&keys, &args, None);
+            assert_eq!(
+                template.service_types,
+                vec!["llm-inference".to_owned(), "embedding".to_owned()]
+            );
+            let capability =
+                NodeCapability::from_event(&template.to_signed_event(&keys).unwrap()).unwrap();
+            assert_eq!(
+                capability.service_types,
+                vec!["llm-inference".to_owned(), "embedding".to_owned()]
+            );
         }
 
         #[cfg(feature = "nostr")]

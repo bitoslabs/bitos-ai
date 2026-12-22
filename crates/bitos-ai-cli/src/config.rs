@@ -429,7 +429,10 @@ impl AppConfig {
                 }
                 Ok(())
             }
-            Commands::Info(_)
+            Commands::Data {
+                action: DataAction::Transform { .. },
+            }
+            | Commands::Info(_)
             | Commands::Config { .. }
             | Commands::Doctor(_)
             | Commands::Ps(_)

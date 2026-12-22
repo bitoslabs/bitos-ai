@@ -288,6 +288,65 @@ pub const fn finish_reason_str(reason: &StopReason) -> &'static str {
     }
 }
 
+/// `input` field of `POST /v1/embeddings` (string or array of strings).
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    Single(String),
+    Multiple(Vec<String>),
+}
+
+impl EmbeddingInput {
+    /// Expand into a text list preserving request order.
+    #[must_use]
+    pub fn into_texts(self) -> Vec<String> {
+        match self {
+            Self::Single(text) => vec![text],
+            Self::Multiple(texts) => texts,
+        }
+    }
+}
+
+/// Request payload for `POST /v1/embeddings` (T-16.1).
+#[derive(Debug, Clone, Deserialize)]
+pub struct EmbeddingRequest {
+    /// Model id; defaults to the active model when omitted.
+    #[serde(default)]
+    pub model: Option<String>,
+    /// Single string or batch of strings to embed.
+    pub input: EmbeddingInput,
+    /// Pooling strategy: `mean` (default) or `last_token`.
+    #[serde(default)]
+    pub pooling: Option<String>,
+    /// L2-normalize output vectors (default `true`).
+    #[serde(default)]
+    pub normalize: Option<bool>,
+}
+
+/// Single embedding object in `POST /v1/embeddings` response.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EmbeddingObject {
+    pub object: String,
+    pub embedding: Vec<f32>,
+    pub index: usize,
+}
+
+/// Token usage for `POST /v1/embeddings`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingUsage {
+    pub prompt_tokens: usize,
+    pub total_tokens: usize,
+}
+
+/// OpenAI-compatible `POST /v1/embeddings` response.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct EmbeddingResponse {
+    pub object: String,
+    pub data: Vec<EmbeddingObject>,
+    pub model: String,
+    pub usage: EmbeddingUsage,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

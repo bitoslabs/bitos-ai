@@ -11,6 +11,7 @@ pub mod nostr_corpus;
 #[cfg(feature = "parquet")]
 pub mod parquet;
 pub mod shard;
+pub mod transform;
 
 pub use clean::{
     CleaningStats, Language, QualityFilterConfig, TextCleaner, detect_language,
@@ -35,6 +36,9 @@ pub use parquet::{
     write_text_parquet_v2, write_text_parquet_with_compression, write_uncompressed_text_parquet,
 };
 pub use shard::{MmapShard, ShardMeta, ShardWriter};
+pub use transform::{
+    FileFormat, FileTransformer, TransformChunk, TransformConfig, TransformOutput,
+};
 
 /// Source of raw text corpora for pre-training or SFT.
 #[derive(Debug, Clone, PartialEq, Eq)]

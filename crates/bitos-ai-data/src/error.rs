@@ -33,6 +33,10 @@ pub enum DataError {
     #[error(transparent)]
     Tokenizer(#[from] TokenizerError),
 
+    /// Document format conversion, parsing, or chunking error.
+    #[error("transform error: {0}")]
+    Transform(String),
+
     /// Underlying I/O error.
     #[error("data I/O error: {0}")]
     Io(#[from] std::io::Error),

@@ -577,6 +577,21 @@ pub enum DataAction {
         #[arg(long, env = "BITOS_AI_DATA_OUTPUT")]
         output: PathBuf,
     },
+    /// Clean, convert, and chunk a document batch between supported formats.
+    Transform {
+        #[arg(long, env = "BITOS_AI_DATA_INPUT")]
+        input: PathBuf,
+        #[arg(long, env = "BITOS_AI_DATA_OUTPUT")]
+        output: PathBuf,
+        #[arg(long, default_value = "txt")]
+        from: String,
+        #[arg(long, default_value = "jsonl")]
+        to: String,
+        #[arg(long, default_value_t = 512)]
+        chunk_size: usize,
+        #[arg(long, default_value_t = false)]
+        no_clean: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -1409,6 +1424,15 @@ pub struct HubVerifyArgs {
 pub struct WorkerArgs {
     #[arg(long, env = "BITOS_AI_WORKER_ROLE", default_value = "auto")]
     pub role: String,
+    /// Comma-separated marketplace services advertised in `kind: 31990` capability heartbeats
+    /// (e.g. `llm-inference,embedding`).
+    #[arg(
+        long,
+        env = "BITOS_AI_WORKER_SERVICES",
+        value_delimiter = ',',
+        default_value = "llm-inference"
+    )]
+    pub services: Vec<String>,
     /// Layer assignment: `auto`, a count, or a half-open range `start..end` for `--role inference`.
     #[arg(long, env = "BITOS_AI_WORKER_LAYERS", default_value = "auto")]
     pub layers: String,

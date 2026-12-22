@@ -18,6 +18,7 @@ mod cmd_model;
 mod cmd_nostr;
 mod cmd_p2p;
 mod cmd_quantize;
+mod cmd_service;
 mod cmd_train;
 mod cmd_worker;
 mod config;
@@ -1325,6 +1326,7 @@ fn main() -> Result<()> {
                 wot_seed,
                 output,
             } => cmd_nostr::run_nostr_sync(relays, wot_seed.as_deref(), output)?,
+            DataAction::Transform { .. } => cmd_service::run_data_transform_action(action)?,
         },
         Commands::Train(args) => cmd_train::run_train(args)?,
         Commands::Eval(args) => run_eval(args)?,

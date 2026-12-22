@@ -362,6 +362,29 @@ impl TransformerLM {
         self.forward_internal(token_ids, batch_size, seq_len, None)
     }
 
+    /// Uncached forward pass returning final normalized hidden states of shape
+    /// `[batch_size, seq_len, d_model]` used for embedding extraction.
+    pub fn forward_hidden(
+        &self,
+        token_ids: &[usize],
+        batch_size: usize,
+        seq_len: usize,
+    ) -> ModelResult<Var> {
+        if seq_len > self.config.max_seq_len {
+            return Err(ModelError::ContextLengthExceeded {
+                seq_len,
+                max_seq_len: self.config.max_seq_len,
+            });
+        }
+        let mut h = self
+            .tok_embeddings
+            .forward(token_ids, [batch_size, seq_len])?;
+        for layer in &self.layers {
+            h = layer.forward(&h, &self.rope, 0, None)?;
+        }
+        Ok(self.final_norm.forward(&h)?)
+    }
+
     /// Uncached forward pass emulating reduced precision (`DType::F16`/`BF16`) compute,
     /// keeping master parameters in `FP32` with straight-through gradients.
     ///

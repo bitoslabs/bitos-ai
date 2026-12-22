@@ -382,23 +382,23 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-16`)
 
 **Goal:** Support **embedding, file-transform, OCR, transcribe, scrape, and image-gen** across the BitOS Marketplace without bloating `bitos-ai-core` or Raspberry Pi edge builds. Core lightweight tasks run natively in Rust; heavy/multimodal tasks run as pluggable sidecar workers exchanging **Blossom (BUD-01) SHA-256 hashes** over Nostr `kind: 31990 / 5000 / 6000 / 7000`.
 
-- [ ] **T-16.1 [P1]** **Native Embeddings Engine & OpenAI `/v1/embeddings` API** (`bitos-ai-infer`, `bitos-ai-api`):
+- [x] **T-16.1 [P1]** **Native Embeddings Engine & OpenAI `/v1/embeddings` API** (`bitos-ai-infer`, `bitos-ai-api`):
   - Expose pooling/embedding extraction from `TransformerLM` (mean/last-token pooling + optional L2 norm) and add `POST /v1/embeddings` compatible with OpenAI SDKs.
   - Advertise `service: embedding` via `kind: 31990` for local/distributed RAG (EN/TH/LO).
   - *DoD:* Unit/API tests verify deterministic normalized vectors, batching, and OpenAI-shaped JSON response.
-- [ ] **T-16.2 [P1]** **Native `file-transform` Swarm Service** (`bitos-ai-data`, `bitos-ai-net`, `bitos-ai-cli`):
+- [x] **T-16.2 [P1]** **Native `file-transform` Swarm Service** (`bitos-ai-data`, `bitos-ai-net`, `bitos-ai-cli`):
   - Expose document cleaning, format conversion (`.txt`/`.md`/`.json`/`.csv`/`.parquet`), and chunking as a reusable `service: file-transform` worker compatible with `split: true` Swarm jobs and Blossom inputs/outputs.
   - *DoD:* E2E test splits a document batch across 2+ workers, verifies SHA-256 output hashes, and returns aggregated chunks.
-- [ ] **T-16.3 [P1]** **Pluggable `ocr` Sidecar Worker Spec & Reference Client** (`bitos-ai-net`, `scripts/workers/`):
+- [x] **T-16.3 [P1]** **Pluggable `ocr` Sidecar Worker Spec & Reference Client** (`bitos-ai-net`, `scripts/workers/`):
   - Define wire contract for `service: ocr` (`kind: 5000` with Blossom image SHA-256 + `lang` param `lo,th,en` → `kind: 6000` extracted text/JSON bounding boxes).
   - Provide a lightweight external sidecar template (e.g. Python wrapping Tesseract / PaddleOCR) keeping Rust edge builds dependency-free.
   - *DoD:* Sidecar advertises `kind: 31990` (`service: ocr`), processes a sample image from Blossom, and publishes verified `kind: 6000` result.
-- [ ] **T-16.4 [P2]** **Pluggable `transcribe` Sidecar Worker (`per_sec` Audio-to-Text)** (`bitos-ai-net`, `scripts/workers/`):
+- [x] **T-16.4 [P2]** **Pluggable `transcribe` Sidecar Worker (`per_sec` Audio-to-Text)** (`bitos-ai-net`, `scripts/workers/`):
   - Define contract for `service: transcribe` (Blossom audio SHA-256 input, `per_sec` or `per_request` pricing, `kind: 7000` partial progress → `kind: 6000` transcript/SRT).
   - *DoD:* Mock/sidecar worker (e.g. `whisper.cpp`) passes contract test with exact duration-based pricing calculation.
-- [ ] **T-16.5 [P2]** **Sandboxed `scrape` Sidecar Worker with SSRF Guard** (`bitos-ai-net`, `scripts/workers/`):
+- [x] **T-16.5 [P2]** **Sandboxed `scrape` Sidecar Worker with SSRF Guard** (`bitos-ai-net`, `scripts/workers/`):
   - Define contract for `service: scrape` returning clean Markdown/JSON with strict URL allow/deny rules (block private RFC1918/loopback/metadata IPs, enforce response size and timeout caps).
   - *DoD:* Security tests verify loopback/private-IP URLs are rejected cleanly before fetching.
-- [ ] **T-16.6 [P2]** **Optional GPU `image-gen` Worker Adapter** (`bitos-ai-net`, `scripts/workers/`):
+- [x] **T-16.6 [P2]** **Optional GPU `image-gen` Worker Adapter** (`bitos-ai-net`, `scripts/workers/`):
   - Define contract for `service: image-gen` (prompt/negative_prompt/size/seed → Blossom PNG/WebP SHA-256 output, `per_request` sats pricing) targeting GPU providers (`sd.cpp` / ComfyUI / Flux bridge).
   - *DoD:* GPU worker template advertises `hardware_class: gpu-cuda` + `service: image-gen` and returns a verified Blossom artifact hash in `kind: 6000`.

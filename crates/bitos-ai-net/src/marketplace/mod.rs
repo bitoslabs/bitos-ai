@@ -41,8 +41,9 @@ pub use swarm::{
 };
 pub use types::{
     EscrowEntry, EscrowState, JobRequirements, MarketplaceJobRequest, PaymentRail, PricingUnit,
-    SERVICE_DATA_RELAY, SERVICE_GENERAL_COMPUTE, SERVICE_IMAGE_GEN, SERVICE_IOT_SENSOR,
-    SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing, SettlementRecord, TokenEstimate,
+    SERVICE_DATA_RELAY, SERVICE_EMBEDDING, SERVICE_FILE_TRANSFORM, SERVICE_GENERAL_COMPUTE,
+    SERVICE_IMAGE_GEN, SERVICE_IOT_SENSOR, SERVICE_LLM_INFERENCE, SERVICE_OCR, SERVICE_SCRAPE,
+    SERVICE_TRANSCRIBE, ServiceMode, ServicePricing, SettlementRecord, TokenEstimate,
     WorkerProfile, WorkerStatus,
 };
 
