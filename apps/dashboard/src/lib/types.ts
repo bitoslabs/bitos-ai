@@ -60,6 +60,9 @@ export interface NodeListing {
   reliabilityBps: number;
   status: "online" | "busy" | "idle_only" | "paused" | "offline" | "quarantined";
   region?: string;
+  /** Advertised capacity when the source reports it (worker profile / kind:31990 content). */
+  ramMb?: number | null;
+  vramMb?: number | null;
   source: "api" | "nostr" | "merged";
   eventId?: string;
   updatedAt: number;

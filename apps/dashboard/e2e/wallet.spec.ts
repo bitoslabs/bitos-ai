@@ -2,40 +2,27 @@ import { expect, test } from "@playwright/test";
 import { LIVE, gotoApp, mockApi, trackErrors } from "./helpers";
 
 test.describe("Wallet, escrow & split-sats ledger", () => {
-  test.skip(LIVE, "asserts deterministic demo ledger data");
+  test.skip(LIVE, "asserts the mocked empty ledger");
 
-  test("shows demo escrow locks, split-sats settlement verification and export buttons", async ({
+  test("shows genuinely empty ledger states when the API returns no rows", async ({
     page,
   }) => {
-    await mockApi(page); // /v1/payments/ledger returns empty => demo ledger fallback
+    await mockApi(page); // /v1/payments/ledger returns empty rows
     const errors = trackErrors(page);
     await gotoApp(page, "/wallet");
 
     await expect(page.getByRole("heading", { name: "Wallet · Escrow · Split-Sats" })).toBeVisible();
-    await expect(page.getByText("Demo data").first()).toBeVisible();
+    await expect(page.getByRole("heading", { name: "Demo data" })).toHaveCount(0);
+    await expect(page.getByText("demo-job-swarm-01", { exact: true })).toHaveCount(0);
 
-    // Active escrow lock + completed settlements from the demo ledger.
-    await expect(page.getByText("demo-job-swarm-01", { exact: true }).first()).toBeVisible();
     await expect(page.getByRole("heading", { name: "Active escrow locks" })).toBeVisible();
+    await expect(page.getByText("No escrow locks")).toBeVisible();
     await expect(page.getByRole("heading", { name: "Completed settlements" })).toBeVisible();
-    await expect(page.getByText("demo-swarm-settled-00", { exact: true }).first()).toBeVisible();
-    await expect(page.getByText("demo-job-paid-03", { exact: true }).first()).toBeVisible();
+    await expect(page.getByText("No settled payouts yet")).toBeVisible();
 
-    // Exact split-sats verification indicator and split count are rendered.
-    await expect(page.locator('[aria-label="Split sum verified"]').first()).toBeVisible();
-    await expect(page.getByText("4 splits").first()).toBeVisible();
-
-    // Redacted ledger export buttons.
+    // Export stays available but reports the empty ledger instead of exporting demo rows.
     const exportJson = page.getByRole("button", { name: "Export JSON" });
-    const exportCsv = page.getByRole("button", { name: "Export CSV" });
     await expect(exportJson).toBeVisible();
-    await expect(exportJson).toBeEnabled();
-    await expect(exportCsv).toBeVisible();
-    await expect(exportCsv).toBeEnabled();
-
-    // CSV export triggers a download with a ledger filename.
-    const [download] = await Promise.all([page.waitForEvent("download"), exportCsv.click()]);
-    expect(download.suggestedFilename()).toMatch(/^bitos-ledger-.*\.csv$/);
 
     // No wallet secrets are persisted in localStorage.
     const local = await page.evaluate(() => JSON.stringify(localStorage));

@@ -1,6 +1,31 @@
 import type { SplitPayout } from "$lib/types";
-import { verifySplitSum, wallet } from "$state/wallet.svelte";
-import { describe, expect, it } from "vitest";
+import { verifySplitSum } from "$state/wallet.svelte";
+import { afterEach, describe, expect, it, vi } from "vitest";
+
+async function freshWallet() {
+  vi.resetModules();
+  const mod = await import("$state/wallet.svelte");
+  return mod.wallet;
+}
+
+function jsonResponse(body: unknown): Response {
+  return {
+    ok: true,
+    status: 200,
+    statusText: "OK",
+    headers: { get: () => "application/json" },
+    async json() {
+      return body;
+    },
+    async text() {
+      return JSON.stringify(body);
+    },
+  } as unknown as Response;
+}
+
+afterEach(() => {
+  vi.unstubAllGlobals();
+});
 
 describe("verifySplitSum", () => {
   it("accepts exact split sums with zero rounding leak", () => {
@@ -51,9 +76,50 @@ describe("verifySplitSum", () => {
   });
 });
 
-describe("wallet demo ledger invariants", () => {
-  it("every demo settlement with splits sums exactly to its settled msats", () => {
-    expect(wallet.settlements.length).toBeGreaterThanOrEqual(2);
+describe("wallet ledger (real API data)", () => {
+  it("loads escrows and settlements from the ledger endpoint", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () =>
+        jsonResponse({
+          escrow_entries: [
+            {
+              job_id: "job-held",
+              requester_id: "npub1req",
+              worker_id: "swarm",
+              rail: "Lightning",
+              locked_msats: 50_000,
+              settled_msats: 0,
+              state: "Held",
+              created_at_ms: 1_700_000_000_000,
+              updated_at_ms: 1_700_000_000_000,
+              settlement_ref: null,
+            },
+          ],
+          settlements: [
+            {
+              job_id: "job-done",
+              requester_id: "npub1req",
+              worker_id: "w1",
+              rail: "Lightning",
+              settled_msats: 60_000,
+              proof_reference: "preimage:test",
+              settled_at_ms: 1_700_000_100_000,
+              splits: [
+                { worker_id: "w1", msats: 40_000 },
+                { worker_id: "w2", msats: 20_000 },
+              ],
+            },
+          ],
+        }),
+      ),
+    );
+    const wallet = await freshWallet();
+    await wallet.refreshLedger();
+    expect(wallet.demoMode).toBe(false);
+    expect(wallet.ledgerError).toBeNull();
+    expect(wallet.activeEscrowLockMsats).toBe(50_000);
+    expect(wallet.allSplits).toHaveLength(2);
     for (const settlement of wallet.settlements) {
       if (settlement.splits && settlement.splits.length > 0) {
         const check = verifySplitSum(settlement.settled_msats, settlement.splits);
@@ -63,20 +129,26 @@ describe("wallet demo ledger invariants", () => {
     }
   });
 
-  it("counts active escrow locks only for Held entries", () => {
-    const held = wallet.escrows
-      .filter((e) => e.state === "Held")
-      .reduce((sum, e) => sum + e.locked_msats, 0);
-    expect(wallet.activeEscrowLockMsats).toBe(held);
-    expect(wallet.activeEscrowLockMsats).toBeGreaterThan(0);
+  it("shows a genuinely empty ledger instead of demo rows", async () => {
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async () => jsonResponse({ escrow_entries: [], settlements: [] })),
+    );
+    const wallet = await freshWallet();
+    await wallet.refreshLedger();
+    expect(wallet.demoMode).toBe(false);
+    expect(wallet.escrows).toEqual([]);
+    expect(wallet.settlements).toEqual([]);
+    expect(wallet.activeEscrowLockMsats).toBe(0);
   });
 
-  it("flattens all split payouts for the ledger breakdown", () => {
-    const expectedCount = wallet.settlements.reduce((n, s) => n + (s.splits?.length ?? 0), 0);
-    expect(wallet.allSplits.length).toBe(expectedCount);
-    for (const split of wallet.allSplits) {
-      expect(split.msats).toBeGreaterThanOrEqual(0);
-      expect(typeof split.worker_id).toBe("string");
-    }
+  it("surfaces ledger errors without fabricating rows", async () => {
+    vi.stubGlobal("fetch", vi.fn().mockRejectedValue(new Error("connection refused")));
+    const wallet = await freshWallet();
+    await wallet.refreshLedger();
+    expect(wallet.ledgerError).toBeTruthy();
+    expect(wallet.demoMode).toBe(false);
+    expect(wallet.escrows).toEqual([]);
+    expect(wallet.settlements).toEqual([]);
   });
 });

@@ -74,10 +74,7 @@ export function emitSnapshotSuffix(
   return emitted + snapshot;
 }
 
-async function decryptPayload(
-  senderPubkey: string,
-  ciphertext: string,
-): Promise<string> {
+async function decryptPayload(senderPubkey: string, ciphertext: string): Promise<string> {
   const signer = getNip07();
   if (!signer?.nip44?.decrypt) {
     throw new Error(
@@ -134,8 +131,7 @@ export function runDvmChat(input: DvmChatRequest): Promise<{ requestId: string }
         () =>
           finish(
             new Error(
-              "No DVM worker responded within " +
-                `${Math.round(timeoutMs / 1000)}s. Is a bitos-ai DVM worker subscribed to these relays?`,
+              `No DVM worker responded within ${Math.round(timeoutMs / 1000)}s. Is a bitos-ai DVM worker subscribed to these relays?`,
             ),
           ),
         timeoutMs,

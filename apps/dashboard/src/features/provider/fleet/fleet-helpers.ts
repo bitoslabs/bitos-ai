@@ -12,14 +12,16 @@ export interface FleetThresholds {
 }
 
 export interface FleetTelemetry {
-  cpuPercent: number;
+  /** Null when no live source reports the value — never fabricated. */
+  cpuPercent: number | null;
   cpuCores: number;
-  ramUsedMb: number;
+  ramUsedMb: number | null;
+  /** Advertised/live total capacity; 0 when unknown. */
   ramTotalMb: number;
-  vramUsedMb: number;
+  vramUsedMb: number | null;
   vramTotalMb: number;
   vramUnified: boolean;
-  tempC: number;
+  tempC: number | null;
   thresholds: FleetThresholds;
   computeScore: number;
   activeModel: string;
@@ -64,6 +66,8 @@ export interface LiveSnapshot {
     cpuModel: string | null;
     cores: number | null;
     ramMb: number | null;
+    cpuPercent: number | null;
+    ramUsedMb: number | null;
   } | null;
   loadedModels: string[];
   loadedDetail: Array<{ id: string; adapter: string | null; idleSecs: number; ageSecs: number }>;
@@ -109,6 +113,11 @@ interface TelemetryOverride {
   cores?: number;
   activeModel?: string;
   thresholds?: Partial<FleetThresholds>;
+  /** Real measurements when a live source reports them; otherwise telemetry stays null. */
+  cpuPercent?: number | null;
+  tempC?: number | null;
+  ramUsedMb?: number | null;
+  vramUsedMb?: number | null;
 }
 
 export function hashString(input: string): number {
@@ -230,6 +239,10 @@ export function modeLabel(mode: NodeListing["mode"]): string {
   return "UNKNOWN";
 }
 
+function numberOrNull(value: unknown): number | null {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+
 export function buildLiveSnapshot(raw: NodeStatusResponse, fetchedAt: number): LiveSnapshot {
   const hw = raw.hardware && typeof raw.hardware === "object" ? raw.hardware : null;
   const hardware = hw
@@ -238,6 +251,9 @@ export function buildLiveSnapshot(raw: NodeStatusResponse, fetchedAt: number): L
         cpuModel: typeof hw.cpu_model === "string" ? hw.cpu_model : null,
         cores: typeof hw.cores === "number" ? hw.cores : null,
         ramMb: typeof hw.ram_mb === "number" ? hw.ram_mb : null,
+        // Optional fields: shown only when the serving node reports them.
+        cpuPercent: numberOrNull((hw as unknown as Record<string, unknown>).cpu_percent),
+        ramUsedMb: numberOrNull((hw as unknown as Record<string, unknown>).used_ram_mb),
       }
     : null;
   const modelsRaw = raw.models && typeof raw.models === "object" ? raw.models : null;
@@ -331,49 +347,15 @@ export function deriveTelemetry(
   override: TelemetryOverride = {},
 ): FleetTelemetry {
   const profile = hardwareProfile(node.hardware);
-  const ramTotalMb = Math.max(override.ramTotalMb ?? profile.ramMb, 0.25);
+  const live = override.live === true;
+  // Capacity comes from advertised/live totals only; unknown stays 0.
+  const ramTotalMb = Math.max(override.ramTotalMb ?? node.ramMb ?? 0, 0);
+  const vramTotalMb = Math.max(override.vramTotalMb ?? node.vramMb ?? 0, 0);
   const thresholds: FleetThresholds = {
     maxCpuPercent: override.thresholds?.maxCpuPercent ?? 50,
-    maxRamMb: Math.min(override.thresholds?.maxRamMb ?? 2048, Math.max(ramTotalMb, 0.25)),
+    maxRamMb: override.thresholds?.maxRamMb ?? (ramTotalMb > 0 ? ramTotalMb : 2048),
     maxTempC: override.thresholds?.maxTempC ?? 70,
   };
-  const rand = (salt: string): number => unitFromHash(node.id, salt);
-  let cpuPercent = 0;
-  let ramRatio = 0;
-  let tempC = 24;
-  let vramRatio = 0;
-
-  if (node.status === "idle_only") {
-    cpuPercent = 2 + rand("cpu") * 8;
-    ramRatio = 0.2 + rand("ram") * 0.18;
-    tempC = 32 + rand("temp") * 10;
-    vramRatio = 0.14 + rand("vram") * 0.12;
-  } else if (node.status === "busy") {
-    cpuPercent = 58 + rand("cpu") * 28;
-    ramRatio = 0.56 + rand("ram") * 0.26;
-    tempC = 58 + rand("temp") * 15;
-    vramRatio = 0.55 + rand("vram") * 0.28;
-  } else if (node.status === "paused") {
-    cpuPercent = 18 + rand("cpu") * 35;
-    ramRatio = 0.42 + rand("ram") * 0.25;
-    tempC = 68 + rand("temp") * 11;
-    vramRatio = 0.32 + rand("vram") * 0.22;
-  } else if (node.status === "online") {
-    cpuPercent = 8 + rand("cpu") * 26;
-    ramRatio = 0.28 + rand("ram") * 0.26;
-    tempC = 38 + rand("temp") * 16;
-    vramRatio = 0.26 + rand("vram") * 0.2;
-  } else {
-    cpuPercent = 0;
-    ramRatio = 0;
-    tempC = 24;
-    vramRatio = 0;
-  }
-
-  const vramTotalMb = Math.max(override.vramTotalMb ?? profile.vramMb, 0);
-  const ramUsedMb = ramTotalMb * ramRatio;
-  const vramUnified = profile.unified && vramTotalMb === 0;
-  const vramUsedMb = vramUnified ? ramUsedMb * 0.55 : vramTotalMb > 0 ? vramTotalMb * vramRatio : 0;
 
   const latencyPenalty = node.latencyMs ? clamp(node.latencyMs / 40, 0, 12) : 4;
   const busyBonus = node.status === "busy" ? 4 : 0;
@@ -383,26 +365,31 @@ export function deriveTelemetry(
     100,
   );
 
-  const layerSlices = ["layers 0–2", "layers 3–4", "layers 5–6"];
-  let layerSlice = layerSlices[hashString(node.id) % layerSlices.length];
-  if (node.hardware === "esp32") layerSlice = "sensor bridge · no layers";
-  else if (node.hardware === "gpu") layerSlice = "all layers 0–6";
+  const modelCount = node.models.length;
+  const layerSlice =
+    node.hardware === "esp32"
+      ? "sensor bridge · no layers"
+      : live
+        ? (node.models[0] ?? "no resident model reported")
+        : modelCount > 0
+          ? `${modelCount} advertised model${modelCount === 1 ? "" : "s"}`
+          : "no advertised models";
 
   const activeModel =
     override.activeModel ??
     node.models[0] ??
-    (node.hardware === "esp32" ? "MQTT / Serial bridge" : "bitos-seed-nano");
-  const live = override.live === true;
+    (node.hardware === "esp32" ? "MQTT / Serial bridge" : "—");
 
   return {
-    cpuPercent,
+    // Load/temp/usage are only reported by a live snapshot; never estimated.
+    cpuPercent: override.cpuPercent ?? null,
     cpuCores: override.cores ?? profile.cores,
-    ramUsedMb,
+    ramUsedMb: override.ramUsedMb ?? null,
     ramTotalMb,
-    vramUsedMb,
+    vramUsedMb: override.vramUsedMb ?? null,
     vramTotalMb,
-    vramUnified,
-    tempC,
+    vramUnified: profile.unified && vramTotalMb === 0,
+    tempC: override.tempC ?? null,
     thresholds,
     computeScore,
     activeModel,
@@ -415,8 +402,10 @@ export function deriveTelemetry(
 
 function pauseReasonFor(node: NodeListing, telemetry: FleetTelemetry): PauseReason {
   if (node.status === "paused") {
-    if (telemetry.tempC >= telemetry.thresholds.maxTempC) return "thermal";
-    if (telemetry.cpuPercent >= telemetry.thresholds.maxCpuPercent) return "load";
+    if (telemetry.tempC !== null && telemetry.tempC >= telemetry.thresholds.maxTempC)
+      return "thermal";
+    if (telemetry.cpuPercent !== null && telemetry.cpuPercent >= telemetry.thresholds.maxCpuPercent)
+      return "load";
     return "idle";
   }
   if (node.status === "idle_only") return "idle";
@@ -428,6 +417,8 @@ function liveOverride(node: NodeListing, snapshot: LiveSnapshot): TelemetryOverr
   const hw = snapshot.hardware;
   if (hw?.ramMb && hw.ramMb > 0) override.ramTotalMb = hw.ramMb;
   if (hw?.cores && hw.cores > 0) override.cores = hw.cores;
+  if (hw?.cpuPercent !== null && hw?.cpuPercent !== undefined) override.cpuPercent = hw.cpuPercent;
+  if (hw?.ramUsedMb !== null && hw?.ramUsedMb !== undefined) override.ramUsedMb = hw.ramUsedMb;
   if (snapshot.thresholds) {
     override.thresholds = {
       maxCpuPercent: snapshot.thresholds.maxCpuPercent,
@@ -533,26 +524,38 @@ export function buildMetrics(row: FleetRow): FleetMetric[] {
   const t = row.telemetry;
   const th = t.thresholds;
   const offline = row.status === "offline";
+  const noData = (label: string): FleetMetric => ({
+    key: label.toLowerCase() as FleetMetric["key"],
+    label,
+    value: "—",
+    percent: 0,
+    thresholdPercent: null,
+    hint: "no live telemetry",
+    flag: null,
+    tone: "muted",
+  });
 
-  const cpuOver = t.cpuPercent > th.maxCpuPercent;
-  const cpuNear = t.cpuPercent >= th.maxCpuPercent * 0.9;
+  const cpuOver = t.cpuPercent !== null && t.cpuPercent > th.maxCpuPercent;
+  const cpuNear = t.cpuPercent !== null && t.cpuPercent >= th.maxCpuPercent * 0.9 && !cpuOver;
   let cpuTone: MetricTone = "normal";
-  if (offline) cpuTone = "muted";
+  if (offline || t.cpuPercent === null) cpuTone = "muted";
   else if (row.pauseReason === "load") cpuTone = "err";
-  else if (cpuOver) cpuTone = "warn";
-  else if (cpuNear) cpuTone = "warn";
+  else if (cpuOver || cpuNear) cpuTone = "warn";
 
-  const ramPercent = t.ramTotalMb > 0 ? clamp((t.ramUsedMb / t.ramTotalMb) * 100, 0, 100) : 0;
+  const ramPercent =
+    t.ramUsedMb !== null && t.ramTotalMb > 0
+      ? clamp((t.ramUsedMb / t.ramTotalMb) * 100, 0, 100)
+      : 0;
   const ramGuardPercent =
     t.ramTotalMb > 0 ? clamp((th.maxRamMb / t.ramTotalMb) * 100, 0, 100) : 100;
-  const ramOver = t.ramUsedMb > th.maxRamMb + 0.0001;
+  const ramOver = t.ramUsedMb !== null && t.ramUsedMb > th.maxRamMb + 0.0001;
   let ramTone: MetricTone = "normal";
-  if (offline) ramTone = "muted";
+  if (offline || t.ramUsedMb === null) ramTone = "muted";
   else if (ramOver) ramTone = "warn";
   else if (ramPercent >= 90) ramTone = "warn";
 
   let vram: FleetMetric;
-  if (t.vramUnified) {
+  if (t.vramUnified && t.vramUsedMb !== null) {
     vram = {
       key: "vram",
       label: "VRAM · unified",
@@ -563,7 +566,7 @@ export function buildMetrics(row: FleetRow): FleetMetric[] {
       flag: ramOver ? "over guard" : null,
       tone: offline ? "muted" : ramTone,
     };
-  } else if (t.vramTotalMb > 0) {
+  } else if (t.vramTotalMb > 0 && t.vramUsedMb !== null) {
     const vramPercent = clamp((t.vramUsedMb / t.vramTotalMb) * 100, 0, 100);
     vram = {
       key: "vram",
@@ -575,59 +578,73 @@ export function buildMetrics(row: FleetRow): FleetMetric[] {
       flag: vramPercent >= 90 ? "high" : null,
       tone: offline ? "muted" : vramPercent >= 90 ? "warn" : "normal",
     };
-  } else {
+  } else if (t.vramTotalMb > 0) {
     vram = {
       key: "vram",
       label: "VRAM",
-      value: "CPU only",
+      value: `${formatMemMb(t.vramTotalMb)} advertised`,
       percent: 0,
       thresholdPercent: null,
-      hint: "no dedicated VRAM",
+      hint: "usage not reported",
       flag: null,
       tone: "muted",
     };
+  } else {
+    vram = noData("VRAM");
+    vram.hint = t.vramUnified
+      ? "unified memory · usage not reported"
+      : "no dedicated VRAM reported";
   }
 
-  const tempOver = t.tempC > th.maxTempC;
-  const tempNear = t.tempC >= th.maxTempC - 4;
+  const tempOver = t.tempC !== null && t.tempC > th.maxTempC;
+  const tempNear = t.tempC !== null && !tempOver && t.tempC >= th.maxTempC - 4;
   let tempTone: MetricTone = "normal";
-  if (offline) tempTone = "muted";
+  if (offline || t.tempC === null) tempTone = "muted";
   else if (row.pauseReason === "thermal") tempTone = "err";
-  else if (tempOver) tempTone = "warn";
-  else if (tempNear) tempTone = "warn";
+  else if (tempOver || tempNear) tempTone = "warn";
 
   return [
-    {
-      key: "cpu",
-      label: "CPU",
-      value: offline ? "—" : `${Math.round(t.cpuPercent)}%`,
-      percent: clamp(t.cpuPercent, 0, 100),
-      thresholdPercent: th.maxCpuPercent,
-      hint: `guard ≤ ${th.maxCpuPercent}% · ${t.cpuCores} cores`,
-      flag: offline ? null : cpuOver ? "over guard" : cpuTone === "warn" ? "near guard" : null,
-      tone: cpuTone,
-    },
-    {
-      key: "ram",
-      label: "RAM",
-      value: offline ? "—" : `${formatMemMb(t.ramUsedMb)} / ${formatMemMb(t.ramTotalMb)}`,
-      percent: offline ? 0 : ramPercent,
-      thresholdPercent: ramGuardPercent,
-      hint: `guard ≤ ${formatMemMb(th.maxRamMb)}`,
-      flag: offline ? null : ramOver ? "over guard" : null,
-      tone: ramTone,
-    },
+    t.cpuPercent === null || offline
+      ? { ...noData("CPU"), hint: `guard ≤ ${th.maxCpuPercent}% · ${t.cpuCores} cores` }
+      : {
+          key: "cpu",
+          label: "CPU",
+          value: `${Math.round(t.cpuPercent)}%`,
+          percent: clamp(t.cpuPercent, 0, 100),
+          thresholdPercent: th.maxCpuPercent,
+          hint: `guard ≤ ${th.maxCpuPercent}% · ${t.cpuCores} cores`,
+          flag: cpuOver ? "over guard" : cpuTone === "warn" ? "near guard" : null,
+          tone: cpuTone,
+        },
+    t.ramUsedMb === null || offline
+      ? {
+          ...noData("RAM"),
+          value: t.ramTotalMb > 0 ? `${formatMemMb(t.ramTotalMb)} advertised` : "—",
+          hint: "usage not reported",
+        }
+      : {
+          key: "ram",
+          label: "RAM",
+          value: `${formatMemMb(t.ramUsedMb)} / ${formatMemMb(t.ramTotalMb)}`,
+          percent: ramPercent,
+          thresholdPercent: ramGuardPercent,
+          hint: `guard ≤ ${formatMemMb(th.maxRamMb)}`,
+          flag: ramOver ? "over guard" : null,
+          tone: ramTone,
+        },
     vram,
-    {
-      key: "temp",
-      label: "Temp",
-      value: offline ? "—" : `${Math.round(t.tempC)}°C`,
-      percent: offline ? 0 : clamp(t.tempC, 0, 100),
-      thresholdPercent: th.maxTempC,
-      hint: `guard ≤ ${th.maxTempC}°C`,
-      flag: offline ? null : tempOver ? "over guard" : tempTone === "warn" ? "near guard" : null,
-      tone: tempTone,
-    },
+    t.tempC === null || offline
+      ? { ...noData("Temp"), hint: `guard ≤ ${th.maxTempC}°C` }
+      : {
+          key: "temp",
+          label: "Temp",
+          value: `${Math.round(t.tempC)}°C`,
+          percent: clamp(t.tempC, 0, 100),
+          thresholdPercent: th.maxTempC,
+          hint: `guard ≤ ${th.maxTempC}°C`,
+          flag: tempOver ? "over guard" : tempTone === "warn" ? "near guard" : null,
+          tone: tempTone,
+        },
   ];
 }
 
@@ -641,23 +658,27 @@ export function fleetAlert(row: FleetRow): {
       return {
         tone: "err",
         title: "Thermal pause",
-        detail: `Temperature ${Math.round(row.telemetry.tempC)}°C exceeds the ${row.telemetry.thresholds.maxTempC}°C idle-guard threshold.`,
+        detail: `Temperature ${Math.round(row.telemetry.tempC ?? 0)}°C exceeds the ${row.telemetry.thresholds.maxTempC}°C idle-guard threshold.`,
       };
     }
     if (row.pauseReason === "load") {
       return {
         tone: "warn",
         title: "Load pause",
-        detail: `CPU ${Math.round(row.telemetry.cpuPercent)}% is above the ${row.telemetry.thresholds.maxCpuPercent}% idle-guard threshold.`,
+        detail: `CPU ${Math.round(row.telemetry.cpuPercent ?? 0)}% is above the ${row.telemetry.thresholds.maxCpuPercent}% idle-guard threshold.`,
       };
     }
     return { tone: "warn", title: "Paused", detail: "Worker paused by the idle guard." };
   }
-  if (row.status === "busy" && row.telemetry.tempC > row.telemetry.thresholds.maxTempC) {
+  if (
+    row.status === "busy" &&
+    row.telemetry.tempC !== null &&
+    row.telemetry.tempC > row.telemetry.thresholds.maxTempC
+  ) {
     return {
       tone: "warn",
       title: "Thermal load high",
-      detail: `Temperature ${Math.round(row.telemetry.tempC)}°C is above the ${row.telemetry.thresholds.maxTempC}°C guard while busy.`,
+      detail: `Temperature ${Math.round(row.telemetry.tempC ?? 0)}°C is above the ${row.telemetry.thresholds.maxTempC}°C guard while busy.`,
     };
   }
   return { tone: "none", title: "", detail: "" };

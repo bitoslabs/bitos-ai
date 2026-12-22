@@ -20,87 +20,6 @@ import {
 import { auth } from "$state/auth.svelte";
 import { ui } from "$state/ui.svelte";
 
-const DEMO_ESCROWS: EscrowEntry[] = [
-  {
-    job_id: "demo-job-swarm-01",
-    requester_id: "npub1demo…requester",
-    worker_id: "swarm",
-    rail: "Lightning",
-    locked_msats: 120_000,
-    settled_msats: 0,
-    state: "Held",
-    created_at_ms: Date.now() - 184_000,
-    updated_at_ms: Date.now() - 12_000,
-    settlement_ref: null,
-  },
-  {
-    job_id: "demo-job-paid-03",
-    requester_id: "npub1demo…studio",
-    worker_id: "demo-rtx-gpu-pool",
-    rail: { Cashu: { mint_url: "https://mint.minibits.cash/Bitcoin" } },
-    locked_msats: 95_000,
-    settled_msats: 95_000,
-    state: "Released",
-    created_at_ms: Date.now() - 1_460_000,
-    updated_at_ms: Date.now() - 1_380_000,
-    settlement_ref: "preimage:demo-receipt-7f3a",
-  },
-];
-
-const DEMO_SETTLEMENTS: SettlementRecord[] = [
-  {
-    job_id: "demo-job-paid-03",
-    requester_id: "npub1demo…studio",
-    worker_id: "demo-rtx-gpu-pool",
-    rail: { Cashu: { mint_url: "https://mint.minibits.cash/Bitcoin" } },
-    settled_msats: 95_000,
-    proof_reference: "preimage:demo-receipt-7f3a",
-    settled_at_ms: Date.now() - 1_380_000,
-    splits: [
-      { worker_id: "demo-rtx-gpu-pool", msats: 95_000, reputation_bps: 9890, verified: true },
-    ],
-  },
-  {
-    job_id: "demo-swarm-settled-00",
-    requester_id: "npub1demo…requester",
-    worker_id: "swarm",
-    rail: "Lightning",
-    settled_msats: 120_000,
-    proof_reference: "preimage:demo-swarm-00",
-    settled_at_ms: Date.now() - 720_000,
-    splits: [
-      {
-        worker_id: "demo-mac-mini-m1",
-        chunk_id: "chunk-1",
-        msats: 40_000,
-        reputation_bps: 9820,
-        verified: true,
-      },
-      {
-        worker_id: "demo-win-i3",
-        chunk_id: "chunk-2",
-        msats: 30_000,
-        reputation_bps: 9110,
-        verified: true,
-      },
-      {
-        worker_id: "demo-mac-mini-m1",
-        chunk_id: "chunk-3",
-        msats: 40_000,
-        reputation_bps: 9820,
-        verified: true,
-      },
-      {
-        worker_id: "demo-win-i3",
-        chunk_id: "chunk-4",
-        msats: 10_000,
-        reputation_bps: 9110,
-        verified: true,
-      },
-    ],
-  },
-];
-
 /** Verify split payouts sum exactly to the settled total (zero rounding leak). */
 export function verifySplitSum(
   settledMsats: number,
@@ -119,12 +38,12 @@ class WalletStore {
   mockMode = $state(false);
   connecting = $state(false);
   balance = $state<WalletBalance>({ balanceMsats: 0, connected: false, rail: "lightning" });
-  escrows = $state<EscrowEntry[]>(DEMO_ESCROWS);
-  settlements = $state<SettlementRecord[]>(DEMO_SETTLEMENTS);
+  escrows = $state<EscrowEntry[]>([]);
+  settlements = $state<SettlementRecord[]>([]);
   splitSettlements = $state<SplitSettlement[]>([]);
   ledgerSummary = $state<PaymentsLedgerSummary | null>(null);
   transactions = $state<PaymentTransaction[]>([]);
-  demoMode = $state(true);
+  demoMode = $state(false);
   ledgerError = $state<string | null>(null);
   activeInvoice = $state<InvoiceInfo | null>(null);
   cashuToken = $state<CashuTokenInfo | null>(null);
@@ -206,23 +125,11 @@ class WalletStore {
       this.ledgerSummary = normalized.summary;
       this.escrows = normalized.escrows;
       this.settlements = normalized.settlements;
-      this.demoMode =
-        normalized.escrows.length === 0 &&
-        normalized.settlements.length === 0 &&
-        normalized.splitSettlements.length === 0;
-      if (this.demoMode) {
-        this.escrows = DEMO_ESCROWS;
-        this.settlements = DEMO_SETTLEMENTS;
-        this.splitSettlements = [];
-        this.ledgerSummary = null;
-      }
+      this.demoMode = false;
     } catch (error) {
+      // Keep the last known ledger; the view surfaces `ledgerError` instead of fabricating rows.
       this.ledgerError = error instanceof Error ? error.message : "ledger unavailable";
-      this.demoMode = true;
-      this.escrows = DEMO_ESCROWS;
-      this.settlements = DEMO_SETTLEMENTS;
-      this.splitSettlements = [];
-      this.ledgerSummary = null;
+      this.demoMode = false;
     }
   }
 

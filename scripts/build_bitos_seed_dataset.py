@@ -12,8 +12,10 @@ writes a deterministic training package:
   <out>/evaluation/seed_eval.jsonl  held-out evaluation copy (never train on)
   <out>/manifest.json               counts, mappings, hashes, provenance
 
-The source dataset is not modified. `evaluation/seed_eval.jsonl` records are
-validated against the SFT IDs so they cannot leak into training.
+The source dataset is not modified. Every emitted SFT and evaluation record
+gets the canonical system prompt (so training, chat, and held-out evaluation
+share the same prefix) and canonical taxonomy domain metadata; evaluation
+records are validated against the SFT IDs so they cannot leak into training.
 """
 
 from __future__ import annotations
@@ -90,6 +92,19 @@ def normalize_system_prompt(record: dict[str, Any]) -> dict[str, Any]:
     return record
 
 
+def normalize_record_domain(
+    record: dict[str, Any], canonical: str | None = None
+) -> dict[str, Any]:
+    metadata = record.get("metadata")
+    if isinstance(metadata, dict):
+        raw = metadata.get("domain")
+        if canonical is not None:
+            metadata["domain"] = canonical
+        elif isinstance(raw, str):
+            metadata["domain"] = SOURCE_DOMAIN_MAP.get(raw, raw)
+    return record
+
+
 def sha256_bytes(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
@@ -133,8 +148,28 @@ def build(source: Path, out: Path) -> dict[str, Any]:
 
     sft_by_domain: dict[str, list[dict[str, Any]]] = {d: [] for d in DOMAINS}
     pretrain_by_domain: dict[str, list[str]] = {d: [] for d in DOMAINS}
+    pretrain_eval_excluded = {d: 0 for d in DOMAINS}
     language_counts: Counter[str] = Counter()
     source_map: dict[str, str] = {}
+
+    # Load held-out evaluation first so its question/answer lines can be
+    # excluded from the pretraining corpus (prevents eval leakage).
+    evaluation: list[dict[str, Any]] = []
+    eval_message_texts: set[str] = set()
+    if eval_path.is_file():
+        for line_no, record in enumerate(load_jsonl(eval_path), 1):
+            validate_record(record, f"{eval_path}:{line_no}")
+            normalize_system_prompt(record)
+            normalize_record_domain(record)
+            evaluation.append(record)
+            for message in record.get("messages", []):
+                if (
+                    isinstance(message, dict)
+                    and message.get("role") in ("user", "assistant")
+                    and isinstance(message.get("content"), str)
+                    and message["content"].strip()
+                ):
+                    eval_message_texts.add(" ".join(message["content"].split()))
 
     for path in sorted(sft_dir.glob("*.jsonl")):
         canonical = SOURCE_DOMAIN_MAP.get(path.stem)
@@ -145,6 +180,7 @@ def build(source: Path, out: Path) -> dict[str, Any]:
             where = f"{path}:{line_no}"
             validate_record(record, where)
             normalize_system_prompt(record)
+            normalize_record_domain(record, canonical)
             metadata = record.get("metadata")
             if isinstance(metadata, dict):
                 language = metadata.get("language")
@@ -157,19 +193,18 @@ def build(source: Path, out: Path) -> dict[str, Any]:
         if canonical is None:
             raise SystemExit(f"unmapped pretrain source file: {path.name}")
         source_map[f"pretrain/{path.name}"] = f"pretrain/{canonical}.txt"
-        lines = [
-            line
-            for line in path.read_text(encoding="utf-8").splitlines()
-            if line.strip()
-        ]
+        lines: list[str] = []
+        for raw_line in path.read_text(encoding="utf-8").splitlines():
+            line = raw_line.strip()
+            if not line:
+                continue
+            if " ".join(line.split()) in eval_message_texts:
+                pretrain_eval_excluded[canonical] += 1
+                continue
+            lines.append(line)
         pretrain_by_domain[canonical].extend(lines)
 
-    # Validate held-out evaluation set and ensure no train/eval ID overlap.
-    evaluation: list[dict[str, Any]] = []
-    if eval_path.is_file():
-        for line_no, record in enumerate(load_jsonl(eval_path), 1):
-            validate_record(record, f"{eval_path}:{line_no}")
-            evaluation.append(record)
+    if evaluation:
         eval_ids = {str(r.get("id")) for r in evaluation if r.get("id")}
         train_ids = {
             str(r.get("id"))
@@ -212,6 +247,7 @@ def build(source: Path, out: Path) -> dict[str, Any]:
             "sft_sha256": sha256_bytes(sft_text.encode("utf-8")),
             "pretrain_bytes": len(pretrain_text.encode("utf-8")),
             "pretrain_sha256": sha256_bytes(pretrain_text.encode("utf-8")),
+            "pretrain_eval_lines_excluded": pretrain_eval_excluded[domain],
         }
 
     combined_sft_text = "".join(
@@ -244,6 +280,7 @@ def build(source: Path, out: Path) -> dict[str, Any]:
         "core_domains": CORE_DOMAINS,
         "additional_domains": ADDITIONAL_DOMAINS,
         "source_domain_map": source_map,
+        "pretrain_eval_lines_excluded": sum(pretrain_eval_excluded.values()),
         "totals": {
             "sft_records": len(all_sft_records),
             "pretrain_lines": len(all_pretrain_lines),

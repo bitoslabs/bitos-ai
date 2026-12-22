@@ -230,7 +230,8 @@ describe("JobsStore marketplace SSE events", () => {
       label: "SSE job_updated · submitted",
       at: 1_700_000_123_000,
     });
-    expect(jobs.jobs).toHaveLength(4);
+    expect(jobs.jobs).toHaveLength(1);
+    expect(jobs.demoMode).toBe(false);
     const chunks = jobs.swarmChunks["sse-job-1"];
     expect(chunks).toHaveLength(3);
     expect(chunks[0]).toMatchObject({

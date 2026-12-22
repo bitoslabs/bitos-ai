@@ -107,11 +107,8 @@
       key: "vram",
       label: "VRAM",
       value: (row: FleetRow) =>
-        row.telemetry.vramTotalMb > 0
-          ? row.telemetry.vramUsedMb
-          : row.telemetry.vramUnified
-            ? row.telemetry.ramUsedMb
-            : 0,
+        row.telemetry.vramUsedMb ??
+        (row.telemetry.vramUnified ? (row.telemetry.ramUsedMb ?? -1) : row.telemetry.vramTotalMb),
     },
     {
       key: "reliabilityBps",
@@ -156,7 +153,9 @@
     if (nodes.lastError) {
       ui.toast("Fleet refresh incomplete", {
         tone: "warning",
-        description: "Live marketplace API unreachable — showing demo fleet.",
+        description: nodes.demoMode
+          ? "Live marketplace API unreachable — showing cached/demo listings."
+          : "Live marketplace API unreachable — showing last known listings.",
         dedupeKey: "fleet-refresh",
       });
     } else {
@@ -188,7 +187,7 @@
   <PageHeader
     eyebrow="Provider"
     title="Fleet Monitor"
-    description="Monitor owned nodes, compute scores, idle-guard thresholds, thermal pauses, and reliability. Telemetry is simulated deterministically unless a live node-status snapshot is reachable."
+    description="Monitor owned nodes, compute scores, idle-guard thresholds, thermal pauses, and reliability. Load and temperature are shown only when a live node-status snapshot reports them."
     icon={Server}
   >
     {#snippet actions()}
@@ -317,7 +316,7 @@
               <div class="min-w-0">
                 <div class="truncate font-medium text-fg">{row.name}</div>
                 <div class="truncate text-[10.5px] text-muted-2">
-                  {row.region ?? row.service} · {row.live ? "live" : "demo"}
+                  {row.region ?? row.service} · {row.live ? "live telemetry" : "no live telemetry"}
                 </div>
               </div>
             </div>
@@ -343,16 +342,20 @@
             <div class="truncate text-[10px] text-muted-2">{row.telemetry.layerSlice}</div>
           {:else if col.key === "vram"}
             <div class="tabular">
-              {#if row.telemetry.vramTotalMb > 0}
+              {#if row.telemetry.vramUsedMb !== null && row.telemetry.vramTotalMb > 0}
                 {formatMemMb(row.telemetry.vramUsedMb)} / {formatMemMb(row.telemetry.vramTotalMb)}
-              {:else if row.telemetry.vramUnified}
-                {formatMemMb(row.telemetry.ramUsedMb)} unified
+              {:else if row.telemetry.vramUsedMb !== null && row.telemetry.vramUnified}
+                {formatMemMb(row.telemetry.vramUsedMb)} unified
+              {:else if row.telemetry.vramTotalMb > 0}
+                {formatMemMb(row.telemetry.vramTotalMb)} advertised
               {:else}
-                CPU only
+                —
               {/if}
             </div>
             <div class="text-[10px] text-muted-2">
-              {row.status === "offline" ? "—" : `${Math.round(row.telemetry.tempC)}°C`}
+              {row.status === "offline" || row.telemetry.tempC === null
+                ? "—"
+                : `${Math.round(row.telemetry.tempC)}°C`}
             </div>
           {:else if col.key === "reliabilityBps"}
             <div class="text-right">

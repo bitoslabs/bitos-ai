@@ -229,6 +229,8 @@ export function parseServiceEvent(event: NostrEventLike): NodeListing {
     reliabilityBps,
     status,
     region: (content.region as string | undefined) ?? tagValue(event, "region"),
+    ramMb: typeof content.ram_mb === "number" && content.ram_mb > 0 ? content.ram_mb : null,
+    vramMb: typeof content.vram_mb === "number" && content.vram_mb > 0 ? content.vram_mb : null,
     source: "nostr",
     eventId: event.id,
     updatedAt: event.created_at * 1000,

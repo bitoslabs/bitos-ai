@@ -315,6 +315,8 @@ describe("parseFeedbackEvent (kind 7000)", () => {
       status: "running",
       progress: 1,
       message: "halfway",
+      content: "",
+      encrypted: false,
       at: event.created_at * 1000,
     });
 

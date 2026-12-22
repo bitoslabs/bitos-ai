@@ -73,6 +73,7 @@ class JobsStore {
   private enterLiveMode(): void {
     if (this.liveMode) return;
     this.liveMode = true;
+    this.demoMode = false;
     this.jobs = [];
     this.swarmChunks = {};
   }
@@ -380,6 +381,7 @@ class JobsStore {
       const nextStatus = mappedStatus[action] ?? "running";
       const workerId = assignment.worker_id ? String(assignment.worker_id) : null;
       const existing = this.findJob(jobId);
+      if (!existing) this.enterLiveMode();
       if (swarm && Array.isArray(swarm.chunks)) {
         const chunks = (swarm.chunks as Array<Record<string, unknown>>).map((chunk, index) => {
           const rentals = (chunk.submissions as Array<Record<string, unknown>> | undefined) ?? [];
@@ -425,7 +427,6 @@ class JobsStore {
         );
       } else {
         const locked = Number(escrow.locked_msats ?? 0);
-        this.enterLiveMode();
         this.jobs = [
           {
             id: jobId,
@@ -550,8 +551,7 @@ class JobsStore {
                 {
                   status: feedback.status,
                   // Workers rarely report a numeric progress; never regress it to 0.
-                  progress:
-                    feedback.progress > 0 ? feedback.progress : (existing?.progress ?? 0),
+                  progress: feedback.progress > 0 ? feedback.progress : (existing?.progress ?? 0),
                   output:
                     feedback.content && feedback.content.length > (existing?.output?.length ?? 0)
                       ? feedback.content

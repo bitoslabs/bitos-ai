@@ -1,0 +1,4 @@
+# Copy updated binary and/or model, then restart
+scp target/release/bitos-ai "bitos@192.168.2.9:'/Users/bitos/Library/Application Support/bitos-ai/live/bitos-ai'"
+scp data/seed-edge-farm-best.safetensors "bitos@192.168.2.9:'/Users/bitos/Library/Application Support/bitos-ai/live/data/'"
+ssh bitos@192.168.2.9 'launchctl kickstart -k gui/$(id -u)/com.bitos.ai.serve'

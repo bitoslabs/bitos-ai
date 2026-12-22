@@ -90,6 +90,10 @@ INSTRUCT_MODEL_ID ?= bitos-seed-instruct
 INSTRUCT_WORK_DIR ?= $(DATA_DIR)/seed_instruct/$(INSTRUCT_MODEL_ID)
 INSTRUCT_ARGS ?=
 
+# Seed dataset quality audit options (`scripts/seed_data_audit.py`)
+SEED_DATASET_DIR ?= $(DATA_DIR)/bitos_seed/v0.1
+SEED_AUDIT_ARGS ?=
+
 # Server / network options
 BIND ?= 127.0.0.1:8080
 ENDPOINT ?= http://$(BIND)
@@ -107,6 +111,7 @@ ARGS ?=
 	seed-domain-selftest seed-domain seed-domain-merge seed-domain-publish \
 	seed-quantize-selftest seed-quantize seed-quantize-publish \
 	seed-instruct-selftest seed-instruct seed-instruct-publish \
+	seed-audit-selftest seed-audit \
 	bench-m1 eval chat chat-demo chat-model hello hello-lao serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
 	clean-artifacts check-corpus external-info build-ext run
@@ -157,6 +162,8 @@ help:
 	@echo "  make seed-quantize     Quantize/gate/manifest q8_0,q4_0,q4_k variants (same model ID)"
 	@echo "  make seed-quantize-publish  Publish a gated variant manifest (QUANT_METHOD=q4_0 QUANT_ARGS=...)"
 	@echo "  make seed-quantize-selftest Validate quantized variants pipeline offline"
+	@echo "  make seed-audit        Audit seed dataset schema, hashes, leakage, balance, review status"
+	@echo "  make seed-audit-selftest Validate seed data audit offline"
 	@echo "  make seed-instruct     Run base+identity SFT, gate, and manifest bitos-seed-instruct"
 	@echo "  make seed-instruct-publish  Publish the instruct manifest (INSTRUCT_ARGS=--relays ... --blossom ...)"
 	@echo "  make seed-instruct-selftest Validate instruct SFT pipeline offline"
@@ -431,6 +438,12 @@ seed-instruct: $(BUILD_TARGET)
 		--tokenizer "$(TOKENIZER_LAO)" \
 		--work-dir "$(INSTRUCT_WORK_DIR)" \
 		$(INSTRUCT_ARGS)
+
+seed-audit-selftest:
+	python3 scripts/seed_data_audit.py --self-test
+
+seed-audit:
+	python3 scripts/seed_data_audit.py --dataset "$(SEED_DATASET_DIR)" $(SEED_AUDIT_ARGS)
 
 seed-instruct-publish:
 	python3 scripts/seed_checkpoint.py publish \

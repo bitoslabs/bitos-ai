@@ -26,6 +26,7 @@
   import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
   import { ApiError } from "$services/api-client";
+  import { runDvmChat } from "$services/dvm-chat";
   import { buildSearchContext, searchWeb } from "$services/web-search";
   import ChatComposer from "./ChatComposer.svelte";
   import ChatInspector from "./ChatInspector.svelte";
@@ -40,7 +41,6 @@
     estimateCostSats,
     networkErrorHint,
     readStoredChatTarget,
-    simulateDvmStream,
     targetFromStored,
     type ChatTarget,
   } from "./chat-helpers";
@@ -103,7 +103,7 @@
     return "Nostr DVM";
   });
   const composerPlaceholder = $derived(
-    isDvm ? "Ask over NIP-44 encrypted kind:5050…" : `Ask ${selectedTarget?.label ?? "the model"}…`,
+    isDvm ? "Ask a DVM worker over kind:5050…" : `Ask ${selectedTarget?.label ?? "the model"}…`,
   );
 
   const suggestions = [
@@ -118,7 +118,12 @@
     let nextTargetId = "local";
     if (stored.type !== "local") {
       const existing = nodes.all.find((node) => node.id === stored.id);
-      if (existing) {
+      const resolved = existing
+        ? buildChatTargets(nodes.all, auth.activeEndpoint).find((t) => t.nodeId === stored.id)
+        : undefined;
+      if (resolved) {
+        nextTargetId = resolved.id;
+      } else if (existing) {
         nextTargetId = `node:${existing.id}`;
       } else {
         const synthetic = targetFromStored(stored);
@@ -284,7 +289,7 @@
         meta: {
           model: opts.model,
           error: true,
-          e2ee: target.type === "dvm",
+          e2ee: target.e2ee,
           latencyMs: Math.round(performance.now() - started),
           tokens: tokenCount,
           sources: sources.length > 0 ? sources : undefined,
@@ -321,8 +326,17 @@
 
       if (target.type === "dvm") {
         const dvmPrompt = systemContext ? `${systemContext}\n\n${promptForSearch}` : promptForSearch;
-        await simulateDvmStream(dvmPrompt, ctrl.signal, appendToken);
-        if (!ctrl.signal.aborted) finalize("dvm-preview", tokenCount);
+        const relayUrls = [...new Set([...relays.readUrls, ...relays.writeUrls])];
+        await runDvmChat({
+          prompt: dvmPrompt,
+          model: opts.model !== "dvm-default" ? opts.model : target.model,
+          maxTokens: opts.maxTokensVal > 0 ? opts.maxTokensVal : undefined,
+          providerPubkey: target.node?.npub,
+          relayUrls,
+          signal: ctrl.signal,
+          onToken: appendToken,
+        });
+        if (!ctrl.signal.aborted) finalize("dvm", tokenCount);
       } else {
         const history: ChatMessage[] = [];
         if (systemContext) history.push({ role: "system", content: systemContext });
@@ -376,7 +390,7 @@
           .find((t) => t.id === threadId)
           ?.messages.find((m) => m.id === assistantId);
         chat.patchMessageMeta(threadId, assistantId, {
-          model: target.type === "dvm" ? "dvm-preview" : opts.model,
+          model: target.type === "dvm" ? "dvm" : opts.model,
           latencyMs: Math.round(performance.now() - started),
           tokens: tokenCount,
           costSats: estimateCostSats(target, tokenCount),
@@ -418,7 +432,7 @@
       content: "",
       meta: {
         model: activeModel,
-        e2ee: selectedTarget.type === "dvm",
+        e2ee: selectedTarget.e2ee,
         webSearch: webSearch || undefined,
       },
     });
@@ -448,7 +462,7 @@
       content: "",
       meta: {
         model: activeModel,
-        e2ee: selectedTarget.type === "dvm",
+        e2ee: selectedTarget.e2ee,
         webSearch: webSearch || undefined,
       },
     });
@@ -489,7 +503,7 @@
       content: "",
       meta: {
         model: activeModel,
-        e2ee: selectedTarget.type === "dvm",
+        e2ee: selectedTarget.e2ee,
         webSearch: webSearch || undefined,
       },
     });
@@ -579,7 +593,7 @@
         {#if isDvm}
           <Badge tone="accent">
             <Lock class="size-3" />
-            E2EE
+            NIP-07 signed
           </Badge>
           {#if auth.nip07Available}
             <Badge tone="ok">
@@ -645,7 +659,7 @@
       <div class="flex flex-wrap items-center gap-2 border-b border-[var(--accent-border)] bg-accent-soft px-3.5 py-2 text-[11px] leading-relaxed text-accent sm:px-4">
         <Lock class="size-3.5 shrink-0" />
         <span class="min-w-0 flex-1">
-          <strong>Preview mode:</strong> Connect a NIP-07 signer to send live encrypted kind:5050 DVM jobs.
+          <strong>NIP-07 required:</strong> Connect a signer to publish a live signed kind:5050 DVM job to your relays.
         </span>
       </div>
     {/if}

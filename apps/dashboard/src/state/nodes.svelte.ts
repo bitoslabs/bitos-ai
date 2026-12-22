@@ -41,6 +41,8 @@ export function workerToNode(worker: WorkerProfile): NodeListing {
     latencyMs: worker.latency_ms ?? null,
     reliabilityBps: worker.reliability_bps ?? 0,
     status,
+    ramMb: worker.ram_mb > 0 ? worker.ram_mb : null,
+    vramMb: worker.vram_mb > 0 ? worker.vram_mb : null,
     source: "api",
     updatedAt: worker.updated_at_ms || Date.now(),
     raw: worker,

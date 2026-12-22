@@ -126,6 +126,8 @@ Run `make help` to print all targets.
 | `make seed-quantize` | Quantize/gate/manifest `q8_0`,`q4_0`,`q4_k` `.btq` variants with unchanged IDs |
 | `make seed-quantize-publish` | Publish one gated variant manifest via Blossom/Nostr |
 | `make seed-quantize-selftest` | Offline quantized variants pipeline self-test |
+| `make seed-audit` | Audit seed dataset schema, hashes, leakage, balance and review status |
+| `make seed-audit-selftest` | Offline seed data audit self-test |
 | `make chat` / `make chat-demo` | Interactive local chat with built-in demo model |
 | `make chat-model` | Interactive local chat with `MODEL` + tokenizer |
 | `make serve` | Start HTTP API server with `MODEL` |
@@ -387,8 +389,29 @@ Suites: `all | ppl | en | th | lo | th-en | reasoning | hallucination`.
 for sidecar files next to the model: `tokenizer.json` or
 `<model-stem>.tokenizer.json`.
 
+### Seed data quality audit
+
+`scripts/seed_data_audit.py` checks schema/roles, canonical system prompts,
+metadata/license/review fields, manifest counts/hashes, duplicate and
+near-duplicate examples, train/eval leakage, pretrain/eval overlap, domain
+balance, language coverage, and eval domain gaps:
+
+```bash
+python3 scripts/seed_data_audit.py --self-test
+python3 scripts/seed_data_audit.py --dataset data/bitos_seed/v0.1 \
+  --output /tmp/seed-audit.json --markdown /tmp/seed-audit.md
+make seed-audit-selftest
+make seed-audit
+```
+
+Current Seed package audit: **PASS** (0 errors, 4 warnings: garden share 14.8%
+vs 20%, eval missing business/general_instruct/thai_lao, 177 records pending
+human review, 1 near-duplicate training pair). `--fail-on-warnings` enables a
+strict CI gate.
+
 Held-out evaluation gate (assistant NLL/perplexity on `evaluation/seed_eval.jsonl`,
-non-zero exit on threshold violations):
+non-zero exit on threshold violations; baseline after canonical system-prompt
+and eval-leakage cleanup is NLL `9.3786` / ppl `11,832.87`):
 
 ```bash
 ./target/release/bitos-ai eval \
@@ -567,10 +590,10 @@ make seed-quantize RELEASE=1 QUANT_ARGS="--gate-min-records 12"
 make seed-quantize-publish QUANT_METHOD=q4_0 QUANT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
 ```
 
-Seed Nano baseline (12 records / 580 reference tokens): dense NLL `9.6111` /
-ppl `14,929.46`; `q8_0` 13,735,568 bytes (3.76×) NLL `9.6060` / ppl
-`14,853.03`; `q4_0` and `q4_k` 7,280,272 bytes (7.1×) NLL `9.6238` / `9.6338`
-and ppl `15,121.08` / `15,272.30`.
+Seed Nano baseline (12 records / 580 reference tokens): dense NLL `9.3786` /
+ppl `11,832.87`; `q8_0` 13,735,568 bytes (3.76×) NLL `9.3764` / ppl
+`11,806.55`; `q4_0` and `q4_k` 7,280,272 bytes (7.1×) NLL `9.3935` / `9.3845`
+and ppl `12,009.53` / `11,902.40`.
 
 ### Step 6 — Quantize (optional)
 

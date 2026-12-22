@@ -199,20 +199,25 @@ weights inside relay events — ADR-004).
 
 ### Phase 0 — Seed Nano foundation (done)
 - [x] BitOS Seed Dataset v0.1.0 package (`data/bitos_seed/v0.1/`, 165 SFT
-      records / 9 domains, 12 held-out eval, 9,701-token pretrain shard)
+      records / 9 domains, 12 held-out eval, 8,925-token pretrain shard)
 - [x] Nano checkpoint (12,913,920 params) trained and registered as `seed`
       v0.1.0; base archive `data/archive/seed-nano-base.safetensors`; focused
       identity SFT pass removed legacy `LaoNano (lao-nano-1)` output
 - [x] Model card + dataset card in `docs/BITOS_SEED.md`
 
 ### Phase 1 — Data + Nano quality
-- [ ] Continue SFT / data quality work until eval/perplexity is usable
+- [/] Continue SFT / data quality work until eval/perplexity is usable
+      (canonical system prompt + canonical domain metadata normalized; 24 eval
+      Q/A lines excluded from pretrain; `scripts/seed_data_audit.py` audit PASS
+      with 0 errors / 4 review warnings; seed baseline improved to NLL 9.3786 /
+      ppl 11,832.87; more reviewed SFT data still needed)
 - [ ] Human review + native-speaker pass on synthetic seed data
 - [ ] Add reviewed, licensed datasets (esp. `business`, `general_instruct`,
       `thai_lao`) with provenance metadata
 - [x] Establish evaluation gate on held-out `evaluation/seed_eval.jsonl`
-      (`bitos-ai eval --gate`; `seed` baseline mean NLL 9.6111 / ppl 14,929.46,
-      12 samples / 580 assistant reference tokens)
+      (`bitos-ai eval --gate`; `seed` baseline mean NLL 9.3786 / ppl 11,832.87,
+      12 samples / 580 assistant reference tokens after canonical prompt/eval
+      leakage cleanup)
 
 ### Phase 2 — Size scaling (Mini / Small / Base)
 - [x] Define custom configs (no CLI preset rename required) for ~30M, ~50M, ~125M
@@ -242,8 +247,8 @@ weights inside relay events — ADR-004).
 - [x] Quantized `.btq` variants with unchanged model IDs
       (`scripts/seed_quantize_pipeline.py` + `make seed-quantize*` quantizes
       `q8_0`/`q4_0`/`q4_k`, gates each variant, and emits provenance/publish
-      manifests; verified on `seed` Nano: q8_0 3.76× NLL 9.6060 / ppl 14,853.03,
-      q4_0/q4_k 7.1× NLL 9.6238/9.6338 / ppl 15,121.08/15,272.30; no weights
+      manifests; verified on `seed` Nano: q8_0 3.76× NLL 9.3764 / ppl 11,806.55,
+      q4_0/q4_k 7.1× NLL 9.3935/9.3845 / ppl 12,009.53/11,902.40; no weights
       committed to git per ADR-006)
 
 ### Phase 4 — Ecosystem & publication
