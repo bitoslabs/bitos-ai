@@ -16,6 +16,8 @@ export interface DvmChatRequest {
   maxTokens?: number;
   /** Target worker's secp256k1 pubkey (hex) when known; broadcast otherwise. */
   providerPubkey?: string | null;
+  /** Encrypt the prompt (and expect encrypted replies) with NIP-44 to the target. */
+  e2ee?: boolean;
   relayUrls: string[];
   signal: AbortSignal;
   onToken: (token: string) => void;
@@ -29,9 +31,17 @@ export interface DvmChatTemplate {
   content: string;
 }
 
-/** Build the unsigned kind:5050 request, matching the Rust DVM worker format. */
+/**
+ * Build the unsigned kind:5050 request, matching the Rust DVM worker format.
+ * For `encrypted` requests `input.prompt` must already be the NIP-44
+ * ciphertext; the `encrypted`/`x25519` tags carry the signer's pubkey so the
+ * worker can derive the conversation key.
+ */
 export function buildDvmRequestTemplate(
-  input: Pick<DvmChatRequest, "prompt" | "model" | "maxTokens" | "providerPubkey">,
+  input: Pick<DvmChatRequest, "prompt" | "model" | "maxTokens" | "providerPubkey"> & {
+    encrypted?: boolean;
+    signerPubkey?: string;
+  },
   createdAtSeconds: number,
 ): DvmChatTemplate {
   const tags: string[][] = [
@@ -48,6 +58,11 @@ export function buildDvmRequestTemplate(
   }
   const provider = input.providerPubkey?.trim().toLowerCase();
   if (provider && isValidHexPubkey(provider)) tags.push(["p", provider]);
+  if (input.encrypted) {
+    tags.push(["encrypted", "nip44"]);
+    const signer = input.signerPubkey?.trim().toLowerCase();
+    if (signer && isValidHexPubkey(signer)) tags.push(["x25519", signer]);
+  }
   return { kind: KIND_JOB_REQUEST_PARAM, created_at: createdAtSeconds, tags, content: "" };
 }
 
@@ -74,6 +89,11 @@ export function emitSnapshotSuffix(
   return emitted + snapshot;
 }
 
+/**
+ * Decrypt a NIP-44 payload from a worker. The peer key is the event author's
+ * secp256k1 pubkey: standard NIP-44 derives the conversation key by ECDH, which
+ * the Rust worker does with the same signing scalar it publishes events with.
+ */
 async function decryptPayload(senderPubkey: string, ciphertext: string): Promise<string> {
   const signer = getNip07();
   if (!signer?.nip44?.decrypt) {
@@ -104,8 +124,33 @@ export function runDvmChat(input: DvmChatRequest): Promise<{ requestId: string }
     }
     if (input.signal.aborted) throw new DOMException("Aborted", "AbortError");
 
+    // E2EE needs a specific worker: only it can derive the conversation key.
+    let prompt = input.prompt;
+    let encrypted = false;
+    let signerPubkey: string | undefined;
+    if (input.e2ee) {
+      const provider = input.providerPubkey?.trim().toLowerCase();
+      if (!provider || !isValidHexPubkey(provider)) {
+        throw new Error(
+          "NIP-44 E2EE needs a targeted worker with a pubkey. Pick a relay-discovered worker instead of broadcasting.",
+        );
+      }
+      const signer = getNip07();
+      if (!signer?.nip44?.encrypt) {
+        throw new Error(
+          "This NIP-07 signer cannot encrypt with NIP-44 (nip44.encrypt unavailable), so the request would be plaintext.",
+        );
+      }
+      prompt = await signer.nip44.encrypt(provider, input.prompt);
+      signerPubkey = (await signer.getPublicKey()).toLowerCase();
+      encrypted = true;
+    }
+
     const signed = await signEventWithNip07(
-      buildDvmRequestTemplate(input, Math.floor(Date.now() / 1000)),
+      buildDvmRequestTemplate(
+        { ...input, prompt, encrypted, signerPubkey },
+        Math.floor(Date.now() / 1000),
+      ),
     );
     const requestId = signed.id;
 

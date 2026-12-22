@@ -17,7 +17,7 @@
   import StatusDot from "$components/StatusDot.svelte";
   import { router } from "$lib/router.svelte";
   import type { NodeListing } from "$lib/types";
-  import { cn, formatAgo, formatBps, formatNumber } from "$lib/utils";
+  import { cn, formatAgo, formatBps, formatNumber, isValidHexPubkey } from "$lib/utils";
   import { ui } from "$state/ui.svelte";
   import {
     hardwareLabel,
@@ -62,7 +62,13 @@
     try {
       sessionStorage.setItem(
         "bitos.tasks.prefill",
-        JSON.stringify({ service: node.service, node: node.name }),
+        JSON.stringify({
+          service: node.service,
+          node: node.name,
+          ...(isValidHexPubkey(node.npub)
+            ? { providerPubkey: node.npub.toLowerCase(), providerName: node.name }
+            : {}),
+        }),
       );
     } catch {
       // storage may be unavailable in private mode

@@ -182,6 +182,40 @@ vs 20% target, missing eval coverage for `business`/`general_instruct`/`thai_lao
 177 records still `needs_human_review`, and one near-duplicate training pair
 (`business-004`/`market-002`). These are tracked Phase 1 review items.
 
+### Human / native-speaker review kit
+
+`scripts/seed_review_kit.py` exports the audited dataset into an editable
+spreadsheet/JSONL queue and imports review decisions without mutating the
+canonical package:
+
+```bash
+python3 scripts/seed_review_kit.py export \
+  --dataset data/bitos_seed/v0.1 --output-dir data/seed_review
+
+# Reviewers fill decision (approve | needs_edit | reject), reviewer, notes,
+# and optional single-turn edited_user / edited_assistant columns.
+
+python3 scripts/seed_review_kit.py import \
+  --dataset data/bitos_seed/v0.1 \
+  --input data/seed_review/review.csv \
+  --output-dir data/seed_review/merged
+
+make seed-review-selftest
+make seed-review-export
+make seed-review-import
+```
+
+- `export` writes `review.csv` (UTF-8 for spreadsheets), `review.jsonl`,
+  `README.md`, and a hash/audit manifest; audit flags (near-duplicate/leakage)
+  are attached to the affected rows. Existing outputs require `--force`.
+- `import` validates record IDs, `record_sha256` freshness, and decisions; it
+  applies `edited_user`/`edited_assistant`, updates
+  `metadata.review_status`/`reviewed_by`/`review_notes`, writes reviewed
+  `sft_train.jsonl`/`seed_eval.jsonl` copies (rejected records excluded and
+  archived in `rejected.jsonl`), and emits `review_report.json`/`review_decisions.jsonl`.
+- Current exported queue: 177 records (165 SFT + 12 eval), with the 2
+  near-duplicate rows flagged; actual native-speaker approval is still pending.
+
 ---
 
 ## 4. Training Recipes
@@ -233,6 +267,26 @@ make seed-instruct-publish INSTRUCT_ARGS="--relays wss://relay.example --blossom
 
 Use `--skip-identity` for a single-stage SFT run or `--skip-train` to gate and
 manifest an existing `stage1.safetensors`/`instruct.safetensors` pair.
+
+### THLA Thai+Lao specialization (`bitos-seed-thla`)
+
+`scripts/seed_thla_pipeline.py` curates Thai/Lao-only SFT and held-out splits
+from the audited package (currently 112 SFT / 6 eval records), fine-tunes
+`bitos-seed-thla` from a base checkpoint, runs the held-out gate on the
+curated Thai/Lao eval records, and writes a canonical-ID manifest with Hub
+publish plan:
+
+```bash
+python3 scripts/seed_thla_pipeline.py run \
+  --base-model data/checkpoints/bitos-seed-base.safetensors --tier base \
+  --model-id bitos-seed-thla --version 0.1.0 --languages lo,th \
+  --max-steps 314 --gate-min-records 6 \
+  --work-dir data/seed_thla/bitos-seed-thla
+
+make seed-thla-selftest
+make seed-thla THLA_BASE_MODEL=data/seed.safetensors THLA_TIER=nano
+make seed-thla-publish THLA_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
 
 ### Pretraining on the seed text shard
 
@@ -373,7 +427,8 @@ gate. Seed Nano results (12 records / 580 reference tokens; dense baseline NLL
 
 1. Continue SFT (`seed` is still an early checkpoint) and add reviewed,
    licensed content for all domains; preserve source metadata (ADR-006).
-2. Human review and language-quality pass on the synthetic seed examples.
+2. Human review and language-quality pass on the synthetic seed examples
+   (`scripts/seed_review_kit.py` export/import workflow; 177 records queued).
 3. Scale domain pretraining with real corpora (`data/corpus/topics/`) before
    SFT, and gate every checkpoint with `bitos-ai eval --gate` on
    `evaluation/seed_eval.jsonl`.

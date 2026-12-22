@@ -274,6 +274,22 @@ impl NostrKeypair {
         &self.secret_key
     }
 
+    /// Standard NIP-44 secp256k1 ECDH shared secret (x-coordinate) with a peer
+    /// identified by its x-only public key. Uses the same signing scalar that
+    /// produced [`Self::pubkey_hex`], so any NIP-07/44 client can interoperate.
+    #[must_use]
+    pub fn secp_shared_secret_x(&self, peer_xonly: &[u8; 32]) -> Option<[u8; 32]> {
+        let signing_key = signing_key_from_secret(&self.secret_key);
+        let mut encoded = [0u8; 33];
+        encoded[0] = 0x02;
+        encoded[1..].copy_from_slice(peer_xonly);
+        let peer = k256::PublicKey::from_sec1_bytes(&encoded).ok()?;
+        let shared = k256::ecdh::diffie_hellman(*signing_key.as_nonzero_scalar(), peer.as_affine());
+        let mut out = [0u8; 32];
+        out.copy_from_slice(shared.raw_secret_bytes().as_slice());
+        Some(out)
+    }
+
     /// 32-byte public key as [`NodeId`].
     #[must_use]
     pub const fn node_id(&self) -> NodeId {

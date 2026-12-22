@@ -157,6 +157,13 @@ function parsePricingTag(raw: string | undefined): { msats: number; unit: string
   return { msats: Math.max(0, msats), unit: (unit ?? "").trim() };
 }
 
+/** Validate an advertised NIP-44 peer key (64 hex chars); null when absent/invalid. */
+function parseAdvertisedX25519(value: unknown): string | null {
+  return typeof value === "string" && /^[0-9a-f]{64}$/i.test(value.trim())
+    ? value.trim().toLowerCase()
+    : null;
+}
+
 /** Parse a NIP-90 / 31990 kind:31990 service & node capability event into a NodeListing. */
 export function parseServiceEvent(event: NostrEventLike): NodeListing {
   const content = safeJson(event.content);
@@ -231,6 +238,9 @@ export function parseServiceEvent(event: NostrEventLike): NodeListing {
     region: (content.region as string | undefined) ?? tagValue(event, "region"),
     ramMb: typeof content.ram_mb === "number" && content.ram_mb > 0 ? content.ram_mb : null,
     vramMb: typeof content.vram_mb === "number" && content.vram_mb > 0 ? content.vram_mb : null,
+    x25519Pubkey:
+      parseAdvertisedX25519(content.x25519_pubkey_hex) ??
+      parseAdvertisedX25519(tagValue(event, "x25519")),
     source: "nostr",
     eventId: event.id,
     updatedAt: event.created_at * 1000,
@@ -383,6 +393,8 @@ export interface FeedbackUpdate {
   /** Plaintext partial output carried in the event content (snapshot, not a delta). */
   content: string;
   encrypted: boolean;
+  /** Raw NIP-44 ciphertext when `encrypted` (decrypt with the signer's nip44). */
+  ciphertext: string;
   at: number;
 }
 
@@ -443,6 +455,7 @@ export function parseFeedbackEvent(event: NostrEventLike): FeedbackUpdate | null
     message,
     content: encrypted ? "" : partial,
     encrypted,
+    ciphertext: encrypted ? rawContent : "",
     at: event.created_at * 1000,
   };
 }
@@ -452,6 +465,8 @@ export function parseResultEvent(event: NostrEventLike): {
   worker: string;
   output: string;
   encrypted: boolean;
+  /** Raw NIP-44 ciphertext when `encrypted` (decrypt with the signer's nip44). */
+  ciphertext: string;
   status: JobRecord["status"];
   at: number;
 } | null {
@@ -472,6 +487,7 @@ export function parseResultEvent(event: NostrEventLike): {
     worker: event.pubkey,
     output,
     encrypted,
+    ciphertext: encrypted ? event.content : "",
     status: event.kind === KIND_JOB_RESULT_PARAM ? "verified" : "settled",
     at: event.created_at * 1000,
   };
@@ -670,6 +686,18 @@ export async function signEventWithNip07(event: {
   const signer = getNip07();
   if (!signer) throw new Error("NIP-07 signer not available");
   return signer.signEvent(event);
+}
+
+/** Decrypt a NIP-44 payload from `peerPubkey` using the NIP-07 signer's nip44. */
+export async function decryptNip44WithNip07(
+  peerPubkey: string,
+  ciphertext: string,
+): Promise<string> {
+  const signer = getNip07();
+  if (!signer?.nip44?.decrypt) {
+    throw new Error("NIP-07 signer cannot decrypt NIP-44 payloads (nip44.decrypt unavailable).");
+  }
+  return signer.nip44.decrypt(peerPubkey, ciphertext);
 }
 
 export async function signEventWithSecret(

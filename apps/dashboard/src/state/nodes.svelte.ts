@@ -1,5 +1,6 @@
 import { DEMO_NODES } from "$lib/demo-data";
 import type { NodeListing, WorkerProfile } from "$lib/types";
+import { isValidHexPubkey } from "$lib/utils";
 import { type NostrPoolClient, parseServiceEvent } from "$services/nostr-client";
 import { auth } from "$state/auth.svelte";
 
@@ -43,6 +44,10 @@ export function workerToNode(worker: WorkerProfile): NodeListing {
     status,
     ramMb: worker.ram_mb > 0 ? worker.ram_mb : null,
     vramMb: worker.vram_mb > 0 ? worker.vram_mb : null,
+    x25519Pubkey:
+      worker.x25519_pubkey_hex && isValidHexPubkey(worker.x25519_pubkey_hex)
+        ? worker.x25519_pubkey_hex.toLowerCase()
+        : null,
     source: "api",
     updatedAt: worker.updated_at_ms || Date.now(),
     raw: worker,

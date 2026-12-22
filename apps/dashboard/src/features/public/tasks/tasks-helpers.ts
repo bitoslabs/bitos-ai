@@ -5,6 +5,9 @@ export const TASK_PREFILL_STORAGE_KEY = "bitos.tasks.prefill";
 export interface TaskPrefill {
   service?: string;
   node?: string;
+  /** Targeted provider secp256k1 pubkey (hex) for E2EE/targeted requests. */
+  providerPubkey?: string;
+  providerName?: string;
 }
 
 export type JobFilter = "all" | "active" | "settled" | "failed";
@@ -38,8 +41,11 @@ export function readTaskPrefill(): TaskPrefill | null {
     if (!parsed || typeof parsed !== "object") return null;
     const service = typeof parsed.service === "string" ? parsed.service : undefined;
     const node = typeof parsed.node === "string" ? parsed.node : undefined;
-    if (!service && !node) return null;
-    return { service, node };
+    const providerPubkey =
+      typeof parsed.providerPubkey === "string" ? parsed.providerPubkey : undefined;
+    const providerName = typeof parsed.providerName === "string" ? parsed.providerName : undefined;
+    if (!service && !node && !providerPubkey) return null;
+    return { service, node, providerPubkey, providerName };
   } catch {
     return null;
   }

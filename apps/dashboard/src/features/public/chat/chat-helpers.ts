@@ -64,16 +64,18 @@ export function buildChatTargets(nodesList: NodeListing[], endpoint: EndpointCon
     const isRelayWorker =
       (node.source === "nostr" || node.source === "merged") && isValidHexPubkey(node.npub);
     if (isRelayWorker) {
+      // A worker that advertises a NIP-44 peer key can take encrypted requests.
+      const e2ee = Boolean(node.x25519Pubkey);
       return {
         id: `dvm:${node.id}`,
         type: "dvm",
         label: node.name,
-        detail: `${node.service} · targeted DVM · ${formatBps(node.reliabilityBps)}`,
+        detail: `${node.service} · targeted DVM${e2ee ? " · NIP-44" : ""} · ${formatBps(node.reliabilityBps)}`,
         service: node.service,
         model: node.models[0],
         nodeId: node.id,
         node,
-        e2ee: false,
+        e2ee,
       };
     }
     return {
@@ -92,7 +94,7 @@ export function buildChatTargets(nodesList: NodeListing[], endpoint: EndpointCon
     id: "dvm",
     type: "dvm",
     label: "Nostr NIP-90 DVM",
-    detail: "kind 5050 → 7000 → 6050 · signed via NIP-07",
+    detail: "kind 5050 → 7000 → 6050 · signed via NIP-07 · broadcast (plaintext)",
     service: "llm-inference",
     e2ee: false,
   };
@@ -145,6 +147,9 @@ export function estimateCostSats(target: ChatTarget | undefined, tokens: number)
 export function networkErrorHint(message: string, status?: number): string {
   if (status === 401 || status === 403) {
     return "Authentication was rejected. Add or refresh the endpoint API key in Owner → Settings.";
+  }
+  if (status === 404 && /model.*does not exist|model_not_found/i.test(message)) {
+    return "The requested model is not registered on the endpoint. Pick an available model ID from /v1/models or import one with `bitos-ai model import <path> --id <id>`.";
   }
   if (status === 404) {
     return "The endpoint does not expose /v1/chat/completions. Verify the base URL in Settings or start bitos-ai serve.";

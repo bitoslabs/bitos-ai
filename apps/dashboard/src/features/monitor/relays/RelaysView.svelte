@@ -282,7 +282,7 @@
       <Toggle
         checked={relays.wotEnabled}
         label="Web of Trust (WoT) filter"
-        description="Prefer relays and pubkeys followed by your web of trust when filtering discovery updates."
+        description="Only show requesters whose NIP-32 reputation labels (kind:1985) average 80% or higher. Unknown pubkeys are hidden while this is on."
         onchange={toggleWot}
       />
       <div class="border-t border-line"></div>

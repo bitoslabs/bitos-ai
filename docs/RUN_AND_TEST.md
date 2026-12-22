@@ -123,11 +123,17 @@ Run `make help` to print all targets.
 | `make seed-instruct` | Run base+identity SFT, gate, and manifest `bitos-seed-instruct` |
 | `make seed-instruct-publish` | Publish the instruct manifest via Blossom/Nostr |
 | `make seed-instruct-selftest` | Offline instruct SFT pipeline self-test |
+| `make seed-thla` | Curate Thai/Lao splits, SFT, gate, and manifest `bitos-seed-thla` |
+| `make seed-thla-publish` | Publish the THLA manifest via Blossom/Nostr |
+| `make seed-thla-selftest` | Offline THLA specialization pipeline self-test |
 | `make seed-quantize` | Quantize/gate/manifest `q8_0`,`q4_0`,`q4_k` `.btq` variants with unchanged IDs |
 | `make seed-quantize-publish` | Publish one gated variant manifest via Blossom/Nostr |
 | `make seed-quantize-selftest` | Offline quantized variants pipeline self-test |
 | `make seed-audit` | Audit seed dataset schema, hashes, leakage, balance and review status |
 | `make seed-audit-selftest` | Offline seed data audit self-test |
+| `make seed-review-export` | Export editable human-review CSV/JSONL queue with audit flags |
+| `make seed-review-import` | Import review decisions/edits into reviewed split copies |
+| `make seed-review-selftest` | Offline review kit self-test |
 | `make chat` / `make chat-demo` | Interactive local chat with built-in demo model |
 | `make chat-model` | Interactive local chat with `MODEL` + tokenizer |
 | `make serve` | Start HTTP API server with `MODEL` |
@@ -409,6 +415,38 @@ vs 20%, eval missing business/general_instruct/thai_lao, 177 records pending
 human review, 1 near-duplicate training pair). `--fail-on-warnings` enables a
 strict CI gate.
 
+### Human / native-speaker review kit
+
+`scripts/seed_review_kit.py` exports the audited dataset into an editable
+spreadsheet/JSONL queue (with audit flags and record hashes) and imports
+reviewed decisions into separate split copies without modifying the canonical
+package:
+
+```bash
+python3 scripts/seed_review_kit.py --self-test
+
+python3 scripts/seed_review_kit.py export \
+  --dataset data/bitos_seed/v0.1 --output-dir data/seed_review
+
+# Reviewers set decision = approve | needs_edit | reject, optional reviewer,
+# notes, edited_user, edited_assistant in review.csv (or review.jsonl).
+
+python3 scripts/seed_review_kit.py import \
+  --dataset data/bitos_seed/v0.1 \
+  --input data/seed_review/review.csv \
+  --output-dir data/seed_review/merged
+
+# Equivalent Make targets
+make seed-review-selftest
+make seed-review-export
+make seed-review-import
+```
+
+`import` validates IDs, `record_sha256` freshness, and decisions; it writes
+reviewed `sft_train.jsonl`/`seed_eval.jsonl` copies with edits/status applied,
+excludes rejected records into `rejected.jsonl`, and emits
+`review_report.json` + `review_decisions.jsonl`.
+
 Held-out evaluation gate (assistant NLL/perplexity on `evaluation/seed_eval.jsonl`,
 non-zero exit on threshold violations; baseline after canonical system-prompt
 and eval-leakage cleanup is NLL `9.3786` / ppl `11,832.87`):
@@ -558,6 +596,33 @@ python3 scripts/seed_checkpoint.py publish \
 make seed-instruct-selftest
 make seed-instruct INSTRUCT_BASE_MODEL=data/seed.safetensors INSTRUCT_TIER=nano
 make seed-instruct-publish INSTRUCT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+### THLA Thai+Lao specialization pipeline (`MODEL_FAMILY_PLAN` Phase 4)
+
+`scripts/seed_thla_pipeline.py` filters the audited dataset to Thai+Lao
+records (currently 112 SFT + 6 held-out eval), runs SFT from a base checkpoint,
+gates the THLA model on the curated eval split, and writes a
+`bitos-ai.seed-checkpoint-manifest.v1` manifest/publish plan for
+`bitos-seed-thla`:
+
+```bash
+python3 scripts/seed_thla_pipeline.py --self-test
+
+python3 scripts/seed_thla_pipeline.py run \
+  --base-model data/checkpoints/bitos-seed-base.safetensors --tier base \
+  --model-id bitos-seed-thla --version 0.1.0 --languages lo,th \
+  --max-steps 314 --gate-min-records 6 \
+  --work-dir data/seed_thla/bitos-seed-thla
+
+python3 scripts/seed_checkpoint.py publish \
+  --manifest data/seed_thla/bitos-seed-thla/manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-thla-selftest
+make seed-thla THLA_BASE_MODEL=data/seed.safetensors THLA_TIER=nano
+make seed-thla-publish THLA_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
 ```
 
 ### Quantized `.btq` variants release pipeline (`MODEL_FAMILY_PLAN` Phase 3)

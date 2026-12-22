@@ -17,8 +17,23 @@ import {
   type WalletBalance,
   inspectCashuToken,
 } from "$services/payment-client";
+import { sendZap as sendNip57Zap } from "$services/zap";
 import { auth } from "$state/auth.svelte";
+import { relays } from "$state/relays.svelte";
 import { ui } from "$state/ui.svelte";
+
+export interface ZapRecord {
+  id: string;
+  target: string;
+  /** Recipient secp256k1 pubkey from the LNURL endpoint metadata. */
+  recipientPubkey?: string;
+  sats: number;
+  note?: string;
+  at: number;
+  /** "paid" = invoice settled through the connected wallet; "mock-paid" = demo wallet, no sats moved. */
+  status: "paid" | "mock-paid";
+  requestId?: string;
+}
 
 /** Verify split payouts sum exactly to the settled total (zero rounding leak). */
 export function verifySplitSum(
@@ -47,7 +62,7 @@ class WalletStore {
   ledgerError = $state<string | null>(null);
   activeInvoice = $state<InvoiceInfo | null>(null);
   cashuToken = $state<CashuTokenInfo | null>(null);
-  zaps = $state<Array<{ id: string; target: string; sats: number; at: number; note?: string }>>([]);
+  zaps = $state<ZapRecord[]>([]);
 
   get allSplits(): SplitPayout[] {
     return this.settlements.flatMap((s) => s.splits ?? []);
@@ -194,14 +209,45 @@ class WalletStore {
     return this.cashuToken;
   }
 
-  zap(target: string, sats: number, note?: string): void {
-    this.zaps = [{ id: `zap_${Date.now()}`, target, sats, note, at: Date.now() }, ...this.zaps];
+  /**
+   * Send a real NIP-57 zap: resolve the recipient's LNURLp endpoint, sign a
+   * kind:9734 with NIP-07, fetch the BOLT11 invoice, and pay it through the
+   * connected wallet adapter. Throws with a clear message on any failure;
+   * only settled zaps are recorded.
+   */
+  async sendZap(target: string, sats: number, note?: string): Promise<ZapRecord> {
+    if (!this.adapter || !this.connected) {
+      throw new Error(
+        "No wallet connected. Connect an NWC wallet (or attach the demo wallet) to pay the zap invoice.",
+      );
+    }
+    const adapter = this.adapter;
+    const mock = this.mockMode;
+    const outcome = await sendNip57Zap({
+      target,
+      sats,
+      note,
+      relays: relays.writeUrls,
+      payInvoice: (invoice) => adapter.payInvoice(invoice),
+    });
+    const record: ZapRecord = {
+      id: outcome.requestId,
+      target,
+      recipientPubkey: outcome.recipientPubkey,
+      sats,
+      note,
+      at: Date.now(),
+      status: mock ? "mock-paid" : "paid",
+      requestId: outcome.requestId,
+    };
+    this.zaps = [record, ...this.zaps];
     ui.toast(`Zapped ${sats} sats`, {
       tone: "success",
-      description: this.connected
-        ? "Signed NIP-57 request queued"
-        : "Offline: zap recorded locally",
+      description: mock
+        ? "Demo wallet: invoice fetched but no sats moved."
+        : "NIP-57 zap request signed and invoice paid.",
     });
+    return record;
   }
 }
 

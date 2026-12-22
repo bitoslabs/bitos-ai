@@ -23,6 +23,7 @@
   import { jobs } from "$state/jobs.svelte";
   import { nodes } from "$state/nodes.svelte";
   import { relays } from "$state/relays.svelte";
+  import { reputation } from "$state/reputation.svelte";
   import { ui } from "$state/ui.svelte";
 
   const nostrClient = sharedNostrPoolClient;
@@ -43,6 +44,7 @@
     nodes.subscribeNostr(nostrClient, relays.readUrls);
     jobs.subscribeNostr(nostrClient, relays.readUrls);
     hub.subscribeNostr(nostrClient, relays.readUrls);
+    reputation.subscribeNostr(nostrClient, relays.readUrls);
   });
 
   onDestroy(() => {
@@ -51,6 +53,7 @@
     jobs.unsubscribeNostrEvents();
     nodes.unsubscribeNostrEvents();
     hub.unsubscribeNostrEvents();
+    reputation.unsubscribeNostrEvents();
     nostrClient.close();
   });
 
@@ -60,6 +63,7 @@
     nodes.subscribeNostr(nostrClient, urls);
     jobs.subscribeNostr(nostrClient, urls);
     hub.subscribeNostr(nostrClient, urls);
+    reputation.subscribeNostr(nostrClient, urls);
   });
 
   const views: Record<string, any> = {

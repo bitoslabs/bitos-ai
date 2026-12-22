@@ -28,6 +28,7 @@
     formatTime,
     shortKey,
   } from "$lib/utils";
+  import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
   import { ui } from "$state/ui.svelte";
   import {
@@ -60,6 +61,13 @@
   const canSimulate = $derived(job ? !isTerminalStatus(job.status) : false);
   const progressPct = $derived(job ? Math.max(0, Math.min(100, Math.round(job.progress * 100))) : 0);
   const receiptIsUrl = $derived(job?.receiptRef ? /^https?:\/\//i.test(job.receiptRef) : false);
+  // Demo fixtures can be advanced offline; real jobs only expose real API actions.
+  const isDemoJob = $derived(Boolean(job && (jobs.demoMode || job.id.startsWith("demo-"))));
+  const canCancelReal = $derived(
+    Boolean(job) && !isDemoJob && !isTerminalStatus(job?.status ?? "submitted"),
+  );
+  let cancelBusy = $state(false);
+  let confirmCancel = $state(false);
 
   function progressColor(status: JobRecord["status"]): string {
     if (status === "failed") return "var(--err)";
@@ -116,6 +124,38 @@
     });
   }
 
+  /** Cancel an active job through the marketplace API; escrow is refunded there. */
+  async function cancelRealJob(): Promise<void> {
+    if (!job || cancelBusy) return;
+    if (!confirmCancel) {
+      confirmCancel = true;
+      return;
+    }
+    cancelBusy = true;
+    try {
+      await auth.api.cancelMarketplaceJob(job.id);
+      jobs.updateJob(
+        job.id,
+        { status: "refunded", progress: 0 },
+        { label: "Cancelled · escrow refunded by marketplace API" },
+      );
+      ui.toast("Job cancelled", {
+        tone: "success",
+        description: "Escrow refunded by the marketplace API.",
+        dedupeKey: "job-cancel",
+      });
+    } catch (error) {
+      ui.toast("Cancel failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Unknown error",
+        dedupeKey: "job-cancel-error",
+      });
+    } finally {
+      cancelBusy = false;
+      confirmCancel = false;
+    }
+  }
+
   function refundJob(): void {
     if (!job) return;
     jobs.updateJob(
@@ -146,19 +186,32 @@
   {#snippet footer()}
     {#if job}
       <div class="mr-auto flex min-w-0 flex-col gap-0.5">
-        {#if canSimulate}
-          <span class="text-[10.5px] text-muted-2">Demo/local jobs can be advanced offline.</span>
+        {#if isDemoJob && canSimulate}
+          <span class="text-[10.5px] text-muted-2">Demo fixtures can be advanced offline.</span>
+        {:else if canCancelReal}
+          <span class="text-[10.5px] text-muted-2">
+            {confirmCancel ? "Click again to confirm the refund." : "Cancel asks the API to refund escrow."}
+          </span>
         {:else}
           <span class="text-[10.5px] text-muted-2">Job reached a terminal state.</span>
         {/if}
       </div>
       <Button variant="outline" icon={Wallet} onclick={() => router.navigate("/wallet")}>Wallet</Button>
-      {#if canSimulate}
+      {#if isDemoJob && canSimulate}
         <Button variant="ghost" size="sm" icon={CircleExclamationPoint} onclick={simulateFailure}>
           Simulate failure
         </Button>
         <Button variant="primary" icon={Play} onclick={simulate}>Simulate progress</Button>
-      {:else if job.status === "failed"}
+      {:else if canCancelReal}
+        <Button
+          variant={confirmCancel ? "primary" : "outline"}
+          icon={CircleDollarSign}
+          loading={cancelBusy}
+          onclick={() => void cancelRealJob()}
+        >
+          {confirmCancel ? "Confirm cancel & refund" : "Cancel & refund"}
+        </Button>
+      {:else if isDemoJob && job.status === "failed"}
         <Button variant="outline" icon={CircleDollarSign} onclick={refundJob}>Simulate refund</Button>
       {/if}
     {/if}

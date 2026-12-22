@@ -14,6 +14,10 @@
 
   const presets = [
     {
+      label: "BitOS Seed (Lao)",
+      value: "You are BitOS Seed, a helpful local-first AI assistant from BitOS Intelligence.",
+    },
+    {
       label: "Concise",
       value: "You are a concise, accurate assistant. Prefer short paragraphs and bullets.",
     },

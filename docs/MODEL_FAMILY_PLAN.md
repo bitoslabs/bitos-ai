@@ -211,7 +211,10 @@ weights inside relay events — ADR-004).
       Q/A lines excluded from pretrain; `scripts/seed_data_audit.py` audit PASS
       with 0 errors / 4 review warnings; seed baseline improved to NLL 9.3786 /
       ppl 11,832.87; more reviewed SFT data still needed)
-- [ ] Human review + native-speaker pass on synthetic seed data
+- [/] Human review + native-speaker pass on synthetic seed data
+      (`scripts/seed_review_kit.py` + `make seed-review-*` export/import workflow
+      ready; 177-record review queue exported under `data/seed_review/` with
+      near-duplicate flags; native-speaker decisions pending)
 - [ ] Add reviewed, licensed datasets (esp. `business`, `general_instruct`,
       `thai_lao`) with provenance metadata
 - [x] Establish evaluation gate on held-out `evaluation/seed_eval.jsonl`
@@ -257,7 +260,12 @@ weights inside relay events — ADR-004).
       held-out gate, writes `bitos-ai.seed-checkpoint-manifest.v1` with
       canonical/global IDs and a Hub publish plan, and refuses failed gates;
       actual Blossom/Nostr publication pending reviewed releases)
-- [ ] `bitos-seed-thla` Thai+Lao specialization
+- [/] `bitos-seed-thla` Thai+Lao specialization
+      (`scripts/seed_thla_pipeline.py` + `make seed-thla*` curates Thai/Lao SFT
+      (112 records) and held-out (6 records) splits, runs SFT + held-out gate,
+      and writes a manifest/publish plan; self-tested and smoke-verified from
+      archived Nano base; reviewed TH/LO corpus, real Base training, and
+      publication pending)
 - [ ] Optional `bitos-seed-life` general assistant once data exists
 
 ---

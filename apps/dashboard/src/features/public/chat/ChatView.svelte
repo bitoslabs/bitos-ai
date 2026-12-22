@@ -332,6 +332,7 @@
           model: opts.model !== "dvm-default" ? opts.model : target.model,
           maxTokens: opts.maxTokensVal > 0 ? opts.maxTokensVal : undefined,
           providerPubkey: target.node?.npub,
+          e2ee: target.e2ee,
           relayUrls,
           signal: ctrl.signal,
           onToken: appendToken,
@@ -593,7 +594,7 @@
         {#if isDvm}
           <Badge tone="accent">
             <Lock class="size-3" />
-            NIP-07 signed
+            {selectedTarget?.e2ee ? "NIP-44 E2EE" : "NIP-07 signed"}
           </Badge>
           {#if auth.nip07Available}
             <Badge tone="ok">

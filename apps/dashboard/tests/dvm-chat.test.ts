@@ -162,6 +162,32 @@ describe("buildDvmRequestTemplate", () => {
     expect(template.tags).toContainEqual(["p", "a".repeat(64)]);
   });
 
+  it("marks encrypted requests with nip44 + signer x25519 tags", () => {
+    const template = buildDvmRequestTemplate(
+      {
+        prompt: "base64ciphertext",
+        providerPubkey: "A".repeat(64),
+        encrypted: true,
+        signerPubkey: "B".repeat(64),
+      },
+      1_700_000_000,
+    );
+    expect(template.tags).toContainEqual(["encrypted", "nip44"]);
+    expect(template.tags).toContainEqual(["x25519", "b".repeat(64)]);
+    expect(template.tags).toContainEqual(["p", "a".repeat(64)]);
+    expect(template.tags).toContainEqual(["i", "base64ciphertext", "text"]);
+    expect(template.content).toBe("");
+  });
+
+  it("drops invalid signer pubkeys from encrypted templates", () => {
+    const template = buildDvmRequestTemplate(
+      { prompt: "ct", encrypted: true, signerPubkey: "not-hex" },
+      1_700_000_000,
+    );
+    expect(template.tags).toContainEqual(["encrypted", "nip44"]);
+    expect(template.tags.some((t) => t[0] === "x25519")).toBe(false);
+  });
+
   it("omits placeholder models and invalid provider pubkeys", () => {
     const template = buildDvmRequestTemplate(
       { prompt: "hi", model: "dvm-default", providerPubkey: "worker-1" },

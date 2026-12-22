@@ -21,6 +21,7 @@
   } from "$lib/utils";
   import { jobs } from "$state/jobs.svelte";
   import { relays } from "$state/relays.svelte";
+  import { reputation } from "$state/reputation.svelte";
   import { ui } from "$state/ui.svelte";
   import AutoAcceptPanel from "./AutoAcceptPanel.svelte";
   import {
@@ -31,8 +32,20 @@
     filterTasks,
     modeLabel,
     type ModeFilter,
+    type RequesterReputation,
     type TaskMode,
+    WOT_TRUST_BPS,
   } from "./claimable-helpers";
+
+  function lookupReputation(pubkey: string): RequesterReputation | null {
+    const summary = reputation.summaryFor(pubkey);
+    if (!summary) return null;
+    return {
+      bps: summary.reputationBps,
+      trusted: !summary.quarantined && summary.meanScoreBps >= WOT_TRUST_BPS,
+      reviews: summary.totalReviews,
+    };
+  }
 
   let now = $state(Date.now());
   let mode = $state<ModeFilter>("all");
@@ -41,7 +54,7 @@
   let search = $state("");
   let wotOnly = $state(relays.wotEnabled);
 
-  const allTasks = $derived(buildTaskViews(jobs.jobs, jobs.autoAccept));
+  const allTasks = $derived(buildTaskViews(jobs.jobs, jobs.autoAccept, lookupReputation));
   const matchCount = $derived(allTasks.filter((task) => task.matchesRule).length);
   const minBidSats = $derived.by(() => {
     const parsed = Number(minBidInput);
@@ -288,9 +301,15 @@
                     <span class="truncate font-mono text-[11px] text-fg" title={task.job.requester}>
                       {shortKey(task.job.requester, 8)}
                     </span>
-                    <Badge tone={task.trusted ? "ok" : "muted"}>
-                      {formatBps(task.reputationBps)}
-                    </Badge>
+                    {#if task.reputationBps === null}
+                      <Badge tone="muted">No NIP-32 reputation</Badge>
+                    {:else}
+                      <Badge tone={task.trusted ? "ok" : "muted"}>
+                        {formatBps(task.reputationBps)} · {task.reputationReviews} rater{task.reputationReviews === 1
+                          ? ""
+                          : "s"}
+                      </Badge>
+                    {/if}
                   </dd>
                 </div>
                 <div class="min-w-0">

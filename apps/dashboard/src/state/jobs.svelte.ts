@@ -1,10 +1,12 @@
 import { DEMO_JOBS } from "$lib/demo-data";
 import type { JobRecord, MarketplaceEvent, NostrEventLike, ServiceType } from "$lib/types";
-import { shortKey, uid } from "$lib/utils";
+import { isValidHexPubkey, shortKey, uid } from "$lib/utils";
 import {
   KIND_JOB_REQUEST,
   KIND_JOB_REQUEST_PARAM,
   type NostrPoolClient,
+  decryptNip44WithNip07,
+  getNip07,
   parseFeedbackEvent,
   parseJobRequestEvent,
   parseResultEvent,
@@ -21,6 +23,8 @@ export interface SubmitJobInput {
   split: boolean;
   chunks?: number;
   e2ee?: boolean;
+  /** Targeted provider secp256k1 pubkey (hex); required for E2EE publishing. */
+  providerPubkey?: string | null;
   payloadBytes?: number;
 }
 
@@ -206,6 +210,10 @@ class JobsStore {
         },
       ],
       e2ee: input.e2ee,
+      providerPubkey:
+        input.providerPubkey && isValidHexPubkey(input.providerPubkey)
+          ? input.providerPubkey.trim().toLowerCase()
+          : null,
     };
 
     // Publish the signed NIP-90 request to the configured write relays when possible.
@@ -224,7 +232,19 @@ class JobsStore {
             },
           ],
         }
-      : initial;
+      : input.e2ee
+        ? {
+            ...initial,
+            steps: [
+              ...initial.steps,
+              {
+                label:
+                  "NIP-44 E2EE request not published — needs a targeted provider and NIP-07 nip44 signer",
+                at: Date.now(),
+              },
+            ],
+          }
+        : initial;
 
     this.enterLiveMode();
     this.jobs = [job, ...this.jobs];
@@ -291,7 +311,10 @@ class JobsStore {
 
   /**
    * Sign and publish a NIP-90 request (`kind: 5000` / `5050`) to the write relays.
-   * Requires a NIP-07 signer; E2EE requests wait until a provider X25519 key is known.
+   * Requires a NIP-07 signer. E2EE requests are NIP-44-encrypted to the targeted
+   * provider (`p` tag + `x25519` signer pubkey, matching the Rust worker format)
+   * and are never published in plaintext; without a provider/signer nothing is
+   * published and the job stays a local tracker entry.
    */
   private async publishRequestToRelays(
     job: JobRecord,
@@ -299,13 +322,30 @@ class JobsStore {
   ): Promise<NostrEventLike | null> {
     if (!this.nostrClient || auth.mode !== "nip07") return null;
     const relayUrls = relays.writeUrls;
-    if (relayUrls.length === 0 || input.e2ee) return null;
+    if (relayUrls.length === 0) return null;
     try {
+      const signer = getNip07();
+      let inputTagValue = input.prompt;
+      const extraTags: string[][] = [];
+      if (input.e2ee) {
+        const provider =
+          input.providerPubkey && isValidHexPubkey(input.providerPubkey)
+            ? input.providerPubkey.trim().toLowerCase()
+            : null;
+        if (!provider || !signer?.nip44?.encrypt) return null;
+        inputTagValue = await signer.nip44.encrypt(provider, input.prompt);
+        const signerPubkey = (
+          auth.pubkeyHex ?? (await signer.getPublicKey().catch(() => null))
+        )?.toLowerCase();
+        if (!signerPubkey || !isValidHexPubkey(signerPubkey)) return null;
+        extraTags.push(["p", provider], ["encrypted", "nip44"], ["x25519", signerPubkey]);
+      }
       const tags: string[][] = [
-        ["i", input.prompt, "text"],
+        ["i", inputTagValue, "text"],
         ["service", input.service],
         ["bid", String(Math.max(0, Math.round(job.bidSats * 1000))), "msats"],
         ["output", "text/plain"],
+        ...extraTags,
       ];
       if (input.split) {
         tags.push(["split", "true"], ["chunks", String(job.chunksTotal)]);
@@ -319,7 +359,7 @@ class JobsStore {
       await this.nostrClient.publish(relayUrls, signed);
       return signed;
     } catch {
-      // Signing or publishing failed: the request still exists locally.
+      // Signing, encryption or publishing failed: the request still exists locally.
       return null;
     }
   }
@@ -563,6 +603,28 @@ class JobsStore {
                     : (feedback.message || `Feedback: ${feedback.status}`).slice(0, 120),
                 },
               );
+              if (feedback.encrypted && feedback.ciphertext) {
+                void decryptNip44WithNip07(event.pubkey, feedback.ciphertext)
+                  .then((plain) => {
+                    const current = this.findJob(feedback.jobId);
+                    if (!current) return;
+                    this.updateJob(
+                      feedback.jobId,
+                      {
+                        output:
+                          plain.length > (current.output?.length ?? 0) ? plain : current.output,
+                      },
+                      { label: "Encrypted feedback decrypted" },
+                    );
+                  })
+                  .catch(() => {
+                    this.updateJob(
+                      feedback.jobId,
+                      {},
+                      { label: "Encrypted feedback undecryptable" },
+                    );
+                  });
+              }
             }
           } else {
             const result = parseResultEvent(event);
@@ -580,6 +642,19 @@ class JobsStore {
                 },
                 { label: result.encrypted ? "Encrypted result received" : "Result received" },
               );
+              if (result.encrypted && result.ciphertext) {
+                void decryptNip44WithNip07(event.pubkey, result.ciphertext)
+                  .then((plain) => {
+                    this.updateJob(
+                      result.jobId,
+                      { output: plain },
+                      { label: "Encrypted result decrypted" },
+                    );
+                  })
+                  .catch(() => {
+                    // Keep the opaque placeholder; the signer could not decrypt it.
+                  });
+              }
             }
           }
         },

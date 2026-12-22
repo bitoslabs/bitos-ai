@@ -269,18 +269,24 @@ pub fn x25519(scalar: &[u8; 32], u_bytes: &[u8; 32]) -> [u8; 32] {
     x_2.mul(z_2.invert()).to_bytes()
 }
 
-/// Derive the 32-byte X25519 public key for a [`NostrKeypair`].
+/// Peer key advertised for NIP-44 E2EE: the keypair's x-only secp256k1 public
+/// key. (Legacy name: this used to be a Curve25519/X25519 derivation, which no
+/// standard NIP-44 client — e.g. a NIP-07 extension — can interoperate with.
+/// The `x25519` wire tags now carry this secp256k1 x-only pubkey instead.)
 #[must_use]
 pub fn x25519_pubkey(keys: &NostrKeypair) -> [u8; 32] {
-    let mut basepoint = [0u8; 32];
-    basepoint[0] = 9;
-    x25519(keys.secret_bytes(), &basepoint)
+    match crate::nostr::keys::from_hex_32(&keys.pubkey_hex()) {
+        Ok(bytes) => bytes,
+        Err(_) => [0u8; 32],
+    }
 }
 
-/// Derive a 32-byte NIP-44 v2 conversation key using X25519 + HKDF-SHA256(`"nip44-v2"`).
+/// Derive a standard NIP-44 v2 conversation key: secp256k1 ECDH (x-coordinate)
+/// between `local` and the peer's x-only secp256k1 pubkey, then
+/// HKDF-SHA256 extract with salt `"nip44-v2"` (matching nostr-tools / NIP-07).
 #[must_use]
-pub fn derive_conversation_key(local: &NostrKeypair, peer_x25519_pub: &[u8; 32]) -> [u8; 32] {
-    let shared = x25519(local.secret_bytes(), peer_x25519_pub);
+pub fn derive_conversation_key(local: &NostrKeypair, peer_pub: &[u8; 32]) -> [u8; 32] {
+    let shared = local.secp_shared_secret_x(peer_pub).unwrap_or([0u8; 32]);
     hkdf_extract(b"nip44-v2", &shared)
 }
 

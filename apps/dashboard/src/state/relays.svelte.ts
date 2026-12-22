@@ -36,7 +36,6 @@ class RelaysStore {
   configs = $state<RelayConfig[]>(loadRelays());
   statuses = $state<Record<string, RelayStatus>>({});
   wotEnabled = $state(false);
-  wotTrusted = $state<string[]>([]);
   clusterNpub = $state<string | null>(null);
   clusterLabel = $state<string | null>(null);
   monitoring = $state(false);

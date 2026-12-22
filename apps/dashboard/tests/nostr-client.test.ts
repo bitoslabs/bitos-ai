@@ -317,6 +317,7 @@ describe("parseFeedbackEvent (kind 7000)", () => {
       message: "halfway",
       content: "",
       encrypted: false,
+      ciphertext: "",
       at: event.created_at * 1000,
     });
 

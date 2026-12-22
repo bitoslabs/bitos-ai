@@ -90,9 +90,22 @@ INSTRUCT_MODEL_ID ?= bitos-seed-instruct
 INSTRUCT_WORK_DIR ?= $(DATA_DIR)/seed_instruct/$(INSTRUCT_MODEL_ID)
 INSTRUCT_ARGS ?=
 
+# THLA Thai+Lao specialization pipeline options (`scripts/seed_thla_pipeline.py`)
+THLA_BASE_MODEL ?= $(MODEL)
+THLA_TIER ?= nano
+THLA_MODEL_ID ?= bitos-seed-thla
+THLA_WORK_DIR ?= $(DATA_DIR)/seed_thla/$(THLA_MODEL_ID)
+THLA_ARGS ?=
+
 # Seed dataset quality audit options (`scripts/seed_data_audit.py`)
 SEED_DATASET_DIR ?= $(DATA_DIR)/bitos_seed/v0.1
 SEED_AUDIT_ARGS ?=
+
+# Seed human/native-speaker review kit options (`scripts/seed_review_kit.py`)
+REVIEW_WORK_DIR ?= $(DATA_DIR)/seed_review
+REVIEW_INPUT ?= $(REVIEW_WORK_DIR)/review.csv
+REVIEW_MERGED_DIR ?= $(REVIEW_WORK_DIR)/merged
+REVIEW_ARGS ?=
 
 # Server / network options
 BIND ?= 127.0.0.1:8080
@@ -112,6 +125,8 @@ ARGS ?=
 	seed-quantize-selftest seed-quantize seed-quantize-publish \
 	seed-instruct-selftest seed-instruct seed-instruct-publish \
 	seed-audit-selftest seed-audit \
+	seed-review-selftest seed-review-export seed-review-import \
+	seed-thla-selftest seed-thla seed-thla-publish \
 	bench-m1 eval chat chat-demo chat-model hello hello-lao serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
 	clean-artifacts check-corpus external-info build-ext run
@@ -164,9 +179,15 @@ help:
 	@echo "  make seed-quantize-selftest Validate quantized variants pipeline offline"
 	@echo "  make seed-audit        Audit seed dataset schema, hashes, leakage, balance, review status"
 	@echo "  make seed-audit-selftest Validate seed data audit offline"
+	@echo "  make seed-review-export Export editable review.csv/review.jsonl for human review"
+	@echo "  make seed-review-import Import reviewed decisions/edits into split copies"
+	@echo "  make seed-review-selftest Validate review kit offline"
 	@echo "  make seed-instruct     Run base+identity SFT, gate, and manifest bitos-seed-instruct"
 	@echo "  make seed-instruct-publish  Publish the instruct manifest (INSTRUCT_ARGS=--relays ... --blossom ...)"
 	@echo "  make seed-instruct-selftest Validate instruct SFT pipeline offline"
+	@echo "  make seed-thla         Curate Thai/Lao splits, SFT, gate, manifest bitos-seed-thla"
+	@echo "  make seed-thla-publish Publish the THLA manifest (THLA_ARGS=--relays ... --blossom ...)"
+	@echo "  make seed-thla-selftest Validate THLA specialization pipeline offline"
 	@echo "  make e2e-local         pipeline + non-interactive chat smoke"
 	@echo "  make eval              Evaluate $(MODEL)"
 	@echo "  make quantize          Quantize $(MODEL) -> $(QUANTIZED)"
@@ -445,11 +466,46 @@ seed-audit-selftest:
 seed-audit:
 	python3 scripts/seed_data_audit.py --dataset "$(SEED_DATASET_DIR)" $(SEED_AUDIT_ARGS)
 
+seed-review-selftest:
+	python3 scripts/seed_review_kit.py --self-test
+
+seed-review-export:
+	python3 scripts/seed_review_kit.py export \
+		--dataset "$(SEED_DATASET_DIR)" \
+		--output-dir "$(REVIEW_WORK_DIR)" \
+		$(REVIEW_ARGS)
+
+seed-review-import:
+	python3 scripts/seed_review_kit.py import \
+		--dataset "$(SEED_DATASET_DIR)" \
+		--input "$(REVIEW_INPUT)" \
+		--output-dir "$(REVIEW_MERGED_DIR)" \
+		$(REVIEW_ARGS)
+
 seed-instruct-publish:
 	python3 scripts/seed_checkpoint.py publish \
 		--binary "$(abspath $(BIN))" \
 		--manifest "$(INSTRUCT_WORK_DIR)/manifest.json" \
 		$(INSTRUCT_ARGS)
+
+seed-thla-selftest:
+	python3 scripts/seed_thla_pipeline.py --self-test
+
+seed-thla: $(BUILD_TARGET)
+	python3 scripts/seed_thla_pipeline.py run \
+		--binary "$(abspath $(BIN))" \
+		--base-model "$(THLA_BASE_MODEL)" \
+		--tier "$(THLA_TIER)" \
+		--model-id "$(THLA_MODEL_ID)" \
+		--tokenizer "$(TOKENIZER_LAO)" \
+		--work-dir "$(THLA_WORK_DIR)" \
+		$(THLA_ARGS)
+
+seed-thla-publish:
+	python3 scripts/seed_checkpoint.py publish \
+		--binary "$(abspath $(BIN))" \
+		--manifest "$(THLA_WORK_DIR)/manifest.json" \
+		$(THLA_ARGS)
 
 e2e: info test-e2e
 	@printf '/help\n/model\n/exit\n' | $(BIN) chat --mode local

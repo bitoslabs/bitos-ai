@@ -136,6 +136,15 @@ describe("chat targets", () => {
     expect(byNodeId.get("relay-node")).toMatchObject({ type: "dvm", id: "dvm:relay-node" });
     expect(byNodeId.get("relay-node")?.node?.npub).toBe(pubkey);
     expect(byNodeId.get("demo-node")).toMatchObject({ type: "node" });
+    // A relay worker advertising a NIP-44 peer key gets E2EE chat.
+    const e2eeTargets = buildChatTargets(
+      [node({ id: "e2ee-worker", source: "nostr", npub: pubkey, x25519Pubkey: pubkey })],
+      ENDPOINT,
+    );
+    expect(e2eeTargets.find((t) => t.nodeId === "e2ee-worker")).toMatchObject({
+      type: "dvm",
+      e2ee: true,
+    });
     // The generic broadcast DVM target still exists.
     expect(targets.some((t) => t.id === "dvm")).toBe(true);
   });

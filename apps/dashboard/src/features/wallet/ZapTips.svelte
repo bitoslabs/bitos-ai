@@ -22,6 +22,7 @@
   let zapSatsInput = $state("21");
   let zapNote = $state("");
   let zapError = $state<string | null>(null);
+  let zapBusy = $state(false);
   const zapSats = $derived(parsePositiveSats(zapSatsInput));
 
   function openZap(): void {
@@ -34,10 +35,11 @@
     zapError = null;
   }
 
-  function submitZap(): void {
+  async function submitZap(): Promise<void> {
+    if (zapBusy) return;
     const target = zapTarget.trim();
     if (!target) {
-      zapError = "Enter a target npub or identifier.";
+      zapError = "Enter a Lightning address, npub, or pubkey.";
       return;
     }
     const sats = zapSats;
@@ -45,12 +47,19 @@
       zapError = "Enter a positive sats amount (whole sats).";
       return;
     }
-    wallet.zap(target, sats, zapNote.trim() || undefined);
-    zapTarget = "";
-    zapSatsInput = "21";
-    zapNote = "";
+    zapBusy = true;
     zapError = null;
-    zapOpen = false;
+    try {
+      await wallet.sendZap(target, sats, zapNote.trim() || undefined);
+      zapTarget = "";
+      zapSatsInput = "21";
+      zapNote = "";
+      zapOpen = false;
+    } catch (error) {
+      zapError = error instanceof Error ? error.message : "Zap failed.";
+    } finally {
+      zapBusy = false;
+    }
   }
 </script>
 
@@ -65,19 +74,19 @@
   {/snippet}
 
   <p class="mb-3 text-[11px] leading-relaxed text-muted-2">
-    {#if wallet.connected}
-      {wallet.mockMode
-        ? "Demo wallet attached — zap requests are simulated."
-        : `Wallet connected (${wallet.balance.alias ?? "NWC"}) — zap requests are queued through the wallet.`}
+    {#if wallet.mockMode}
+      Demo wallet attached — real zap invoices are fetched, but the demo wallet moves no sats.
+    {:else if wallet.connected}
+      Wallet connected ({wallet.balance.alias ?? "NWC"}) — zaps sign a kind:9734 and pay the LNURL invoice.
     {:else}
-      No wallet connected — zaps are recorded locally for this session.
+      No wallet connected — connect an NWC wallet to pay zap invoices. Nothing is recorded locally.
     {/if}
   </p>
 
   {#if wallet.zaps.length === 0}
     <EmptyState
       title="No zaps yet"
-      description="Tip a free community contributor with sats. Offline zaps are recorded locally and clearly marked."
+      description="Tip a contributor with sats: a signed kind:9734 requests a BOLT11 invoice from their Lightning endpoint, paid through your wallet."
       icon={Zap}
     />
   {:else}
@@ -92,6 +101,11 @@
                   {shortKey(zap.target, 10)}
                 </span>
                 <Badge tone="accent">{zap.sats} sats</Badge>
+                {#if zap.status === "mock-paid"}
+                  <Badge tone="muted">mock · no sats moved</Badge>
+                {:else}
+                  <Badge tone="ok">paid</Badge>
+                {/if}
               </div>
               {#if zap.note}
                 <p class="mt-1 line-clamp-2 text-[11px] leading-relaxed text-muted">{zap.note}</p>
@@ -113,14 +127,14 @@
 <Modal
   bind:open={zapOpen}
   title="Zap tip"
-  description="Send a NIP-57 zap request to a contributor npub or identifier."
+  description="Send a real NIP-57 zap: signed kind:9734 + LNURL invoice paid by your wallet."
   size="sm"
 >
   <form
     class="space-y-3"
     onsubmit={(event) => {
       event.preventDefault();
-      submitZap();
+      void submitZap();
     }}
   >
     <div>
@@ -129,7 +143,7 @@
         id="zap-target"
         class="input font-mono text-[11.5px]"
         type="text"
-        placeholder="npub1… or name@domain"
+        placeholder="name@domain, npub1…, or hex pubkey"
         autocomplete="off"
         spellcheck="false"
         bind:value={zapTarget}
@@ -172,15 +186,26 @@
       </p>
     {/if}
     <p class="text-[11px] leading-relaxed text-muted-2">
-      {wallet.connected
-        ? "Wallet connected — a signed zap request will be queued."
-        : "Offline mode — the zap is recorded locally for this session."}
+      {#if wallet.mockMode}
+        Demo wallet — the invoice is fetched for real, but no sats move.
+      {:else if wallet.connected}
+        A signed kind:9734 requests the invoice; your NWC wallet pays it. Sats move only on success.
+      {:else}
+        Connect an NWC wallet first — there is no offline/local zap recording.
+      {/if}
       Free contributors accrue NIP-32 reputation rather than sats.
     </p>
     <div class="flex flex-wrap items-center justify-end gap-2 pt-1">
       <Button variant="outline" size="sm" onclick={closeZap}>Cancel</Button>
-      <Button type="submit" variant="primary" size="sm" icon={Send} disabled={!zapTarget.trim() || zapSats === null}>
-        Send zap
+      <Button
+        type="submit"
+        variant="primary"
+        size="sm"
+        icon={Send}
+        loading={zapBusy}
+        disabled={zapBusy || !zapTarget.trim() || zapSats === null}
+      >
+        {zapBusy ? "Sending…" : "Send zap"}
       </Button>
     </div>
   </form>
