@@ -48,6 +48,14 @@ METHOD ?= q4_0
 RELAYS ?=
 WOT_SEED ?=
 
+# Seed tier pipeline options (`configs/bitos-seed-{mini,small,base}.toml`)
+TIER ?= mini
+TIER_CONFIG ?= configs/bitos-seed-$(TIER).toml
+TIER_WORK_DIR ?= $(DATA_DIR)/seed_tiers/$(TIER)
+BENCH_BACKENDS ?= cpu
+BENCH_PROMPT_TOKENS ?= 16
+BENCH_OUTPUT_TOKENS ?= 8
+
 # Server / network options
 BIND ?= 127.0.0.1:8080
 ENDPOINT ?= http://$(BIND)
@@ -60,6 +68,7 @@ ARGS ?=
 .PHONY: help package-support package-release build build-release build-metal build-edge build-full info check \
 	fmt fmt-check clippy test test-backend test-chat test-e2e test-multi-e2e e2e-verify all-features \
 	edge-check e2e e2e-local pipeline tokenizer data data-nostr-sync train \
+	tier-selftest tier-pipeline tier-bench \
 	bench-m1 eval chat chat-demo chat-model hello hello-lao serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
 	clean-artifacts check-corpus external-info build-ext run
@@ -97,6 +106,9 @@ help:
 	@echo "  make train             Pretrain -> $(MODEL) (RELEASE=1 CONFIG=configs/mac-m1.toml on M1)"
 	@echo "  make bench-m1          20-step release benchmark with eval disabled (Mac M1)"
 	@echo "  make pipeline          tokenizer + data + train"
+	@echo "  make tier-pipeline     Tier tokenizer/data/train/bench pipeline (TIER=mini|small|base)"
+	@echo "  make tier-bench        Benchmark tier checkpoint across BENCH_BACKENDS=cpu,metal"
+	@echo "  make tier-selftest     Validate tier configs and pipeline math offline"
 	@echo "  make e2e-local         pipeline + non-interactive chat smoke"
 	@echo "  make eval              Evaluate $(MODEL)"
 	@echo "  make quantize          Quantize $(MODEL) -> $(QUANTIZED)"
@@ -259,6 +271,32 @@ bench-m1: build-release
 		--output /tmp/bitos-ai-m1-bench.safetensors
 
 pipeline: tokenizer data train
+
+tier-selftest:
+	python3 scripts/seed_tier_pipeline.py --self-test
+
+tier-pipeline: $(BUILD_TARGET)
+	python3 scripts/seed_tier_pipeline.py run \
+		--tier "$(TIER)" \
+		--binary "$(abspath $(BIN))" \
+		--work-dir "$(TIER_WORK_DIR)" \
+		--tokenizer "$(TOKENIZER_LAO)" \
+		--max-steps "$(MAX_STEPS)" \
+		--batch-size "$(BATCH_SIZE)" \
+		--backends $(BENCH_BACKENDS) \
+		--bench-prompt-tokens "$(BENCH_PROMPT_TOKENS)" \
+		--bench-output-tokens "$(BENCH_OUTPUT_TOKENS)"
+
+tier-bench: $(BUILD_TARGET)
+	python3 scripts/seed_tier_pipeline.py bench \
+		--tier "$(TIER)" \
+		--binary "$(abspath $(BIN))" \
+		--work-dir "$(TIER_WORK_DIR)" \
+		--tokenizer "$(TOKENIZER_LAO)" \
+		--model "$(TIER_WORK_DIR)/model.safetensors" \
+		--backends $(BENCH_BACKENDS) \
+		--bench-prompt-tokens "$(BENCH_PROMPT_TOKENS)" \
+		--bench-output-tokens "$(BENCH_OUTPUT_TOKENS)"
 
 e2e: info test-e2e
 	@printf '/help\n/model\n/exit\n' | $(BIN) chat --mode local

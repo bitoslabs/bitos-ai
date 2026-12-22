@@ -387,6 +387,44 @@ non-zero exit on threshold violations):
   --output /tmp/seed-eval-gate.json
 ```
 
+### Tier pipeline & benchmark matrix (`mini` / `small` / `base`)
+
+`scripts/seed_tier_pipeline.py` drives the larger tier configs
+(`configs/bitos-seed-{mini,small,base}.toml`) through dataset → tokenizer →
+mmap shard → pretrain/SFT → benchmark, and writes a JSON provenance/telemetry
+report (config params, tokenizer/dataset/model SHA-256, per-backend metrics):
+
+```bash
+# Offline config/pipeline math check
+python3 scripts/seed_tier_pipeline.py --self-test
+
+# Inspect resolved commands for a tier
+python3 scripts/seed_tier_pipeline.py plan --tier mini
+
+# Smoke train + CPU benchmark the Mini tier (custom dims; no --preset)
+python3 scripts/seed_tier_pipeline.py run \
+  --tier mini --binary target/release/bitos-ai \
+  --max-steps 20 --batch-size 1 --backends cpu \
+  --work-dir data/seed_tiers/mini
+
+# Benchmark an existing tier checkpoint (build with metal/edge features first)
+python3 scripts/seed_tier_pipeline.py bench \
+  --tier base --binary target/release/bitos-ai \
+  --model data/seed_tiers/base/model.safetensors \
+  --backends cpu,metal
+
+# Equivalent Make targets (RELEASE=1 for the optimized binary)
+make tier-selftest
+make tier-pipeline RELEASE=1 TIER=mini MAX_STEPS=20 BENCH_BACKENDS=cpu
+make tier-bench RELEASE=1 TIER=mini BENCH_BACKENDS=cpu
+```
+
+The script generates per-backend `[device]` config overrides under
+`<work-dir>/configs/bench-<backend>.toml`, invokes
+`bitos-ai --config ... bench <model> --tokenizer ... --json`, and records the
+host platform plus checkpoint hashes. For edge/Raspberry Pi runs, point
+`--binary` at the edge-profile build (`make build-edge`).
+
 ### Step 6 — Quantize (optional)
 
 ```bash

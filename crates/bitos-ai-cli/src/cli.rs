@@ -222,6 +222,9 @@ pub struct PsArgs {
 pub struct BenchArgs {
     /// Registered model id / SHA-256 prefix or a model file path.
     pub model: String,
+    /// Optional tokenizer JSON matching the model vocabulary.
+    #[arg(long, env = "BITOS_AI_TOKENIZER")]
+    pub tokenizer: Option<PathBuf>,
     /// Number of prompt tokens to prefill (default 32).
     #[arg(long, default_value_t = 32)]
     pub prompt_tokens: usize,

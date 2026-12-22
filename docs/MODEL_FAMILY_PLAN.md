@@ -218,7 +218,10 @@ weights inside relay events — ADR-004).
 - [x] Define custom configs (no CLI preset rename required) for ~30M, ~50M, ~125M
       (`configs/bitos-seed-mini.toml` 30,075,200; `configs/bitos-seed-small.toml`
       50,055,552; `configs/bitos-seed-base.toml` 125,264,640)
-- [ ] Train tokenizer/data pipeline for larger tiers; benchmark CPU/Metal/edge
+- [/] Train tokenizer/data pipeline for larger tiers; benchmark CPU/Metal/edge
+      (`scripts/seed_tier_pipeline.py` + `make tier-pipeline`/`tier-bench` wired
+      and self-tested; Mini 30M CPU smoke checkpoint + `bench --json` verified;
+      full tier training and Metal/edge hardware runs pending)
 - [ ] Publish checkpoints as `bitos-seed-mini`, `bitos-seed-small`, `bitos-seed-base`
 
 ### Phase 3 — Instruct & domain fine-tunes
