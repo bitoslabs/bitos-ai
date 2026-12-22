@@ -32,6 +32,12 @@ by the short local model ID **`seed`** (renamed from `lao-nano-1` and
 `bitos-seed-10m`); domain models use `bitos-seed-<domain>` from
 `docs/MODEL_FAMILY_PLAN.md`.
 
+Tier configs for the planned sizes are provided (omit `--preset` when passing
+`--config` so custom dimensions apply):
+- `configs/bitos-seed-mini.toml` — ~30M (30,075,200 params)
+- `configs/bitos-seed-small.toml` — ~50M (50,055,552 params)
+- `configs/bitos-seed-base.toml` — ~125M (125,264,640 params)
+
 ---
 
 ## 2. Model Card — BitOS Seed Nano (v0.1.0, id `seed`)
@@ -212,12 +218,45 @@ python3 scripts/build_bitos_seed_dataset.py
 
 ---
 
-## 5. Next Steps
+## 5. Held-Out Evaluation Gate
+
+`evaluation/seed_eval.jsonl` is scored by `bitos-ai eval --gate`: the prompt
+(system/user turns) is encoded with the shared chat template and the final
+assistant reference turn is evaluated teacher-forced for held-out NLL and
+perplexity, with per-language and per-domain breakdowns. Non-zero exit on any
+threshold violation makes it suitable for CI/training gates.
+
+```bash
+./target/release/bitos-ai eval \
+  --model data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --suite ppl --gate \
+  --gate-dataset data/bitos_seed/v0.1/evaluation/seed_eval.jsonl \
+  --gate-max-loss 9.7 --gate-max-ppl 15000 --gate-min-records 12 \
+  --output /tmp/seed-eval-gate.json
+```
+
+**Baseline (`seed` v0.1.0, 12 records / 580 reference tokens):** mean NLL
+`9.6111`, perplexity `14,929.46`
+
+| Language | Samples | Mean NLL | Perplexity |
+| :--- | ---: | ---: | ---: |
+| `en` | 6 | 9.9234 | 20,402.06 |
+| `lo` | 2 | 9.0355 | 8,395.50 |
+| `th` | 4 | 9.2712 | 10,627.66 |
+
+The thresholds above are a conservative ratchet for regressions; tighten them
+as SFT/data quality improves.
+
+---
+
+## 6. Next Steps
 
 1. Continue SFT (`seed` is still an early checkpoint) and add reviewed,
    licensed content for all domains; preserve source metadata (ADR-006).
 2. Human review and language-quality pass on the synthetic seed examples.
 3. Scale domain pretraining with real corpora (`data/corpus/topics/`) before
-   SFT, and evaluate with `evaluation/seed_eval.jsonl` held out.
+   SFT, and gate every checkpoint with `bitos-ai eval --gate` on
+   `evaluation/seed_eval.jsonl`.
 4. Add checkpoint/eval scripts and publish model + dataset provenance manifests
    for Blossom/Hub distribution.

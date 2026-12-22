@@ -23,6 +23,7 @@ mod cmd_train;
 mod cmd_worker;
 mod config;
 mod download;
+mod eval_gate;
 mod model_io;
 #[cfg(any(feature = "http", feature = "p2p-quic", test))]
 mod pem_io;
@@ -1172,6 +1173,7 @@ fn build_eval_suite(spec: &str) -> Result<bitos_ai_train::EvalSuite> {
     Ok(EvalSuite::new(name, tasks))
 }
 
+#[allow(clippy::too_many_lines)]
 fn run_eval(args: &cli::EvalArgs) -> Result<()> {
     use bitos_ai_train::TrainError;
 
@@ -1184,13 +1186,18 @@ fn run_eval(args: &cli::EvalArgs) -> Result<()> {
         "bitos-nano-demo",
     )?;
     let suite = build_eval_suite(&args.suite)?;
-    println!(
+    let status_line = format!(
         "Loaded model: {} (tokenizer={}, model_kind={}, suite={})",
         loaded.model_name,
         loaded.tokenizer().kind(),
         loaded.model.kind(),
         suite.name
     );
+    if args.json {
+        eprintln!("{status_line}");
+    } else {
+        println!("{status_line}");
+    }
 
     let validation_ids = loaded
         .tokenizer()
@@ -1230,7 +1237,84 @@ fn run_eval(args: &cli::EvalArgs) -> Result<()> {
         }
     };
 
-    println!("{}", report.to_markdown());
+    let gate_active = args.gate
+        || args.gate_max_ppl.is_some()
+        || args.gate_max_loss.is_some()
+        || args.gate_min_records != 1
+        || args.gate_dataset != std::path::Path::new(crate::eval_gate::DEFAULT_GATE_DATASET);
+    let gate_report = if gate_active {
+        let policy = bitos_ai_train::EvalGatePolicy {
+            min_samples: args.gate_min_records,
+            max_mean_nll: args.gate_max_loss,
+            max_perplexity: args.gate_max_ppl,
+        };
+        Some(
+            crate::eval_gate::run_held_out_gate(&loaded, &args.gate_dataset, &policy)
+                .context("held-out evaluation gate failed")?,
+        )
+    } else {
+        None
+    };
+
+    if let Some(output) = &args.output {
+        let payload = if let Some(gate) = &gate_report {
+            serde_json::json!({
+                "model_id": loaded.model_name,
+                "suite_report": report,
+                "gate_report": gate,
+            })
+        } else {
+            serde_json::to_value(&report).context("failed to serialize evaluation report")?
+        };
+        let json = serde_json::to_string_pretty(&payload)
+            .context("failed to serialize evaluation report JSON")?;
+        if let Some(parent) = output.parent()
+            && !parent.as_os_str().is_empty()
+        {
+            std::fs::create_dir_all(parent).with_context(|| {
+                format!("failed to create output directory {}", parent.display())
+            })?;
+        }
+        std::fs::write(output, json)
+            .with_context(|| format!("failed to write evaluation report {}", output.display()))?;
+        if args.json {
+            eprintln!("Wrote evaluation report: {}", output.display());
+        } else {
+            println!("Wrote evaluation report: {}", output.display());
+        }
+    }
+
+    if args.json {
+        if let Some(gate) = &gate_report {
+            let payload = serde_json::json!({
+                "model_id": loaded.model_name,
+                "suite_report": report,
+                "gate_report": gate,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload)
+                    .context("failed to serialize evaluation report JSON")?
+            );
+        } else {
+            println!("{}", report.to_json_pretty()?);
+        }
+    } else {
+        println!("{}", report.to_markdown());
+        if let Some(gate) = &gate_report {
+            println!("{}", gate.to_markdown());
+        }
+    }
+
+    if let Some(gate) = &gate_report
+        && !gate.passed
+    {
+        bail!(
+            "held-out evaluation gate failed with {} violation(s): {}",
+            gate.violations.len(),
+            gate.violations.join("; ")
+        );
+    }
     Ok(())
 }
 

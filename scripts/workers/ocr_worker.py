@@ -261,7 +261,7 @@ def build_advertisement_event(
     """Build an unsigned `kind: 31990` capability advertisement payload.
 
     The host node signs this event (and fills `id`/`sig`) before publishing it
-    to a Nostr relay; see the module docstring TODO for standalone publishing.
+    to a Nostr relay, or CLI `--nsec`/`--relay` handles signing and publishing.
     """
     capability = build_capability_payload(
         mode=mode,

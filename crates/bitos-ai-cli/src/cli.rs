@@ -824,6 +824,31 @@ pub struct EvalArgs {
     pub tokenizer: Option<PathBuf>,
     #[arg(long, env = "BITOS_AI_EVAL_SUITE", default_value = "all")]
     pub suite: String,
+    /// Run the held-out evaluation gate (assistant NLL/perplexity thresholds).
+    #[arg(long, env = "BITOS_AI_EVAL_GATE", default_value_t = false)]
+    pub gate: bool,
+    /// Held-out chat JSONL dataset for the evaluation gate.
+    #[arg(
+        long,
+        env = "BITOS_AI_EVAL_GATE_DATASET",
+        default_value = "data/bitos_seed/v0.1/evaluation/seed_eval.jsonl"
+    )]
+    pub gate_dataset: PathBuf,
+    /// Maximum allowed held-out assistant perplexity for the gate.
+    #[arg(long, env = "BITOS_AI_EVAL_GATE_MAX_PPL")]
+    pub gate_max_ppl: Option<f64>,
+    /// Maximum allowed held-out mean assistant NLL for the gate.
+    #[arg(long, env = "BITOS_AI_EVAL_GATE_MAX_LOSS")]
+    pub gate_max_loss: Option<f64>,
+    /// Minimum held-out records required for the gate.
+    #[arg(long, env = "BITOS_AI_EVAL_GATE_MIN_RECORDS", default_value_t = 1)]
+    pub gate_min_records: usize,
+    /// Write a JSON evaluation report (suite + optional gate) to this path.
+    #[arg(long, env = "BITOS_AI_EVAL_OUTPUT")]
+    pub output: Option<PathBuf>,
+    /// Emit JSON instead of Markdown on stdout.
+    #[arg(long, env = "BITOS_AI_EVAL_JSON", default_value_t = false)]
+    pub json: bool,
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]

@@ -374,6 +374,19 @@ Suites: `all | ppl | en | th | lo | th-en | reasoning | hallucination`.
 for sidecar files next to the model: `tokenizer.json` or
 `<model-stem>.tokenizer.json`.
 
+Held-out evaluation gate (assistant NLL/perplexity on `evaluation/seed_eval.jsonl`,
+non-zero exit on threshold violations):
+
+```bash
+./target/release/bitos-ai eval \
+  --model data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --suite ppl --gate \
+  --gate-dataset data/bitos_seed/v0.1/evaluation/seed_eval.jsonl \
+  --gate-max-loss 9.7 --gate-max-ppl 15000 --gate-min-records 12 \
+  --output /tmp/seed-eval-gate.json
+```
+
 ### Step 6 — Quantize (optional)
 
 ```bash

@@ -2421,6 +2421,52 @@ mod tests {
     }
 
     #[test]
+    fn seed_tier_configs_validate_and_match_target_parameter_scales() {
+        fn resolve(toml: &str) -> bitos_ai_model::ModelConfig {
+            let cfg = from_toml_str(toml).unwrap();
+            let m = &cfg.model;
+            let ffn_dim = bitos_ai_model::default_swiglu_hidden_dim(m.d_model, 256);
+            let model_cfg = bitos_ai_model::ModelConfig {
+                vocab_size: m.vocab_size,
+                d_model: m.d_model,
+                n_layers: m.n_layers,
+                n_heads: m.n_heads,
+                n_kv_heads: m.n_kv_heads,
+                ffn_dim,
+                max_seq_len: m.max_seq_len,
+                rope_theta: m.rope_theta,
+                rms_norm_eps: 1e-5,
+                tie_embeddings: m.tie_embeddings,
+            };
+            model_cfg.validate().unwrap();
+            model_cfg
+        }
+
+        let mini = resolve(include_str!("../../../configs/bitos-seed-mini.toml"));
+        let small = resolve(include_str!("../../../configs/bitos-seed-small.toml"));
+        let base = resolve(include_str!("../../../configs/bitos-seed-base.toml"));
+
+        assert_eq!(mini.estimated_param_count(), 30_075_200);
+        assert_eq!(small.estimated_param_count(), 50_055_552);
+        assert_eq!(base.estimated_param_count(), 125_264_640);
+
+        assert!((29_000_000..=31_000_000).contains(&mini.estimated_param_count()));
+        assert!((49_000_000..=51_000_000).contains(&small.estimated_param_count()));
+        assert!((124_000_000..=126_000_000).contains(&base.estimated_param_count()));
+
+        assert_eq!(mini.vocab_size, 32_000);
+        assert_eq!(mini.d_model, 320);
+        assert_eq!(mini.ffn_dim, 1_024);
+        assert_eq!(mini.max_seq_len, 512);
+        assert_eq!(small.d_model, 384);
+        assert_eq!(small.n_layers, 24);
+        assert_eq!(small.ffn_dim, 1_024);
+        assert_eq!(base.d_model, 768);
+        assert_eq!(base.ffn_dim, 2_048);
+        assert!(mini.tie_embeddings && small.tie_embeddings && base.tie_embeddings);
+    }
+
+    #[test]
     fn apply_defaults_uses_custom_model_dims_unless_cli_preset_is_explicit() {
         let cfg = from_toml_str(
             "[model]\npreset = \"small\"\nvocab_size = 1000\nd_model = 128\nn_layers = 2\nn_heads = 4\nn_kv_heads = 2\nmax_seq_len = 128\nrope_theta = 20000.0\ntie_embeddings = false\n",

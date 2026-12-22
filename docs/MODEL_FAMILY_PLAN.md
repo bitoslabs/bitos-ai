@@ -98,6 +98,22 @@ Do not rename the CLI presets yet (scripts and tests depend on them); use
 canonical model IDs in user-facing docs, Hub manifests, and model store
 entries. Preset renaming can be a later compatibility task with aliases.
 
+### Tier config files (`configs/bitos-seed-*.toml`)
+
+Custom `[model]` configs define the larger tiers without touching CLI preset
+names. Pass `--config <file>` and omit `--preset` so the custom dimensions and
+auto-computed `ffn_dim = default_swiglu_hidden_dim(d_model, 256)` apply:
+
+| Public tier | Config file | `d_model` | `n_layers` | `n_heads` / `n_kv_heads` | `max_seq_len` | `ffn_dim` | Parameters |
+| :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: |
+| Mini (~30M) | `configs/bitos-seed-mini.toml` | 320 | 16 | 8 / 2 | 512 | 1,024 | 30,075,200 |
+| Small (~50M) | `configs/bitos-seed-small.toml` | 384 | 24 | 12 / 4 | 1024 | 1,024 | 50,055,552 |
+| Base (~125M) | `configs/bitos-seed-base.toml` | 768 | 16 | 12 / 4 | 2048 | 2,048 | 125,264,640 |
+
+All three use `vocab_size = 32000`, `rope_theta = 10000`, and
+`tie_embeddings = true`; the config test verifies validation and parameter
+counts against the target scales.
+
 ---
 
 ## 4. Domain Models
@@ -194,10 +210,14 @@ weights inside relay events — ADR-004).
 - [ ] Human review + native-speaker pass on synthetic seed data
 - [ ] Add reviewed, licensed datasets (esp. `business`, `general_instruct`,
       `thai_lao`) with provenance metadata
-- [ ] Establish evaluation gate on held-out `evaluation/seed_eval.jsonl`
+- [x] Establish evaluation gate on held-out `evaluation/seed_eval.jsonl`
+      (`bitos-ai eval --gate`; `seed` baseline mean NLL 9.6111 / ppl 14,929.46,
+      12 samples / 580 assistant reference tokens)
 
 ### Phase 2 — Size scaling (Mini / Small / Base)
-- [ ] Define custom configs (no CLI preset rename required) for ~30M, ~50M, ~125M
+- [x] Define custom configs (no CLI preset rename required) for ~30M, ~50M, ~125M
+      (`configs/bitos-seed-mini.toml` 30,075,200; `configs/bitos-seed-small.toml`
+      50,055,552; `configs/bitos-seed-base.toml` 125,264,640)
 - [ ] Train tokenizer/data pipeline for larger tiers; benchmark CPU/Metal/edge
 - [ ] Publish checkpoints as `bitos-seed-mini`, `bitos-seed-small`, `bitos-seed-base`
 
