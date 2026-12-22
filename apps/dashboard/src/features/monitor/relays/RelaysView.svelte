@@ -188,7 +188,7 @@
       let added = 0;
       for (const entry of entries) {
         if (!relays.configs.some((c) => c.url === entry.url)) {
-          if (relays.addRelay(entry.url, { read: entry.read, write: entry.write })) added += 1;
+          if (relays.addRelay(entry.url)) added += 1;
         }
       }
       ui.toast("NIP-65 relays synced", {

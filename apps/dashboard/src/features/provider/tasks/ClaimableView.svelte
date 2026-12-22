@@ -70,7 +70,9 @@
   let claimingId = $state<string | null>(null);
   let selectedJobId = $state<string | null>(null);
   let drawerOpen = $state(false);
-  const selectedJob = $derived(selectedJobId ? jobs.findJob(selectedJobId) : null);
+  const selectedJob = $derived(
+    selectedJobId ? (jobs.jobs.find((j) => j.id === selectedJobId) ?? null) : null,
+  );
 
   const allTasks = $derived(buildTaskViews(jobs.jobs, jobs.autoAccept, lookupReputation));
   const matchCount = $derived(allTasks.filter((task) => task.matchesRule).length);

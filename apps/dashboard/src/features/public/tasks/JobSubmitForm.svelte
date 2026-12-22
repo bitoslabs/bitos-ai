@@ -7,6 +7,7 @@
   import Toggle from "$components/Toggle.svelte";
   import type { JobRecord } from "$lib/types";
   import { formatBytes, formatNumber, isValidHexPubkey, shortKey } from "$lib/utils";
+  import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
   import { nodes } from "$state/nodes.svelte";
   import { ui } from "$state/ui.svelte";
@@ -34,6 +35,7 @@
   // E2EE is opt-in: it requires a targeted provider, and we never claim
   // encryption while publishing plaintext.
   let e2ee = $state(false);
+  let lockEscrow = $state(false);
   let providerPubkey = $state<string>("");
   let submitting = $state(false);
   let prefillNode = $state<string | null>(null);
@@ -101,6 +103,24 @@
         providerPubkey: providerPubkey || null,
         payloadBytes,
       });
+      if (lockEscrow && safeBid > 0) {
+        try {
+          await auth.api.depositEscrow({
+            job_id: job.id,
+            requester_id: job.requester,
+            worker_id: providerPubkey || job.worker || "marketplace",
+            rail: "Lightning",
+            amount_msats: safeBid * 1000,
+          });
+          jobs.updateJob(job.id, {}, { label: `Escrow locked · ${safeBid} sats` });
+        } catch (escrowError) {
+          ui.toast("Job posted, escrow lock skipped", {
+            tone: "warning",
+            description:
+              escrowError instanceof Error ? escrowError.message : "Marketplace escrow API unavailable.",
+          });
+        }
+      }
       ui.toast("Job submitted", {
         tone: "success",
         description: `${serviceLabel(job.service)} · ${job.bidSats === 0 ? "free" : `${job.bidSats} sats`}`,
@@ -241,9 +261,18 @@
         <Toggle
           bind:checked={e2ee}
           label="NIP-44 E2EE"
-          description="Encrypt the payload to the targeted provider with your NIP-07 signer (encrypted nip44 + x25519 tags)."
+          description="Encrypt the payload to the targeted provider with your active signer (encrypted nip44 + x25519 tags)."
         />
       </div>
+      {#if safeBid > 0}
+        <div class="border-t border-line pt-3">
+          <Toggle
+            bind:checked={lockEscrow}
+            label="Lock escrow on node API"
+            description={`Calls /v1/marketplace/escrow/deposit for ${formatNumber(safeBid)} sats when submitting.`}
+          />
+        </div>
+      {/if}
       <div class="border-t border-line pt-3">
         <label class="block">
           <span class="mb-1 block text-[11px] font-medium text-muted">Target provider</span>
