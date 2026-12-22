@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Activity, AlertTriangle, Globe, Plus, Radio, RefreshCw } from "@lucide/svelte";
+  import { Activity, AlertTriangle, Download, Globe, Plus, Radio, RefreshCw, Upload } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
@@ -7,6 +7,8 @@
   import PageHeader from "$components/PageHeader.svelte";
   import StatusDot from "$components/StatusDot.svelte";
   import { cn, copyText, formatNumber, shortKey } from "$lib/utils";
+  import { fetchNip65Relays, publishNip65Relays } from "$services/nostr-profile";
+  import { auth } from "$state/auth.svelte";
   import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
   import ClusterInviteCard from "./ClusterInviteCard.svelte";
@@ -25,6 +27,8 @@
   let activeFilter = $state<RelayFilter>("all");
   let copiedUrl = $state<string | null>(null);
   let now = $state(Date.now());
+  let syncingNip65 = $state(false);
+  let publishingNip65 = $state(false);
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
 
   $effect(() => {
@@ -167,6 +171,69 @@
       ui.toast("Periodic probing paused", { tone: "info", dedupeKey: "monitor-toggle" });
     }
   }
+
+  async function syncNip65(): Promise<void> {
+    if (!auth.pubkeyHex) {
+      ui.authDialogOpen = true;
+      ui.toast("Connect an identity first", { tone: "info", description: "Need a pubkey to fetch kind:10002." });
+      return;
+    }
+    syncingNip65 = true;
+    try {
+      const entries = await fetchNip65Relays(auth.pubkeyHex, { relays: relays.readUrls });
+      if (entries.length === 0) {
+        ui.toast("No NIP-65 relay list found", { tone: "info" });
+        return;
+      }
+      let added = 0;
+      for (const entry of entries) {
+        if (!relays.configs.some((c) => c.url === entry.url)) {
+          if (relays.addRelay(entry.url, { read: entry.read, write: entry.write })) added += 1;
+        }
+      }
+      ui.toast("NIP-65 relays synced", {
+        tone: "success",
+        description: `Found ${entries.length} relay${entries.length === 1 ? "" : "s"} (${added} new).`,
+      });
+    } catch (error) {
+      ui.toast("NIP-65 sync failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Could not fetch kind:10002.",
+      });
+    } finally {
+      syncingNip65 = false;
+    }
+  }
+
+  async function publishNip65(): Promise<void> {
+    if (!auth.permissions.canSign) {
+      ui.authDialogOpen = true;
+      ui.toast("Sign in required", { tone: "info", description: "Connect a signer to publish kind:10002." });
+      return;
+    }
+    const entries = relays.configs
+      .filter((c) => c.enabled)
+      .map((c) => ({ url: c.url, read: c.read, write: c.write }));
+    publishingNip65 = true;
+    try {
+      await publishNip65Relays({
+        entries,
+        targetRelays: relays.writeUrls.length > 0 ? relays.writeUrls : relays.readUrls,
+        signEvent: (event) => auth.signEvent(event),
+      });
+      ui.toast("Published NIP-65 relay list", {
+        tone: "success",
+        description: `${entries.length} relay${entries.length === 1 ? "" : "s"} broadcast as kind:10002.`,
+      });
+    } catch (error) {
+      ui.toast("NIP-65 publish failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Could not publish kind:10002.",
+      });
+    } finally {
+      publishingNip65 = false;
+    }
+  }
 </script>
 
 <div class="space-y-4 sm:space-y-5">
@@ -177,6 +244,26 @@
     icon={Radio}
   >
     {#snippet actions()}
+      <Button
+        variant="outline"
+        size="sm"
+        icon={Download}
+        loading={syncingNip65}
+        onclick={() => void syncNip65()}
+        title="Import relays from NIP-65 kind:10002"
+      >
+        Sync NIP-65
+      </Button>
+      <Button
+        variant="outline"
+        size="sm"
+        icon={Upload}
+        loading={publishingNip65}
+        onclick={() => void publishNip65()}
+        title="Publish enabled relays as NIP-65 kind:10002"
+      >
+        Publish list
+      </Button>
       <Button
         variant="outline"
         size="sm"

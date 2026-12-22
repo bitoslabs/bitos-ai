@@ -24,6 +24,9 @@
   import CodeBlock from "$components/CodeBlock.svelte";
   import PageHeader from "$components/PageHeader.svelte";
   import { cn } from "$lib/utils";
+  import { publishServiceAnnouncement } from "$services/nostr-provider";
+  import { auth } from "$state/auth.svelte";
+  import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
   import {
     DEFAULT_RELAYS,
@@ -50,6 +53,10 @@
   let deviceName = $state("");
   let lanUrl = $state("");
   let lanPort = $state("");
+  let announceStatus = $state<"online" | "idle_only" | "paused" | "offline">("online");
+  let announceQuants = $state("Q4_K_M");
+  let publishing = $state(false);
+  let lastEventId = $state<string | null>(null);
 
   const steps = [
     { id: 1, label: "Choose device", hint: "Hardware profile" },
@@ -150,7 +157,54 @@
     deviceName = "";
     lanUrl = "";
     lanPort = "";
+    lastEventId = null;
     ui.toast("Onboarding wizard reset", { tone: "info", dedupeKey: "onboarding-reset" });
+  }
+
+  async function publishAnnouncement(): Promise<void> {
+    if (!device) return;
+    if (!auth.permissions.canSign) {
+      ui.authDialogOpen = true;
+      ui.toast("Sign in required", {
+        tone: "info",
+        description: "Connect Extension, Remote/QR, or Local Key to publish kind:31990.",
+      });
+      return;
+    }
+    const targetRelays = relays.writeUrls.length > 0 ? relays.writeUrls : relays.readUrls;
+    publishing = true;
+    try {
+      const signed = await publishServiceAnnouncement({
+        announcement: {
+          name: deviceName.trim() || `${device.label} Node`,
+          service: device.defaultModel ? "llm-inference" : "iot-sensor",
+          mode: role,
+          hardware: device.id,
+          models: device.defaultModel ? [device.defaultModel] : [],
+          quantizations: announceQuants
+            .split(",")
+            .map((q) => q.trim())
+            .filter(Boolean),
+          priceSats: role === "paid" ? priceSats : 0,
+          unit,
+          status: announceStatus,
+        },
+        relays: targetRelays,
+        signEvent: (event) => auth.signEvent(event),
+      });
+      lastEventId = signed.id;
+      ui.toast("Service announced (kind:31990)", {
+        tone: "success",
+        description: `Broadcast to ${targetRelays.length} relay${targetRelays.length === 1 ? "" : "s"}.`,
+      });
+    } catch (error) {
+      ui.toast("Publish failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Could not publish announcement.",
+      });
+    } finally {
+      publishing = false;
+    }
   }
 </script>
 
@@ -553,6 +607,45 @@
             </div>
           </Card>
         {/if}
+        <Card
+          title="5 · Publish to Nostr Marketplace (kind:31990)"
+          description="Announce this node directly to relays so requesters can discover it immediately."
+          icon={Rocket}
+        >
+          <div class="grid gap-3 sm:grid-cols-2">
+            <label class="block">
+              <span class="mb-1 block text-[11px] font-medium text-muted">Advertised status</span>
+              <select class="input" bind:value={announceStatus}>
+                <option value="online">Online</option>
+                <option value="idle_only">Idle only</option>
+                <option value="paused">Paused</option>
+                <option value="offline">Offline</option>
+              </select>
+            </label>
+            <label class="block">
+              <span class="mb-1 block text-[11px] font-medium text-muted">Quantizations (comma-separated)</span>
+              <input class="input font-mono text-xs" placeholder="Q4_K_M, Q8_0" bind:value={announceQuants} />
+            </label>
+          </div>
+          <div class="mt-3 flex flex-wrap items-center gap-2.5">
+            <Button
+              variant="primary"
+              size="sm"
+              icon={Rocket}
+              loading={publishing}
+              onclick={() => void publishAnnouncement()}
+            >
+              Publish kind:31990
+            </Button>
+            {#if lastEventId}
+              <span class="font-mono text-[10.5px] text-[var(--ok)]">
+                Published: {lastEventId.slice(0, 12)}…
+              </span>
+            {:else if !auth.permissions.canSign}
+              <span class="text-[11px] text-muted-2">Sign in required to sign the event.</span>
+            {/if}
+          </div>
+        </Card>
       </div>
     {/if}
   {/if}

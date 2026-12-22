@@ -9,6 +9,11 @@ import {
   parseJobRequestEvent,
   parseResultEvent,
 } from "$services/nostr-client";
+import {
+  publishJobCancelEvent,
+  publishJobFeedback,
+  publishJobResult,
+} from "$services/nostr-provider";
 import { auth } from "$state/auth.svelte";
 import { relays } from "$state/relays.svelte";
 import { ui } from "$state/ui.svelte";
@@ -656,6 +661,126 @@ class JobsStore {
         },
       },
     );
+  }
+
+  /**
+   * Provider action: claim an open task by signing and publishing `kind:7000`
+   * feedback (`status=processing`) to configured write relays.
+   */
+  async claimTask(jobId: string): Promise<boolean> {
+    const job = this.findJob(jobId);
+    if (!job) throw new Error("Task not found.");
+    if (!auth.permissions.canSign) {
+      throw new Error("Sign in with Extension, Remote/QR, or Local Key to claim tasks.");
+    }
+    const targetRelays = relays.writeUrls.length > 0 ? relays.writeUrls : relays.readUrls;
+    const eventId = job.nostrEventId ?? job.id;
+    await publishJobFeedback({
+      feedback: {
+        jobId: eventId,
+        requesterPubkey: job.requester,
+        status: "processing",
+        progress: 0.1,
+        message: "Claimed by provider via dashboard",
+      },
+      relays: targetRelays,
+      signEvent: (event) => auth.signEvent(event),
+    });
+    this.updateJob(
+      jobId,
+      { status: "claimed", worker: auth.pubkeyHex ?? job.worker, progress: Math.max(job.progress, 0.1) },
+      { label: "Claimed & published kind:7000" },
+    );
+    return true;
+  }
+
+  /**
+   * Provider action: publish a `kind:6000` / `6050` result event (NIP-44
+   * encrypted automatically for E2EE jobs) and notify the local API if online.
+   */
+  async submitTaskResult(jobId: string, output: string): Promise<boolean> {
+    const job = this.findJob(jobId);
+    if (!job) throw new Error("Task not found.");
+    const trimmed = output.trim();
+    if (!trimmed) throw new Error("Result output cannot be empty.");
+    if (!auth.permissions.canSign) {
+      throw new Error("Sign in with Extension, Remote/QR, or Local Key to publish results.");
+    }
+    const targetRelays = relays.writeUrls.length > 0 ? relays.writeUrls : relays.readUrls;
+    await publishJobResult({
+      job,
+      output: trimmed,
+      relays: targetRelays,
+      signEvent: (event) => auth.signEvent(event),
+      nip44Encrypt: auth.canNip44
+        ? (peerPubkey, plaintext) => auth.nip44Encrypt(peerPubkey, plaintext)
+        : undefined,
+    });
+    // Best-effort local marketplace completion when node endpoint is online.
+    await auth.api
+      .completeMarketplaceJob(jobId, {
+        worker_id: auth.pubkeyHex ?? job.worker ?? "provider",
+        output: trimmed,
+      })
+      .catch(() => undefined);
+    this.updateJob(
+      jobId,
+      { status: "verified", output: trimmed, progress: 1, worker: auth.pubkeyHex ?? job.worker },
+      { label: job.e2ee ? "Published encrypted result (kind:6000/6050)" : "Published result (kind:6000/6050)" },
+    );
+    return true;
+  }
+
+  /**
+   * Provider action: publish a `kind:7000` failure feedback event and notify
+   * the local marketplace API if available.
+   */
+  async failTask(jobId: string, reason: string): Promise<boolean> {
+    const job = this.findJob(jobId);
+    if (!job) throw new Error("Task not found.");
+    if (!auth.permissions.canSign) {
+      throw new Error("Sign in with Extension, Remote/QR, or Local Key to report failures.");
+    }
+    const message = reason.trim() || "Task failed by provider.";
+    const targetRelays = relays.writeUrls.length > 0 ? relays.writeUrls : relays.readUrls;
+    await publishJobFeedback({
+      feedback: {
+        jobId: job.nostrEventId ?? job.id,
+        requesterPubkey: job.requester,
+        status: "error",
+        message,
+      },
+      relays: targetRelays,
+      signEvent: (event) => auth.signEvent(event),
+    });
+    await auth.api
+      .failMarketplaceJob(jobId, {
+        worker_id: auth.pubkeyHex ?? job.worker ?? "provider",
+        reason: message,
+      })
+      .catch(() => undefined);
+    this.updateJob(jobId, { status: "failed", error: message }, { label: `Failed: ${message}` });
+    return true;
+  }
+
+  /**
+   * Requester action: broadcast a NIP-09 `kind:5` cancellation event for a
+   * relay-published job (returns true if published).
+   */
+  async cancelRelayJob(jobId: string, reason = "Cancelled by requester"): Promise<boolean> {
+    const job = this.findJob(jobId);
+    const eventId = job?.nostrEventId;
+    if (!job || !eventId || !auth.permissions.canSign) return false;
+    const targetRelays = relays.writeUrls.length > 0 ? relays.writeUrls : relays.readUrls;
+    if (targetRelays.length === 0) return false;
+    await publishJobCancelEvent({
+      eventId,
+      reason,
+      relays: targetRelays,
+      signEvent: (event) => auth.signEvent(event),
+    });
+    this.updateJob(jobId, { status: "cancelled" }, { label: "Broadcast kind:5 cancel event" });
+    return true;
   }
 
   unsubscribeNostrEvents(): void {

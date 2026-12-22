@@ -233,3 +233,168 @@ export async function publishNostrProfile(input: {
     raw: parsed?.raw ?? {},
   };
 }
+
+// ---------------------------------------------------------------------------
+// NIP-05 Verification (`/.well-known/nostr.json`)
+// ---------------------------------------------------------------------------
+
+export interface Nip05CheckResult {
+  verified: boolean;
+  nip05: string;
+  matchedPubkey?: string;
+  reason?: string;
+}
+
+export function parseNip05Identifier(raw: string): { name: string; domain: string } | null {
+  const trimmed = raw.trim().toLowerCase();
+  if (!trimmed) return null;
+  const parts = trimmed.split("@");
+  if (parts.length !== 2) return null;
+  const [name, domain] = parts;
+  if (!name || !domain || !domain.includes(".") || /\s/.test(trimmed)) return null;
+  if (!/^[a-z0-9._-]+$/.test(name)) return null;
+  if (!/^[a-z0-9.-]+$/.test(domain)) return null;
+  return { name, domain };
+}
+
+/** Verify a NIP-05 identifier against `https://<domain>/.well-known/nostr.json`. */
+export async function verifyNip05(
+  nip05: string,
+  expectedPubkeyHex: string,
+  fetchFn: typeof fetch = fetch,
+): Promise<Nip05CheckResult> {
+  const parsed = parseNip05Identifier(nip05);
+  const expected = expectedPubkeyHex.trim().toLowerCase();
+  if (!parsed || !isValidHexPubkey(expected)) {
+    return { verified: false, nip05, reason: "Invalid NIP-05 identifier or pubkey." };
+  }
+  const url = `https://${parsed.domain}/.well-known/nostr.json?name=${encodeURIComponent(parsed.name)}`;
+  try {
+    const response = await fetchFn(url, { headers: { Accept: "application/json" } });
+    if (!response.ok) {
+      return { verified: false, nip05, reason: `HTTP ${response.status} from ${parsed.domain}` };
+    }
+    const json = (await response.json()) as { names?: Record<string, unknown> };
+    const matched = json?.names?.[parsed.name];
+    if (typeof matched !== "string" || !isValidHexPubkey(matched)) {
+      return { verified: false, nip05, reason: "Name not found in nostr.json" };
+    }
+    const normalizedMatch = matched.toLowerCase();
+    return normalizedMatch === expected
+      ? { verified: true, nip05, matchedPubkey: normalizedMatch }
+      : {
+          verified: false,
+          nip05,
+          matchedPubkey: normalizedMatch,
+          reason: "NIP-05 points to a different public key.",
+        };
+  } catch (error) {
+    return {
+      verified: false,
+      nip05,
+      reason: error instanceof Error ? error.message : "Network or CORS error during lookup.",
+    };
+  }
+}
+
+// ---------------------------------------------------------------------------
+// NIP-65 Relay List Metadata (`kind:10002`)
+// ---------------------------------------------------------------------------
+
+export const KIND_RELAY_LIST = 10002;
+
+export interface Nip65RelayEntry {
+  url: string;
+  read: boolean;
+  write: boolean;
+}
+
+/** Parse `r` tags from a NIP-65 `kind:10002` relay list event. */
+export function parseNip65RelayTags(tags: readonly string[][]): Nip65RelayEntry[] {
+  const map = new Map<string, Nip65RelayEntry>();
+  for (const tag of tags) {
+    if (tag[0] !== "r") continue;
+    const url = (tag[1] ?? "").trim();
+    if (!/^wss?:\/\/[^\s]+$/i.test(url)) continue;
+    const marker = (tag[2] ?? "").trim().toLowerCase();
+    const read = marker === "" || marker === "read";
+    const write = marker === "" || marker === "write";
+    const existing = map.get(url);
+    map.set(url, {
+      url,
+      read: existing ? existing.read || read : read,
+      write: existing ? existing.write || write : write,
+    });
+  }
+  return [...map.values()];
+}
+
+/** Build a NIP-65 `kind:10002` relay list event template. */
+export function buildNip65EventTemplate(
+  entries: readonly Nip65RelayEntry[],
+  createdAt = Math.floor(Date.now() / 1000),
+): UnsignedNostrEvent {
+  const tags: string[][] = [];
+  for (const entry of entries) {
+    const url = entry.url.trim();
+    if (!/^wss?:\/\/[^\s]+$/i.test(url)) continue;
+    if (entry.read && entry.write) tags.push(["r", url]);
+    else if (entry.read) tags.push(["r", url, "read"]);
+    else if (entry.write) tags.push(["r", url, "write"]);
+  }
+  return {
+    kind: KIND_RELAY_LIST,
+    created_at: createdAt,
+    tags,
+    content: "",
+  };
+}
+
+/** Fetch the newest NIP-65 `kind:10002` relay list for a pubkey. */
+export async function fetchNip65Relays(
+  pubkey: string,
+  options: { relays?: readonly string[]; timeoutMs?: number } = {},
+): Promise<Nip65RelayEntry[]> {
+  const normalized = pubkey.trim().toLowerCase();
+  if (!isValidHexPubkey(normalized)) return [];
+  const relays = mergeProfileRelays(options.relays);
+  const pool = new SimplePool();
+  try {
+    const events = await pool.querySync(
+      relays,
+      { kinds: [KIND_RELAY_LIST], authors: [normalized], limit: 5 },
+      { maxWait: options.timeoutMs ?? PROFILE_TIMEOUT_MS },
+    );
+    let latest: { created_at: number; tags: string[][] } | null = null;
+    for (const event of events) {
+      if (event.kind !== KIND_RELAY_LIST) continue;
+      if (!latest || event.created_at > latest.created_at) {
+        latest = event;
+      }
+    }
+    return latest ? parseNip65RelayTags(latest.tags) : [];
+  } catch {
+    return [];
+  } finally {
+    try {
+      pool.destroy();
+    } catch {
+      // ignore socket cleanup errors
+    }
+  }
+}
+
+/** Sign and publish a NIP-65 `kind:10002` relay list event. */
+export async function publishNip65Relays(input: {
+  entries: readonly Nip65RelayEntry[];
+  targetRelays: readonly string[];
+  signEvent: (event: UnsignedNostrEvent) => Promise<NostrEventLike>;
+}): Promise<NostrEventLike> {
+  const relays = [...new Set(input.targetRelays.map((r) => r.trim()).filter(Boolean))];
+  if (relays.length === 0) {
+    throw new Error("No writable relays available to publish kind:10002.");
+  }
+  const signed = await input.signEvent(buildNip65EventTemplate(input.entries));
+  await sharedNostrPoolClient.publish(relays, signed);
+  return signed;
+}

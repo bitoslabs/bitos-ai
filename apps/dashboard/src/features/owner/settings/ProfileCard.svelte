@@ -14,7 +14,7 @@
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import { shortKey } from "$lib/utils";
-  import { safeHttpUrl } from "$services/nostr-profile";
+  import { safeHttpUrl, verifyNip05 } from "$services/nostr-profile";
   import { auth } from "$state/auth.svelte";
   import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
@@ -24,6 +24,8 @@
   let bannerFailed = $state(false);
   let copiedField = $state<"npub" | "pubkey" | null>(null);
   let copiedTimer: ReturnType<typeof setTimeout> | null = null;
+  let nip05State = $state<"idle" | "checking" | "verified" | "failed">("idle");
+  let nip05Reason = $state<string | null>(null);
 
   let draftName = $state("");
   let draftDisplayName = $state("");
@@ -56,6 +58,26 @@
   $effect(() => {
     void bannerUrl;
     bannerFailed = false;
+  });
+  $effect(() => {
+    const nip05 = auth.profile?.nip05;
+    const pubkey = auth.pubkeyHex;
+    if (!nip05 || !pubkey) {
+      nip05State = "idle";
+      nip05Reason = null;
+      return;
+    }
+    let cancelled = false;
+    nip05State = "checking";
+    nip05Reason = null;
+    void verifyNip05(nip05, pubkey).then((result) => {
+      if (cancelled) return;
+      nip05State = result.verified ? "verified" : "failed";
+      nip05Reason = result.reason ?? null;
+    });
+    return () => {
+      cancelled = true;
+    };
   });
 
   function startEdit(): void {
@@ -222,7 +244,16 @@
 
       <div class="mt-1.5 flex flex-wrap items-center gap-3 text-xs">
         {#if auth.profile?.nip05}
-          <span class="font-medium text-accent">{auth.profile.nip05}</span>
+          <span class="inline-flex items-center gap-1 font-medium text-accent">
+            {auth.profile.nip05}
+            {#if nip05State === "verified"}
+              <Badge tone="ok">NIP-05 verified</Badge>
+            {:else if nip05State === "failed"}
+              <span title={nip05Reason ?? "Could not verify NIP-05"}>
+                <Badge tone="muted">unverified</Badge>
+              </span>
+            {/if}
+          </span>
         {/if}
         {#if auth.profile?.lud16}
           <span class="inline-flex items-center gap-1 text-[var(--warn)]">

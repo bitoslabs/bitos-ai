@@ -375,6 +375,24 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-16`)
   - Add Hub Browser for searching/verifying/pulling Blossom-backed models, datasets, and LoRA adapters.
   - Provide `deploy/docker/docker-compose.hub.yml` bundling a Nostr Relay, Blossom server, `bitos-ai serve`, and `apps/dashboard` behind a single reverse proxy for instant community/LAN hub deployment.
   - *DoD:* `docker compose -f deploy/docker/docker-compose.hub.yml up` brings up a working local marketplace hub with healthchecks passing.
+- [x] **T-15.8 [P1]** **Enhanced Nostr Auth, Profile & Backup UX** (`apps/dashboard/`):
+  - Add NIP-46 QR (`nostrconnect://`) and `bunker://`/NIP-05 remote signer login, in-memory `nsec1…` / NIP-49 `ncryptsec1…` login, client-side account creation with encrypted backup export, `kind:0` profile fetch/edit/publish, and avatar/display-name hydration in Topbar and sidebars.
+  - *DoD:* All auth modes sign events & NIP-44 payloads; `nsec` never enters `localStorage`/`sessionStorage`; unit tests pass.
+- [x] **T-15.9 [P1]** **Provider Task Claim, Result & `kind:31990` Announcement Publisher** (`apps/dashboard/`):
+  - Enable providers to claim open `kind:5000`/`5050` tasks (`kind:7000`), publish `kind:6000`/`6050` results (plaintext or NIP-44 E2EE) or failures directly from Claimable Tasks and Job Detail Drawer, and publish/update `kind:31990` service announcements from Provider Onboarding.
+  - *DoD:* Event builders and publish flows covered by unit tests; UI wired to active signer & relays with clear status feedback.
+- [x] **T-15.10 [P2]** **Relay Job Cancellation (`kind:5`)** (`apps/dashboard/`):
+  - Broadcast a signed NIP-09 `kind:5` deletion/cancellation event when a user cancels a relay-published job from the Job Detail Drawer (in addition to HTTP API cancellation).
+  - *DoD:* Cancelling a Nostr-backed job publishes `kind:5` with `["e", eventId]` and updates local job state cleanly.
+- [x] **T-15.11 [P2]** **NIP-05 Verification Check** (`apps/dashboard/`):
+  - Verify `profile.nip05` against `https://<domain>/.well-known/nostr.json?name=<local>` and display a verified badge in `ProfileCard`.
+  - *DoD:* Unit tests cover parsing/matching/mismatch/invalid inputs; badge updates reactively on profile load.
+- [x] **T-15.12 [P2]** **NIP-65 Relay List Sync (`kind:10002`)** (`apps/dashboard/`):
+  - Fetch/import and publish the user's preferred read/write relay list (`kind:10002`) directly from the Relay Manager.
+  - *DoD:* Unit tests cover `r` tag parsing (`read`/`write`/both) and template building; UI exposes Sync & Publish buttons.
+- [x] **T-15.13 [P2]** **Hub `kind:31995` Manifest Publisher** (`apps/dashboard/`):
+  - Allow operators to publish new model, dataset, or LoRA adapter manifests (`kind:31995`) with SHA-256, license, mirrors, and tags directly from the Hub view.
+  - *DoD:* Template matches `parseHubManifestEvent` schema; unit tests pass; modal form validates required fields.
 
 ---
 

@@ -1,11 +1,15 @@
 import {
+  buildNip65EventTemplate,
   buildProfileEventTemplate,
   mergeProfileRelays,
+  parseNip05Identifier,
+  parseNip65RelayTags,
   parseProfileContent,
   safeHttpUrl,
   selectLatestProfileEvent,
+  verifyNip05,
 } from "$services/nostr-profile";
-import { describe, expect, it } from "vitest";
+import { describe, expect, it, vi } from "vitest";
 
 describe("nostr-profile helpers", () => {
   it("parses kind:0 content defensively and preserves raw fields", () => {
@@ -85,5 +89,58 @@ describe("nostr-profile helpers", () => {
     expect(relays[1]).toBe("wss://my.local.relay");
     expect(relays.filter((r) => r === "wss://relay.damus.io")).toHaveLength(1);
     expect(relays.some((r) => r.startsWith("http://"))).toBe(false);
+  });
+});
+
+describe("NIP-05 verification", () => {
+  const HEX = "79be667ef9dcbbac55a06295ce870b07029bfcdb2dce28d959f2815b16f81798";
+
+  it("parses valid NIP-05 identifiers and rejects invalid ones", () => {
+    expect(parseNip05Identifier("Alice@Example.com")).toEqual({
+      name: "alice",
+      domain: "example.com",
+    });
+    expect(parseNip05Identifier("not-a-nip05")).toBeNull();
+    expect(parseNip05Identifier("a@localhost")).toBeNull();
+  });
+
+  it("verifies matching pubkey and rejects mismatch", async () => {
+    const okFetch = vi.fn(async () => ({
+      ok: true,
+      status: 200,
+      async json() {
+        return { names: { alice: HEX } };
+      },
+    })) as unknown as typeof fetch;
+    const ok = await verifyNip05("alice@example.com", HEX, okFetch);
+    expect(ok.verified).toBe(true);
+
+    const mismatch = await verifyNip05("alice@example.com", "0".repeat(64), okFetch);
+    expect(mismatch.verified).toBe(false);
+    expect(mismatch.reason).toMatch(/different public key/i);
+  });
+});
+
+describe("NIP-65 relay list helpers", () => {
+  it("parses read/write markers and builds kind:10002 templates", () => {
+    const parsed = parseNip65RelayTags([
+      ["r", "wss://relay.damus.io"],
+      ["r", "wss://nos.lol", "read"],
+      ["r", "wss://relay.primal.net", "write"],
+      ["r", "https://ignored.example"],
+    ]);
+    expect(parsed).toEqual([
+      { url: "wss://relay.damus.io", read: true, write: true },
+      { url: "wss://nos.lol", read: true, write: false },
+      { url: "wss://relay.primal.net", read: false, write: true },
+    ]);
+
+    const tpl = buildNip65EventTemplate(parsed, 1_700_000_123);
+    expect(tpl.kind).toBe(10002);
+    expect(tpl.tags).toEqual([
+      ["r", "wss://relay.damus.io"],
+      ["r", "wss://nos.lol", "read"],
+      ["r", "wss://relay.primal.net", "write"],
+    ]);
   });
 });

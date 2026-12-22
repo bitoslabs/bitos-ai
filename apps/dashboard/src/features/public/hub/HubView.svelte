@@ -1,5 +1,5 @@
 <script lang="ts">
-  import { Boxes, Database, Layers, Package, Scale, Search, X } from "@lucide/svelte";
+  import { Boxes, Database, Layers, Package, PackagePlus, Scale, Search, X } from "@lucide/svelte";
   import type { Component } from "svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
@@ -9,6 +9,7 @@
   import { hub } from "$state/hub.svelte";
   import HubDetailDrawer from "./HubDetailDrawer.svelte";
   import HubItemCard from "./HubItemCard.svelte";
+  import PublishManifestModal from "./PublishManifestModal.svelte";
   import StatTile from "$components/StatTile.svelte";
   import {
     filterHubItems,
@@ -27,6 +28,7 @@
   let activeTag = $state<string | null>(null);
   let selectedId = $state<string | null>(null);
   let detailOpen = $state(false);
+  let publishOpen = $state(false);
 
   const validated = $derived(validateHubItems(hub.all));
   const items = $derived(validated.items);
@@ -113,6 +115,9 @@
       {#if validated.rejected > 0}
         <Badge tone="err">{validated.rejected} invalid dropped</Badge>
       {/if}
+      <Button variant="primary" size="sm" icon={PackagePlus} onclick={() => (publishOpen = true)}>
+        Publish manifest
+      </Button>
     {/snippet}
   </PageHeader>
 
@@ -222,3 +227,4 @@
 </div>
 
 <HubDetailDrawer bind:open={detailOpen} item={selectedItem} />
+<PublishManifestModal bind:open={publishOpen} />

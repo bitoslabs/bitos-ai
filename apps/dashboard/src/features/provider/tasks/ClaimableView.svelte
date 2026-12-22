@@ -31,10 +31,12 @@
     formatNumber,
     shortKey,
   } from "$lib/utils";
+  import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
   import { relays } from "$state/relays.svelte";
   import { reputation } from "$state/reputation.svelte";
   import { ui } from "$state/ui.svelte";
+  import JobDetailDrawer from "$features/public/tasks/JobDetailDrawer.svelte";
   import AutoAcceptPanel from "./AutoAcceptPanel.svelte";
   import {
     SERVICE_CATALOG,
@@ -65,6 +67,10 @@
   let service = $state("all");
   let search = $state("");
   let wotOnly = $state(relays.wotEnabled);
+  let claimingId = $state<string | null>(null);
+  let selectedJobId = $state<string | null>(null);
+  let drawerOpen = $state(false);
+  const selectedJob = $derived(selectedJobId ? jobs.findJob(selectedJobId) : null);
 
   const allTasks = $derived(buildTaskViews(jobs.jobs, jobs.autoAccept, lookupReputation));
   const matchCount = $derived(allTasks.filter((task) => task.matchesRule).length);
@@ -167,6 +173,38 @@
       tone: ok ? "success" : "error",
       dedupeKey: "copy-job-id",
     });
+  }
+
+  function openTask(id: string): void {
+    selectedJobId = id;
+    drawerOpen = true;
+  }
+
+  async function claimTask(id: string): Promise<void> {
+    if (!auth.permissions.canSign) {
+      ui.authDialogOpen = true;
+      ui.toast("Sign in required", {
+        tone: "info",
+        description: "Connect Extension, Remote/QR, or Local Key to claim tasks.",
+      });
+      return;
+    }
+    claimingId = id;
+    try {
+      await jobs.claimTask(id);
+      ui.toast("Task claimed (kind:7000)", {
+        tone: "success",
+        description: "Open details to publish the result.",
+      });
+      openTask(id);
+    } catch (error) {
+      ui.toast("Claim failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Could not claim task.",
+      });
+    } finally {
+      claimingId = null;
+    }
   }
 
   function onWotChange(value: boolean): void {
@@ -439,14 +477,28 @@
                     <span class="tabular">{task.job.chunksVerified}/{task.job.chunksTotal} verified</span>
                   {/if}
                 </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  icon={Copy}
-                  onclick={() => copyJobId(task.job.id)}
-                >
-                  Copy ID
-                </Button>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={Copy}
+                    onclick={() => copyJobId(task.job.id)}
+                  >
+                    Copy ID
+                  </Button>
+                  <Button variant="outline" size="sm" onclick={() => openTask(task.job.id)}>
+                    Details
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={CircleCheck}
+                    loading={claimingId === task.job.id}
+                    onclick={() => void claimTask(task.job.id)}
+                  >
+                    Claim
+                  </Button>
+                </div>
               </div>
             </article>
           {/each}
@@ -459,3 +511,5 @@
     </div>
   </div>
 </div>
+
+<JobDetailDrawer bind:open={drawerOpen} job={selectedJob} />
