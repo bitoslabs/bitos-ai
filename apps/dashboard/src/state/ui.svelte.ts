@@ -67,6 +67,7 @@ class UiStore {
   sidebarCollapsed = $state(false);
   mobileNavOpen = $state(false);
   commandOpen = $state(false);
+  authDialogOpen = $state(false);
   toasts = $state<ToastMessage[]>([]);
 
   constructor() {

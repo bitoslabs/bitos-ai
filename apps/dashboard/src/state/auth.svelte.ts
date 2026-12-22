@@ -1,4 +1,4 @@
-import type { EndpointConfig, IdentityMode } from "$lib/types";
+import type { EndpointConfig, IdentityMode, NostrEventLike } from "$lib/types";
 import {
   hexToNpub,
   isValidApiBaseUrl,
@@ -8,7 +8,25 @@ import {
   shortKey,
 } from "$lib/utils";
 import { BitosApiClient } from "$services/api-client";
+import {
+  type ActiveNostrSigner,
+  type BunkerConnectOptions,
+  type QrConnectOptions,
+  type UnsignedNostrEvent,
+  connectBunkerSigner,
+  connectQrSigner,
+  createSecretKeySigner,
+  decodeNsecKey,
+  decryptNostrBackup,
+} from "$services/nostr-auth";
 import { getNip07 } from "$services/nostr-client";
+import {
+  type NostrProfile,
+  type NostrProfileDraft,
+  fetchNostrProfile,
+  publishNostrProfile,
+  safeHttpUrl,
+} from "$services/nostr-profile";
 
 const ENDPOINTS_KEY = "bitos.endpoints";
 const API_KEYS_SESSION_KEY = "bitos.session.apiKeys";
@@ -58,6 +76,10 @@ function saveSessionKeys(keys: Record<string, string>): void {
   }
 }
 
+function isSigningMode(mode: IdentityMode): boolean {
+  return mode === "nip07" || mode === "remote" || mode === "nsec";
+}
+
 class AuthStore {
   mode = $state<IdentityMode>("none");
   npub = $state<string | null>(null);
@@ -71,6 +93,12 @@ class AuthStore {
   apiKeys = $state<Record<string, string>>(loadSessionKeys());
   nodeHealth = $state<"unknown" | "online" | "offline">("unknown");
   nodeVersion = $state<string | null>(null);
+  profile = $state<NostrProfile | null>(null);
+  profileLoading = $state(false);
+  profileSaving = $state(false);
+  profileError = $state<string | null>(null);
+  /** Active in-memory signer (NIP-46 bunker or local nsec). Never persisted. */
+  private activeSigner: ActiveNostrSigner | null = null;
 
   get activeEndpoint(): EndpointConfig {
     return this.endpoints.find((e) => e.id === this.activeEndpointId) ?? this.endpoints[0];
@@ -88,15 +116,52 @@ class AuthStore {
     return Boolean(this.activeEndpoint?.baseUrl);
   }
 
+  get signerLabel(): string {
+    switch (this.mode) {
+      case "nip07":
+        return "NIP-07 extension";
+      case "remote":
+        return "Remote signer (NIP-46)";
+      case "nsec":
+        return "Local key (in-memory)";
+      case "watch":
+        return "Watch-only";
+      default:
+        return "No identity";
+    }
+  }
+
   get identityLabel(): string {
     if (this.mode === "nip07") return shortKey(this.npub, 8);
+    if (this.mode === "remote") return `Remote · ${shortKey(this.npub, 6)}`;
+    if (this.mode === "nsec") return `Key · ${shortKey(this.npub, 6)}`;
     if (this.mode === "watch") return `Watch · ${shortKey(this.npub, 6)}`;
     return "Watch / Disconnected";
   }
 
+  get displayName(): string {
+    return this.profile?.displayName || this.profile?.name || this.identityLabel;
+  }
+
+  get avatarUrl(): string | null {
+    return safeHttpUrl(this.profile?.picture);
+  }
+
+  get canNip44(): boolean {
+    if (this.mode === "nip07") {
+      const signer = getNip07();
+      return Boolean(signer?.nip44?.encrypt && signer?.nip44?.decrypt);
+    }
+    if (this.mode === "remote" || this.mode === "nsec") {
+      return Boolean(this.activeSigner?.nip44Encrypt && this.activeSigner?.nip44Decrypt);
+    }
+    return false;
+  }
+
   get permissions(): IdentityPermissions {
     const hasOwnerKey = Boolean(this.apiKey);
-    if (this.mode === "nip07" && hasOwnerKey) {
+    const canSign = isSigningMode(this.mode);
+    if (canSign && hasOwnerKey) {
       return { role: "owner", canManageNode: true, canPay: true, canSign: true };
     }
     if (hasOwnerKey) {
@@ -104,11 +169,11 @@ class AuthStore {
         role: "provider",
         canManageNode: true,
         canPay: true,
-        canSign: this.mode === "nip07",
+        canSign,
       };
     }
-    if (this.mode === "watch") {
-      return { role: "public", canManageNode: false, canPay: false, canSign: false };
+    if (canSign) {
+      return { role: "public", canManageNode: false, canPay: false, canSign: true };
     }
     return { role: "public", canManageNode: false, canPay: false, canSign: false };
   }
@@ -123,6 +188,14 @@ class AuthStore {
     const available = Boolean(getNip07());
     this.nip07Available = available;
     return available;
+  }
+
+  private replaceSigner(next: ActiveNostrSigner | null): void {
+    const previous = this.activeSigner;
+    this.activeSigner = next;
+    if (previous) {
+      void previous.close?.();
+    }
   }
 
   async connectNip07(): Promise<boolean> {
@@ -140,12 +213,98 @@ class AuthStore {
         this.authError = "NIP-07 signer returned an invalid public key.";
         return false;
       }
+      this.replaceSigner(null);
       this.pubkeyHex = pubkey.toLowerCase();
       this.npub = hexToNpub(pubkey);
       this.mode = "nip07";
+      void this.refreshProfile();
       return true;
     } catch (error) {
       this.authError = error instanceof Error ? error.message : "NIP-07 connection failed";
+      return false;
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  /** Sign in with a raw `nsec1…` key held strictly in memory (never written to storage). */
+  connectNsec(rawNsec: string): boolean {
+    this.authError = null;
+    try {
+      const identity = decodeNsecKey(rawNsec);
+      const signer = createSecretKeySigner(identity.secretKey);
+      identity.secretKey.fill(0);
+      this.replaceSigner(signer);
+      this.pubkeyHex = identity.pubkey.toLowerCase();
+      this.npub = identity.npub;
+      this.mode = "nsec";
+      void this.refreshProfile();
+      return true;
+    } catch (error) {
+      this.authError = error instanceof Error ? error.message : "Invalid nsec private key.";
+      return false;
+    }
+  }
+
+  /** Decrypt a NIP-49 `ncryptsec1…` backup and sign in with the key in memory only. */
+  connectNcryptsec(rawBackup: string, password: string): boolean {
+    this.authError = null;
+    try {
+      const identity = decryptNostrBackup(rawBackup, password);
+      const signer = createSecretKeySigner(identity.secretKey);
+      identity.secretKey.fill(0);
+      this.replaceSigner(signer);
+      this.pubkeyHex = identity.pubkey.toLowerCase();
+      this.npub = identity.npub;
+      this.mode = "nsec";
+      void this.refreshProfile();
+      return true;
+    } catch (error) {
+      this.authError =
+        error instanceof Error ? error.message : "Failed to decrypt ncryptsec backup.";
+      return false;
+    }
+  }
+
+  /** Connect to a NIP-46 remote signer via `bunker://` URI or NIP-05 identifier. */
+  async connectRemoteBunker(
+    input: string,
+    options: Omit<BunkerConnectOptions, "relays"> & { relays?: string[] } = {},
+  ): Promise<boolean> {
+    this.authError = null;
+    this.connecting = true;
+    try {
+      const connected = await connectBunkerSigner(input, options);
+      this.replaceSigner(connected.signer);
+      this.pubkeyHex = connected.pubkey;
+      this.npub = connected.npub;
+      this.mode = "remote";
+      void this.refreshProfile();
+      return true;
+    } catch (error) {
+      this.authError = error instanceof Error ? error.message : "Remote signer connection failed.";
+      return false;
+    } finally {
+      this.connecting = false;
+    }
+  }
+
+  /** Connect to a NIP-46 mobile/remote signer via client-initiated QR code (`nostrconnect://`). */
+  async connectRemoteQr(options: QrConnectOptions): Promise<boolean> {
+    this.authError = null;
+    this.connecting = true;
+    try {
+      const connected = await connectQrSigner(options);
+      this.replaceSigner(connected.signer);
+      this.pubkeyHex = connected.pubkey;
+      this.npub = connected.npub;
+      this.mode = "remote";
+      void this.refreshProfile();
+      return true;
+    } catch (error) {
+      if (!options.signal?.aborted) {
+        this.authError = error instanceof Error ? error.message : "QR remote signer login failed.";
+      }
       return false;
     } finally {
       this.connecting = false;
@@ -165,25 +324,132 @@ class AuthStore {
         this.authError = "npub checksum or encoding is invalid.";
         return false;
       }
+      this.replaceSigner(null);
       this.pubkeyHex = hex;
       this.npub = value.toLowerCase();
       this.mode = "watch";
+      void this.refreshProfile();
       return true;
     }
     if (isValidHexPubkey(value)) {
+      this.replaceSigner(null);
       this.pubkeyHex = value.toLowerCase();
       this.npub = hexToNpub(value);
       this.mode = "watch";
+      void this.refreshProfile();
       return true;
     }
     this.authError = "Expected an npub1… or 64-character hex public key. Never paste an nsec here.";
     return false;
   }
 
+  async signEvent(event: UnsignedNostrEvent): Promise<NostrEventLike> {
+    if (this.mode === "nip07") {
+      const signer = getNip07();
+      if (!signer) throw new Error("NIP-07 signer not available");
+      return signer.signEvent(event);
+    }
+    if (this.activeSigner && (this.mode === "remote" || this.mode === "nsec")) {
+      return this.activeSigner.signEvent(event);
+    }
+    throw new Error("No signing identity connected. Sign in with Extension, Remote, or Local Key.");
+  }
+
+  async nip44Encrypt(peerPubkey: string, plaintext: string): Promise<string> {
+    if (this.mode === "nip07") {
+      const signer = getNip07();
+      if (!signer?.nip44?.encrypt) {
+        throw new Error(
+          "This NIP-07 signer cannot encrypt with NIP-44 (nip44.encrypt unavailable).",
+        );
+      }
+      return signer.nip44.encrypt(peerPubkey, plaintext);
+    }
+    if (this.activeSigner?.nip44Encrypt && (this.mode === "remote" || this.mode === "nsec")) {
+      return this.activeSigner.nip44Encrypt(peerPubkey, plaintext);
+    }
+    throw new Error("Active signer does not support NIP-44 encryption.");
+  }
+
+  async nip44Decrypt(peerPubkey: string, ciphertext: string): Promise<string> {
+    if (this.mode === "nip07") {
+      const signer = getNip07();
+      if (!signer?.nip44?.decrypt) {
+        throw new Error(
+          "This NIP-07 signer cannot decrypt NIP-44 payloads (nip44.decrypt unavailable).",
+        );
+      }
+      return signer.nip44.decrypt(peerPubkey, ciphertext);
+    }
+    if (this.activeSigner?.nip44Decrypt && (this.mode === "remote" || this.mode === "nsec")) {
+      return this.activeSigner.nip44Decrypt(peerPubkey, ciphertext);
+    }
+    throw new Error("Active signer does not support NIP-44 decryption.");
+  }
+
+  async refreshProfile(relays?: readonly string[]): Promise<NostrProfile | null> {
+    const pubkey = this.pubkeyHex;
+    if (!pubkey) {
+      this.profile = null;
+      this.profileError = null;
+      return null;
+    }
+    this.profileLoading = true;
+    this.profileError = null;
+    try {
+      const fetched = await fetchNostrProfile(pubkey, { relays });
+      // Ignore stale results if identity changed while fetching.
+      if (this.pubkeyHex === pubkey) {
+        this.profile = fetched;
+      }
+      return fetched;
+    } catch (error) {
+      if (this.pubkeyHex === pubkey) {
+        this.profileError = error instanceof Error ? error.message : "Profile lookup failed.";
+      }
+      return null;
+    } finally {
+      if (this.pubkeyHex === pubkey) {
+        this.profileLoading = false;
+      }
+    }
+  }
+
+  async updateProfile(draft: NostrProfileDraft, relays: readonly string[]): Promise<boolean> {
+    if (!this.permissions.canSign) {
+      this.profileError =
+        "Connect a signing identity (Extension, Remote/QR, or Local Key) to edit your profile.";
+      return false;
+    }
+    this.profileSaving = true;
+    this.profileError = null;
+    try {
+      const published = await publishNostrProfile({
+        draft,
+        existingRaw: this.profile?.raw,
+        relays,
+        signEvent: (event) => this.signEvent(event),
+      });
+      this.profile = published;
+      return true;
+    } catch (error) {
+      this.profileError =
+        error instanceof Error ? error.message : "Failed to publish profile update.";
+      return false;
+    } finally {
+      this.profileSaving = false;
+    }
+  }
+
   disconnectIdentity(): void {
+    this.replaceSigner(null);
     this.mode = "none";
     this.npub = null;
     this.pubkeyHex = null;
+    this.profile = null;
+    this.profileLoading = false;
+    this.profileSaving = false;
+    this.profileError = null;
     this.authError = null;
   }
 

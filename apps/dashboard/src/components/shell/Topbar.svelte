@@ -8,9 +8,14 @@
   import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
 
-  let authOpen = $state(false);
   let scrolled = $state(false);
+  let avatarFailed = $state(false);
   const current = $derived(router.current);
+  const avatarUrl = $derived(auth.avatarUrl);
+  $effect(() => {
+    void avatarUrl;
+    avatarFailed = false;
+  });
   const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || "");
   const shortcut = isMac ? "⌘K" : "Ctrl K";
 
@@ -127,13 +132,23 @@
       type="button"
       class="inline-flex h-9 items-center gap-2 rounded-full px-2.5 text-xs font-semibold text-muted transition hover:bg-surface-2 hover:text-fg"
       onclick={() => {
-        authOpen = true;
+        ui.authDialogOpen = true;
       }}
       title="Identity & authentication"
       aria-label="Identity & authentication"
     >
-      <UserRound class="size-4" />
-      <span class="max-w-[120px] truncate sm:max-w-[150px]">{auth.identityLabel}</span>
+      {#if avatarUrl && !avatarFailed}
+        <img
+          src={avatarUrl}
+          alt=""
+          class="size-5 rounded-full object-cover ring-1 ring-line"
+          referrerpolicy="no-referrer"
+          onerror={() => (avatarFailed = true)}
+        />
+      {:else}
+        <UserRound class="size-4" />
+      {/if}
+      <span class="max-w-[120px] truncate sm:max-w-[150px]">{auth.displayName}</span>
       <span class="hidden rounded-full bg-surface-2 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-muted-2 lg:inline">
         {auth.permissions.role}
       </span>
@@ -155,4 +170,4 @@
   </div>
 </header>
 
-<AuthDialog bind:open={authOpen} />
+<AuthDialog bind:open={ui.authDialogOpen} />

@@ -9,6 +9,7 @@
   import MarketplaceView from "$features/public/marketplace/MarketplaceView.svelte";
   import TasksView from "$features/public/tasks/TasksView.svelte";
   import FleetView from "$features/provider/fleet/FleetView.svelte";
+  import EarningsView from "$features/provider/earnings/EarningsView.svelte";
   import OnboardingView from "$features/provider/onboarding/OnboardingView.svelte";
   import ClaimableView from "$features/provider/tasks/ClaimableView.svelte";
   import ModelsView from "$features/owner/models/ModelsView.svelte";
@@ -74,6 +75,7 @@
     "/fleet": FleetView,
     "/claimable": ClaimableView,
     "/onboarding": OnboardingView,
+    "/earnings": EarningsView,
     "/models": ModelsView,
     "/settings": SettingsView,
     "/monitor/metrics": MetricsView,

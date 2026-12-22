@@ -1,6 +1,7 @@
 import type { NostrEventLike } from "$lib/types";
 import { isValidHexPubkey, npubToHex } from "$lib/utils";
-import { getNip07, sharedNostrPoolClient, signEventWithNip07 } from "$services/nostr-client";
+import { getNip07, sharedNostrPoolClient } from "$services/nostr-client";
+import { auth } from "$state/auth.svelte";
 
 export const KIND_ZAP_REQUEST = 9734;
 
@@ -252,10 +253,18 @@ export async function sendZap(input: {
 }): Promise<ZapOutcome> {
   const deps = input.deps ?? {};
   const fetchFn = deps.fetchFn ?? fetch;
-  const signEvent = deps.signEvent ?? signEventWithNip07;
-  if (!deps.signEvent && !getNip07()) {
+  const signEvent =
+    deps.signEvent ??
+    (auth.permissions.canSign
+      ? (template) => auth.signEvent(template)
+      : (template) => {
+          const signer = getNip07();
+          if (!signer) throw new Error("No signing identity connected.");
+          return signer.signEvent(template);
+        });
+  if (!deps.signEvent && !auth.permissions.canSign && !getNip07()) {
     throw new Error(
-      "NIP-07 signer not available. Connect Alby, nos2x or Amber to sign the kind:9734 zap request.",
+      "No signing identity connected. Sign in with Extension, Remote/QR, or Local Key to sign the kind:9734 zap request.",
     );
   }
   const amountMsats = Math.round(input.sats) * 1000;

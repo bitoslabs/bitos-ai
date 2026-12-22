@@ -227,7 +227,7 @@ describe("sendZap (NIP-57)", () => {
         payInvoice: async () => ({}),
         deps: { fetchFn },
       }),
-    ).rejects.toThrow(/NIP-07 signer not available/);
+    ).rejects.toThrow(/No signing identity connected/);
     expect(fetchFn).not.toHaveBeenCalled();
   });
 

@@ -3,12 +3,11 @@ import {
   KIND_JOB_FEEDBACK,
   KIND_JOB_REQUEST_PARAM,
   KIND_JOB_RESULT_PARAM,
-  getNip07,
   parseFeedbackEvent,
   parseResultEvent,
   sharedNostrPoolClient,
-  signEventWithNip07,
 } from "$services/nostr-client";
+import { auth } from "$state/auth.svelte";
 
 export interface DvmChatRequest {
   prompt: string;
@@ -95,13 +94,12 @@ export function emitSnapshotSuffix(
  * the Rust worker does with the same signing scalar it publishes events with.
  */
 async function decryptPayload(senderPubkey: string, ciphertext: string): Promise<string> {
-  const signer = getNip07();
-  if (!signer?.nip44?.decrypt) {
+  if (!auth.canNip44) {
     throw new Error(
-      "Received a NIP-44 encrypted DVM response, but this NIP-07 signer cannot decrypt it.",
+      "Received a NIP-44 encrypted DVM response, but the active signer cannot decrypt it.",
     );
   }
-  return signer.nip44.decrypt(senderPubkey, ciphertext);
+  return auth.nip44Decrypt(senderPubkey, ciphertext);
 }
 
 /**
@@ -112,9 +110,9 @@ export function runDvmChat(input: DvmChatRequest): Promise<{ requestId: string }
   const relayUrls = [...new Set(input.relayUrls.map((u) => u.trim()).filter(Boolean))];
   const timeoutMs = input.timeoutMs ?? 120_000;
   return (async () => {
-    if (!getNip07()) {
+    if (!auth.permissions.canSign) {
       throw new Error(
-        "NIP-07 signer not available. Connect Alby, nos2x or Amber to send live kind:5050 DVM jobs.",
+        "No signing identity connected. Sign in with Extension, Remote/QR, or Local Key to send live kind:5050 DVM jobs.",
       );
     }
     if (relayUrls.length === 0) {
@@ -135,18 +133,17 @@ export function runDvmChat(input: DvmChatRequest): Promise<{ requestId: string }
           "NIP-44 E2EE needs a targeted worker with a pubkey. Pick a relay-discovered worker instead of broadcasting.",
         );
       }
-      const signer = getNip07();
-      if (!signer?.nip44?.encrypt) {
+      if (!auth.canNip44) {
         throw new Error(
-          "This NIP-07 signer cannot encrypt with NIP-44 (nip44.encrypt unavailable), so the request would be plaintext.",
+          "This signer cannot encrypt with NIP-44 (nip44.encrypt unavailable), so the request would be plaintext.",
         );
       }
-      prompt = await signer.nip44.encrypt(provider, input.prompt);
-      signerPubkey = (await signer.getPublicKey()).toLowerCase();
+      prompt = await auth.nip44Encrypt(provider, input.prompt);
+      signerPubkey = auth.pubkeyHex?.toLowerCase();
       encrypted = true;
     }
 
-    const signed = await signEventWithNip07(
+    const signed = await auth.signEvent(
       buildDvmRequestTemplate(
         { ...input, prompt, encrypted, signerPubkey },
         Math.floor(Date.now() / 1000),

@@ -119,6 +119,13 @@ class ReputationStore {
     return summarizeReputation(Object.values(this.labels));
   }
 
+  /** All subject summaries sorted by reputation score (highest first). */
+  get summaryList(): ReputationSummary[] {
+    return [...this.summaries.values()].sort(
+      (a, b) => b.reputationBps - a.reputationBps || a.pubkey.localeCompare(b.pubkey),
+    );
+  }
+
   get totalLabels(): number {
     return Object.keys(this.labels).length;
   }
@@ -135,6 +142,22 @@ class ReputationStore {
   summaryFor(pubkey: string): ReputationSummary | null {
     if (!pubkey) return null;
     return this.summaries.get(pubkey.trim().toLowerCase()) ?? null;
+  }
+
+  /** Raw NIP-32 labels targeting one subject pubkey, newest first. */
+  labelsFor(pubkey: string): ReputationLabel[] {
+    const target = pubkey.trim().toLowerCase();
+    if (!target) return [];
+    return Object.values(this.labels)
+      .filter((label) => label.pubkey === target)
+      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id));
+  }
+
+  /** Most recent NIP-32 labels across all subjects (deduped by event id). */
+  recentLabels(limit = 50): ReputationLabel[] {
+    return Object.values(this.labels)
+      .sort((a, b) => b.createdAt - a.createdAt || a.id.localeCompare(b.id))
+      .slice(0, Math.max(0, limit));
   }
 
   /** Real reputation in bps, or null when no NIP-32 label exists for the pubkey. */

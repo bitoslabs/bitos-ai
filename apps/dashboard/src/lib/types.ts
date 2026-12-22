@@ -14,7 +14,7 @@ export interface EndpointConfig {
   scope?: "public" | "provider" | "owner";
 }
 
-export type IdentityMode = "nip07" | "watch" | "none";
+export type IdentityMode = "nip07" | "remote" | "nsec" | "watch" | "none";
 
 export interface RelayConfig {
   url: string;

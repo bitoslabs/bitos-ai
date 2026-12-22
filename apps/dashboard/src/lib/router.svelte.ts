@@ -57,6 +57,13 @@ export const ROUTES: RouteDef[] = [
     icon: "rocket",
   },
   {
+    path: "/earnings",
+    label: "Earnings & Reputation",
+    group: "Provider",
+    description: "Provider sats earned, pending escrow, split payouts and NIP-32 reputation.",
+    icon: "award",
+  },
+  {
     path: "/models",
     label: "Models & Runtime",
     group: "Owner",

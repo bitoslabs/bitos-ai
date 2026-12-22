@@ -5,12 +5,9 @@ import {
   KIND_JOB_REQUEST,
   KIND_JOB_REQUEST_PARAM,
   type NostrPoolClient,
-  decryptNip44WithNip07,
-  getNip07,
   parseFeedbackEvent,
   parseJobRequestEvent,
   parseResultEvent,
-  signEventWithNip07,
 } from "$services/nostr-client";
 import { auth } from "$state/auth.svelte";
 import { relays } from "$state/relays.svelte";
@@ -320,11 +317,10 @@ class JobsStore {
     job: JobRecord,
     input: SubmitJobInput,
   ): Promise<NostrEventLike | null> {
-    if (!this.nostrClient || auth.mode !== "nip07") return null;
+    if (!this.nostrClient || !auth.permissions.canSign) return null;
     const relayUrls = relays.writeUrls;
     if (relayUrls.length === 0) return null;
     try {
-      const signer = getNip07();
       let inputTagValue = input.prompt;
       const extraTags: string[][] = [];
       if (input.e2ee) {
@@ -332,11 +328,9 @@ class JobsStore {
           input.providerPubkey && isValidHexPubkey(input.providerPubkey)
             ? input.providerPubkey.trim().toLowerCase()
             : null;
-        if (!provider || !signer?.nip44?.encrypt) return null;
-        inputTagValue = await signer.nip44.encrypt(provider, input.prompt);
-        const signerPubkey = (
-          auth.pubkeyHex ?? (await signer.getPublicKey().catch(() => null))
-        )?.toLowerCase();
+        if (!provider || !auth.canNip44) return null;
+        inputTagValue = await auth.nip44Encrypt(provider, input.prompt);
+        const signerPubkey = auth.pubkeyHex?.toLowerCase();
         if (!signerPubkey || !isValidHexPubkey(signerPubkey)) return null;
         extraTags.push(["p", provider], ["encrypted", "nip44"], ["x25519", signerPubkey]);
       }
@@ -350,7 +344,7 @@ class JobsStore {
       if (input.split) {
         tags.push(["split", "true"], ["chunks", String(job.chunksTotal)]);
       }
-      const signed = await signEventWithNip07({
+      const signed = await auth.signEvent({
         kind: input.split ? KIND_JOB_REQUEST_PARAM : KIND_JOB_REQUEST,
         created_at: Math.floor(job.createdAt / 1000),
         tags,
@@ -604,7 +598,8 @@ class JobsStore {
                 },
               );
               if (feedback.encrypted && feedback.ciphertext) {
-                void decryptNip44WithNip07(event.pubkey, feedback.ciphertext)
+                void auth
+                  .nip44Decrypt(event.pubkey, feedback.ciphertext)
                   .then((plain) => {
                     const current = this.findJob(feedback.jobId);
                     if (!current) return;
@@ -643,7 +638,8 @@ class JobsStore {
                 { label: result.encrypted ? "Encrypted result received" : "Result received" },
               );
               if (result.encrypted && result.ciphertext) {
-                void decryptNip44WithNip07(event.pubkey, result.ciphertext)
+                void auth
+                  .nip44Decrypt(event.pubkey, result.ciphertext)
                   .then((plain) => {
                     this.updateJob(
                       result.jobId,

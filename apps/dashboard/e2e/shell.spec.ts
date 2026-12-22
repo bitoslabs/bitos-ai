@@ -9,6 +9,7 @@ const NAV_LABELS = [
   "Fleet Monitor",
   "Claimable Tasks",
   "Onboarding",
+  "Earnings & Reputation",
   "Models & Runtime",
   "Settings",
   "Metrics",

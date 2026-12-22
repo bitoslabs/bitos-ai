@@ -96,8 +96,11 @@
   <div class="mb-3 rounded-[var(--radius-widget)] border border-line bg-surface px-3 py-2.5">
     <div class="flex flex-wrap items-center gap-2">
       {#if auth.mode !== "none"}
-        <StatusDot state="connected" pulse label={auth.mode === "nip07" ? "NIP-07 signer" : "Watch-only"} />
+        <StatusDot state="connected" pulse label={auth.signerLabel} />
         <Badge tone="accent">{auth.permissions.role}</Badge>
+        {#if auth.mode === "nsec"}
+          <Badge tone="warn">in-memory</Badge>
+        {/if}
         {#if auth.apiKey}
           <Badge tone="ok">API key</Badge>
         {/if}
@@ -134,6 +137,14 @@
         class="mt-2.5 w-full"
       >
         Connect NIP-07
+      </Button>
+      <Button
+        variant="ghost"
+        size="sm"
+        onclick={() => (ui.authDialogOpen = true)}
+        class="mt-1.5 w-full"
+      >
+        Remote / QR / Local Key…
       </Button>
     </div>
 
