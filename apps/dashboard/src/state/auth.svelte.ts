@@ -11,6 +11,7 @@ import { BitosApiClient } from "$services/api-client";
 import {
   type ActiveNostrSigner,
   type BunkerConnectOptions,
+  type Nip46SessionData,
   type QrConnectOptions,
   type UnsignedNostrEvent,
   connectBunkerSigner,
@@ -18,6 +19,7 @@ import {
   createSecretKeySigner,
   decodeNsecKey,
   decryptNostrBackup,
+  restoreBunkerSession,
 } from "$services/nostr-auth";
 import { getNip07 } from "$services/nostr-client";
 import {
@@ -32,11 +34,49 @@ const ENDPOINTS_KEY = "bitos.endpoints";
 const ACTIVE_ENDPOINT_KEY = "bitos.activeEndpointId";
 const API_KEYS_SESSION_KEY = "bitos.session.apiKeys";
 const IDENTITY_KEY = "bitos.identity";
+const NIP46_SESSION_KEY = "bitos.session.nip46";
 
 interface PersistedIdentity {
-  mode: "nip07" | "watch";
+  mode: "nip07" | "watch" | "remote";
   npub: string;
   pubkeyHex: string;
+}
+
+function loadNip46Session(): Nip46SessionData | null {
+  if (typeof sessionStorage === "undefined") return null;
+  try {
+    const raw = sessionStorage.getItem(NIP46_SESSION_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<Nip46SessionData>;
+    if (
+      typeof parsed.clientSecretHex !== "string" ||
+      typeof parsed.remotePubkey !== "string" ||
+      !Array.isArray(parsed.relays) ||
+      parsed.relays.length === 0 ||
+      typeof parsed.pubkey !== "string" ||
+      !isValidHexPubkey(parsed.pubkey) ||
+      typeof parsed.npub !== "string" ||
+      !isValidNpub(parsed.npub)
+    ) {
+      return null;
+    }
+    return parsed as Nip46SessionData;
+  } catch {
+    return null;
+  }
+}
+
+function saveNip46Session(session: Nip46SessionData | null): void {
+  if (typeof sessionStorage === "undefined") return;
+  try {
+    if (!session) {
+      sessionStorage.removeItem(NIP46_SESSION_KEY);
+    } else {
+      sessionStorage.setItem(NIP46_SESSION_KEY, JSON.stringify(session));
+    }
+  } catch {
+    // ignore storage errors
+  }
 }
 
 function loadIdentity(): PersistedIdentity | null {
@@ -46,7 +86,7 @@ function loadIdentity(): PersistedIdentity | null {
     if (!raw) return null;
     const parsed = JSON.parse(raw) as Partial<PersistedIdentity>;
     if (
-      (parsed.mode !== "nip07" && parsed.mode !== "watch") ||
+      (parsed.mode !== "nip07" && parsed.mode !== "watch" && parsed.mode !== "remote") ||
       typeof parsed.pubkeyHex !== "string" ||
       !isValidHexPubkey(parsed.pubkeyHex) ||
       typeof parsed.npub !== "string" ||
@@ -246,12 +286,31 @@ class AuthStore {
   constructor() {
     if (typeof window !== "undefined") {
       this.detectNip07();
-      const saved = loadIdentity();
-      if (saved) {
-        this.mode = saved.mode;
-        this.npub = saved.npub;
-        this.pubkeyHex = saved.pubkeyHex;
+      const nip46Session = loadNip46Session();
+      if (nip46Session) {
+        this.mode = "remote";
+        this.npub = nip46Session.npub;
+        this.pubkeyHex = nip46Session.pubkey;
         void this.refreshProfile();
+        void restoreBunkerSession(nip46Session)
+          .then((restored) => {
+            if (this.mode === "remote" && this.pubkeyHex === restored.pubkey) {
+              this.replaceSigner(restored.signer);
+            } else {
+              void restored.signer.close?.();
+            }
+          })
+          .catch(() => {
+            // Keep public identity visible; user can re-pair if the bunker revoked access.
+          });
+      } else {
+        const saved = loadIdentity();
+        if (saved) {
+          this.mode = saved.mode === "remote" ? "watch" : saved.mode;
+          this.npub = saved.npub;
+          this.pubkeyHex = saved.pubkeyHex;
+          void this.refreshProfile();
+        }
       }
     }
   }
@@ -290,6 +349,7 @@ class AuthStore {
       this.npub = hexToNpub(pubkey);
       this.mode = "nip07";
       if (this.npub) {
+        saveNip46Session(null);
         saveIdentity({ mode: "nip07", npub: this.npub, pubkeyHex: this.pubkeyHex });
       }
       void this.refreshProfile();
@@ -313,6 +373,7 @@ class AuthStore {
       this.pubkeyHex = identity.pubkey.toLowerCase();
       this.npub = identity.npub;
       this.mode = "nsec";
+      saveNip46Session(null);
       saveIdentity(null);
       void this.refreshProfile();
       return true;
@@ -333,6 +394,7 @@ class AuthStore {
       this.pubkeyHex = identity.pubkey.toLowerCase();
       this.npub = identity.npub;
       this.mode = "nsec";
+      saveNip46Session(null);
       saveIdentity(null);
       void this.refreshProfile();
       return true;
@@ -356,7 +418,8 @@ class AuthStore {
       this.pubkeyHex = connected.pubkey;
       this.npub = connected.npub;
       this.mode = "remote";
-      saveIdentity(null);
+      saveNip46Session(connected.session);
+      saveIdentity({ mode: "remote", npub: connected.npub, pubkeyHex: connected.pubkey });
       void this.refreshProfile();
       return true;
     } catch (error) {
@@ -377,7 +440,8 @@ class AuthStore {
       this.pubkeyHex = connected.pubkey;
       this.npub = connected.npub;
       this.mode = "remote";
-      saveIdentity(null);
+      saveNip46Session(connected.session);
+      saveIdentity({ mode: "remote", npub: connected.npub, pubkeyHex: connected.pubkey });
       void this.refreshProfile();
       return true;
     } catch (error) {
@@ -407,6 +471,7 @@ class AuthStore {
       this.pubkeyHex = hex;
       this.npub = value.toLowerCase();
       this.mode = "watch";
+      saveNip46Session(null);
       saveIdentity({ mode: "watch", npub: this.npub, pubkeyHex: this.pubkeyHex });
       void this.refreshProfile();
       return true;
@@ -534,6 +599,7 @@ class AuthStore {
     this.profileSaving = false;
     this.profileError = null;
     this.authError = null;
+    saveNip46Session(null);
     saveIdentity(null);
   }
 

@@ -196,11 +196,41 @@ export function createBunkerSignerAdapter(signer: BunkerSigner, pubkey: string):
   };
 }
 
+export interface Nip46SessionData {
+  clientSecretHex: string;
+  remotePubkey: string;
+  relays: string[];
+  secret?: string;
+  pubkey: string;
+  npub: string;
+}
+
+function bytesToHex(bytes: Uint8Array): string {
+  return Array.from(bytes, (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function hexToBytes(hex: string): Uint8Array {
+  const clean = hex.trim().toLowerCase();
+  if (clean.length !== 64 || !/^[0-9a-f]{64}$/.test(clean)) {
+    throw new Error("Invalid NIP-46 client key encoding.");
+  }
+  const out = new Uint8Array(32);
+  for (let i = 0; i < 32; i += 1) {
+    out[i] = Number.parseInt(clean.slice(i * 2, i * 2 + 2), 16);
+  }
+  return out;
+}
+
 /** Connect to a NIP-46 remote signer via `bunker://` URI or NIP-05 identifier. */
 export async function connectBunkerSigner(
   input: string,
   options: BunkerConnectOptions = {},
-): Promise<{ signer: ActiveNostrSigner; pubkey: string; npub: string }> {
+): Promise<{
+  signer: ActiveNostrSigner;
+  pubkey: string;
+  npub: string;
+  session: Nip46SessionData;
+}> {
   if (typeof window === "undefined") {
     throw new Error("Remote signer login is only available in the browser.");
   }
@@ -212,7 +242,8 @@ export async function connectBunkerSigner(
   if (!pointer) {
     throw new Error("Invalid bunker:// URI or NIP-05 identifier.");
   }
-  const bunker = BunkerSigner.fromBunker(generateSecretKey(), pointer, {
+  const clientSecretKey = generateSecretKey();
+  const bunker = BunkerSigner.fromBunker(clientSecretKey, pointer, {
     ...(options.onAuthUrl ? { onauth: options.onAuthUrl } : {}),
   });
   try {
@@ -220,6 +251,43 @@ export async function connectBunkerSigner(
       name: options.name ?? "BitOS Intelligence",
       url: options.url ?? window.location.origin,
     });
+    const pubkey = (await bunker.getPublicKey()).toLowerCase();
+    const npub = nip19.npubEncode(pubkey);
+    return {
+      signer: createBunkerSignerAdapter(bunker, pubkey),
+      pubkey,
+      npub,
+      session: {
+        clientSecretHex: bytesToHex(clientSecretKey),
+        remotePubkey: pointer.pubkey,
+        relays: [...pointer.relays],
+        ...(pointer.secret ? { secret: pointer.secret } : {}),
+        pubkey,
+        npub,
+      },
+    };
+  } catch (error) {
+    await bunker.close().catch(() => undefined);
+    throw error;
+  }
+}
+
+/** Re-open an existing NIP-46 `BunkerSigner` session after a hard refresh. */
+export async function restoreBunkerSession(
+  session: Nip46SessionData,
+  options: BunkerConnectOptions = {},
+): Promise<{ signer: ActiveNostrSigner; pubkey: string; npub: string }> {
+  const clientSecretKey = hexToBytes(session.clientSecretHex);
+  const bunker = BunkerSigner.fromBunker(
+    clientSecretKey,
+    {
+      pubkey: session.remotePubkey,
+      relays: session.relays,
+      secret: session.secret ?? null,
+    },
+    options.onAuthUrl ? { onauth: options.onAuthUrl } : {},
+  );
+  try {
     const pubkey = (await bunker.getPublicKey()).toLowerCase();
     return {
       signer: createBunkerSignerAdapter(bunker, pubkey),
@@ -235,7 +303,12 @@ export async function connectBunkerSigner(
 /** Connect to a NIP-46 mobile/remote signer via client-initiated QR (`nostrconnect://`). */
 export async function connectQrSigner(
   options: QrConnectOptions,
-): Promise<{ signer: ActiveNostrSigner; pubkey: string; npub: string }> {
+): Promise<{
+  signer: ActiveNostrSigner;
+  pubkey: string;
+  npub: string;
+  session: Nip46SessionData;
+}> {
   if (typeof window === "undefined") {
     throw new Error("QR login is only available in the browser.");
   }
@@ -245,10 +318,11 @@ export async function connectQrSigner(
   const clientSecretKey = generateSecretKey();
   const relays =
     options.relays && options.relays.length > 0 ? options.relays : [...DEFAULT_NIP46_RELAYS];
+  const connectSecret = randomConnectSecret();
   const uri = createNostrConnectURI({
     clientPubkey: getPublicKey(clientSecretKey),
     relays,
-    secret: randomConnectSecret(),
+    secret: connectSecret,
     perms: ["get_public_key", "sign_event", "nip44_encrypt", "nip44_decrypt"],
     name: options.name ?? "BitOS Intelligence",
     url: options.url ?? window.location.origin,
@@ -264,10 +338,20 @@ export async function connectQrSigner(
   try {
     options.onConnected?.();
     const pubkey = (await bunker.getPublicKey()).toLowerCase();
+    const npub = nip19.npubEncode(pubkey);
+    const pointer = bunker.bp;
     return {
       signer: createBunkerSignerAdapter(bunker, pubkey),
       pubkey,
-      npub: nip19.npubEncode(pubkey),
+      npub,
+      session: {
+        clientSecretHex: bytesToHex(clientSecretKey),
+        remotePubkey: pointer.pubkey,
+        relays: [...pointer.relays],
+        ...(pointer.secret ? { secret: pointer.secret } : {}),
+        pubkey,
+        npub,
+      },
     };
   } catch (error) {
     await bunker.close().catch(() => undefined);
