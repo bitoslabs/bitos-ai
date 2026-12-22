@@ -29,6 +29,7 @@ import {
 } from "$services/nostr-profile";
 
 const ENDPOINTS_KEY = "bitos.endpoints";
+const ACTIVE_ENDPOINT_KEY = "bitos.activeEndpointId";
 const API_KEYS_SESSION_KEY = "bitos.session.apiKeys";
 
 export interface IdentityPermissions {
@@ -53,6 +54,18 @@ function loadEndpoints(): EndpointConfig[] {
   } catch {
     return fallback;
   }
+}
+
+function loadActiveEndpointId(endpoints: EndpointConfig[]): string {
+  const fallback = endpoints[0]?.id ?? "local";
+  if (typeof localStorage === "undefined") return fallback;
+  try {
+    const saved = localStorage.getItem(ACTIVE_ENDPOINT_KEY);
+    if (saved && endpoints.some((e) => e.id === saved)) return saved;
+  } catch {
+    // ignore storage errors
+  }
+  return fallback;
 }
 
 function loadSessionKeys(): Record<string, string> {
@@ -88,7 +101,7 @@ class AuthStore {
   authError = $state<string | null>(null);
   connecting = $state(false);
   endpoints = $state<EndpointConfig[]>(loadEndpoints());
-  activeEndpointId = $state<string>(loadEndpoints()[0]?.id ?? "local");
+  activeEndpointId = $state<string>(loadActiveEndpointId(this.endpoints));
   /** API keys are held in memory + sessionStorage only. */
   apiKeys = $state<Record<string, string>>(loadSessionKeys());
   nodeHealth = $state<"unknown" | "online" | "offline">("unknown");
@@ -456,6 +469,7 @@ class AuthStore {
   setActiveEndpoint(id: string): void {
     if (this.endpoints.some((e) => e.id === id)) {
       this.activeEndpointId = id;
+      this.persistActiveEndpointId();
       void this.checkHealth();
     }
   }
@@ -489,7 +503,10 @@ class AuthStore {
     delete nextKeys[id];
     this.apiKeys = nextKeys;
     saveSessionKeys(nextKeys);
-    if (this.activeEndpointId === id) this.activeEndpointId = this.endpoints[0].id;
+    if (this.activeEndpointId === id) {
+      this.activeEndpointId = this.endpoints[0].id;
+      this.persistActiveEndpointId();
+    }
     this.persistEndpoints();
   }
 
@@ -511,6 +528,15 @@ class AuthStore {
     saveSessionKeys(next);
   }
 
+  persistActiveEndpointId(): void {
+    if (typeof localStorage === "undefined") return;
+    try {
+      localStorage.setItem(ACTIVE_ENDPOINT_KEY, this.activeEndpointId);
+    } catch {
+      // ignore storage errors
+    }
+  }
+
   persistEndpoints(): void {
     if (typeof localStorage === "undefined") return;
     try {
@@ -521,6 +547,7 @@ class AuthStore {
         scope: e.scope,
       }));
       localStorage.setItem(ENDPOINTS_KEY, JSON.stringify(sanitized));
+      localStorage.setItem(ACTIVE_ENDPOINT_KEY, this.activeEndpointId);
     } catch {
       // ignore storage errors
     }

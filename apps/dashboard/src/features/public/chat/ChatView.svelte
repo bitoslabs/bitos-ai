@@ -18,7 +18,7 @@
   import Card from "$components/Card.svelte";
   import StatusDot from "$components/StatusDot.svelte";
   import { router } from "$lib/router.svelte";
-  import type { ChatAttachment, ChatMessage, ChatOptions, ChatSource } from "$lib/types";
+  import type { ChatAttachment, ChatMessage, ChatOptions, ChatSource, ModelInfo } from "$lib/types";
   import { cn } from "$lib/utils";
   import { auth } from "$state/auth.svelte";
   import { chat } from "$state/chat.svelte";
@@ -60,6 +60,8 @@
   let topP = $state(0.9);
   let maxTokens = $state(512);
   let seedInput = $state("");
+  let availableModels = $state<ModelInfo[]>([]);
+  let modelsLoading = $state(false);
 
   const activeThread = $derived(chat.activeThread);
   const messages = $derived(activeThread?.messages ?? []);
@@ -78,8 +80,37 @@
   });
   const selectedTarget = $derived(targets.find((t) => t.id === selectedTargetId) ?? targets[0]);
   const isDvm = $derived(selectedTarget?.type === "dvm");
-  const activeModel = $derived(effectiveModel(selectedTarget, modelOverride));
+  const defaultEndpointModel = $derived(availableModels[0]?.id ?? "");
+  const effectiveDefaultModel = $derived(
+    selectedTarget?.model || (!isDvm && defaultEndpointModel ? defaultEndpointModel : effectiveModel(selectedTarget, "")),
+  );
+  const activeModel = $derived(modelOverride.trim() || effectiveDefaultModel);
   const endpointOffline = $derived(auth.nodeHealth === "offline");
+
+  $effect(() => {
+    const baseUrl = auth.activeEndpoint.baseUrl;
+    const online = auth.nodeHealth === "online";
+    if (!baseUrl || !online || isDvm) {
+      if (!online) availableModels = [];
+      return;
+    }
+    let cancelled = false;
+    modelsLoading = true;
+    auth.api
+      .models()
+      .then((res) => {
+        if (!cancelled) availableModels = Array.isArray(res?.data) ? res.data : [];
+      })
+      .catch(() => {
+        if (!cancelled) availableModels = [];
+      })
+      .finally(() => {
+        if (!cancelled) modelsLoading = false;
+      });
+    return () => {
+      cancelled = true;
+    };
+  });
 
   const connectionState = $derived.by(() => {
     if (selectedTarget?.type === "dvm") {
@@ -753,7 +784,9 @@
   bind:maxTokens
   bind:modelOverride={() => modelOverride, setModelOverride}
   bind:seedInput
-  effectiveModelLabel={effectiveModel(selectedTarget, "")}
+  {availableModels}
+  {modelsLoading}
+  effectiveModelLabel={effectiveDefaultModel}
   onreset={resetSampling}
 />
 
