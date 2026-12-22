@@ -50,20 +50,22 @@ Backends:
     `paddlepaddle` only on hosts that use it. Importing this module never
     requires third-party packages.
 
-Nostr publishing TODO:
-  Signing a Nostr event requires BIP-340 Schnorr over secp256k1 and relays use
-  WebSocket, neither of which is in the Python standard library. This template
-  therefore outputs the complete event payload (advertisement or `kind: 6000`
-  result) as JSON for the host `bitos-ai` node / `OcrWorker` to sign and
-  publish through its `RelayPool`. Production standalone sidecars should add a
-  NIP-01 signer (e.g. `pynostr`/`nostr-tools`) and publish the same event
-  through a WebSocket relay, keeping the tags/content above unchanged.
+Nostr publishing:
+  `nostr_common.py` implements stdlib-only BIP-340 Schnorr signing, NIP-01
+  event IDs, NIP-19 `nsec` decoding, and a WebSocket relay client. One-shot
+  commands sign when `--nsec` is given and publish when `--relay` is given;
+  `--serve` runs the full worker loop (advertise `kind: 31990`, poll
+  `kind: 5000`, publish verified `kind: 6000` results).
 
 Usage:
   python3 scripts/workers/ocr_worker.py --self-test
   python3 scripts/workers/ocr_worker.py --advertise --pretty
+  python3 scripts/workers/ocr_worker.py --advertise --relay wss://relay \\
+      --nsec "$BITOS_AI_NOSTR_NSEC"
   python3 scripts/workers/ocr_worker.py --backend stub \\
       --blossom-url http://127.0.0.1:3000 --request-file request.json --pretty
+  python3 scripts/workers/ocr_worker.py --serve --relay ws://192.168.2.9:8080 \\
+      --nsec "$BITOS_AI_NOSTR_NSEC" --backend tesseract
 """
 
 from __future__ import annotations
@@ -81,6 +83,8 @@ from dataclasses import asdict, dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Mapping, Sequence
+
+import nostr_common as nostr
 
 SERVICE_OCR = "ocr"
 KIND_NODE_CAPABILITY = 31_990
@@ -711,6 +715,7 @@ def _make_memory_blossom_handler(
 
 def run_self_test() -> None:
     """Offline contract test: params, SHA-256, Blossom, 31990, 5000 -> 6000."""
+    nostr.self_test()
     assert parse_ocr_params({}) == {"lang": DEFAULT_LANG, "format": "markdown"}
     assert parse_ocr_params({"lang": " TH , en,th ", "format": "JSON"}) == {
         "lang": "th,en",
@@ -885,6 +890,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         action="store_true",
         help="Pretty-print emitted JSON.",
     )
+    nostr.add_relay_arguments(parser)
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -892,14 +898,53 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 0
 
     indent = 2 if args.pretty else None
+    if args.serve:
+        try:
+            key = nostr.load_key(args.nsec)
+            relays = nostr.resolve_relays(args.relay)
+            blossom = BlossomClient(args.blossom_url)
+            engine = create_engine(args.backend)
+            advertisement = build_advertisement_event(key.pubkey_hex)
+            handle = lambda req: [
+                process_request(
+                    req,
+                    blossom,
+                    engine,
+                    provider_pubkey=key.pubkey_hex,
+                )
+            ]
+            handled = nostr.run_relay_worker(
+                key,
+                relays,
+                advertisement,
+                {"kinds": [KIND_DVM_REQUEST], "#service": [SERVICE_OCR]},
+                handle,
+                max_events=args.max_events,
+            )
+            print(f"OCR worker stopped after {handled} request(s)")
+            return 0
+        except Exception as exc:  # noqa: BLE001 - CLI boundary
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+    publish_relays = nostr.resolve_relays(args.relay) if args.relay else []
+    key = None
+    if args.nsec or args.relay:
+        key = nostr.load_key(args.nsec)
+    provider_pubkey = key.pubkey_hex if key is not None else args.provider_pubkey
+
     if args.advertise:
-        event = build_advertisement_event(args.provider_pubkey)
+        event = build_advertisement_event(provider_pubkey)
+        if key is not None:
+            event = nostr.sign_event(key, event)
+        if publish_relays:
+            results = nostr.publish_events(publish_relays, [event])
+            for url, accepted, detail in results:
+                status = "accepted" if accepted else "rejected"
+                print(f"relay {url}: {status} {detail}".strip(), file=sys.stderr)
+            if not any(accepted for _, accepted, _ in results):
+                return 1
         print(json.dumps(event, ensure_ascii=False, indent=indent))
-        print(
-            "TODO: sign this kind: 31990 event with the provider key and "
-            "publish via a Nostr relay/bitos-ai RelayPool.",
-            file=sys.stderr,
-        )
         return 0
 
     if not args.request_file:
@@ -918,14 +963,18 @@ def main(argv: Sequence[str] | None = None) -> int:
         request_event,
         blossom,
         engine,
-        provider_pubkey=args.provider_pubkey,
+        provider_pubkey=provider_pubkey,
     )
+    if key is not None:
+        result_event = nostr.sign_event(key, result_event)
+    if publish_relays:
+        results = nostr.publish_events(publish_relays, [result_event])
+        for url, accepted, detail in results:
+            status = "accepted" if accepted else "rejected"
+            print(f"relay {url}: {status} {detail}".strip(), file=sys.stderr)
+        if not any(accepted for _, accepted, _ in results):
+            return 1
     print(json.dumps(result_event, ensure_ascii=False, indent=indent))
-    print(
-        "TODO: sign this kind: 6000 result event with the provider key and "
-        "publish it to relays (e.g. via bitos-ai OcrWorker/RelayPool).",
-        file=sys.stderr,
-    )
     return 0
 
 

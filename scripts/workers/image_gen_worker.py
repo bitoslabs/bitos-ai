@@ -47,12 +47,13 @@ Job result (`kind: 6000`)
   `GET <base>/<sha256>`). Callers MUST recompute SHA-256 after download and
   reject mismatches.
 
-Signing note
-------------
-This stdlib-only template emits **unsigned** Nostr event templates (it has no
-secp256k1 dependency). A production worker signs them with its Nostr keypair
-via a local signer sidecar or the Rust worker loop; private keys are never
-passed on the command line or written to logs.
+Signing and standalone mode
+---------------------------
+`nostr_common.py` provides stdlib-only BIP-340 signing and a WebSocket relay
+client. `--nsec` signs emitted event templates, `--relay` publishes them, and
+`--serve` runs the worker loop: advertise `kind: 31990`, poll `kind: 5000`
+requests, upload the artifact to Blossom, and publish `kind: 6000` results.
+Private keys are never printed or logged.
 
 Backends
 --------
@@ -89,6 +90,8 @@ import zlib
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Mapping, Optional, Sequence, Tuple
+
+import nostr_common as nostr
 
 SERVICE_IMAGE_GEN = "image-gen"
 DEFAULT_HARDWARE_CLASS = "gpu-cuda"
@@ -704,6 +707,7 @@ def _expect_error(callable_obj: Any, label: str) -> None:
 
 def run_self_test() -> None:
     """Offline stdlib-only verification of the full image-gen contract."""
+    nostr.self_test()
     provider_pubkey = "11" * 32
     client_pubkey = "22" * 32
     worker_pubkey = "33" * 32
@@ -936,6 +940,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Run offline stdlib-only contract verification and exit",
     )
+    nostr.add_relay_arguments(parser)
     return parser
 
 
@@ -947,16 +952,75 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
         run_self_test()
         return 0
 
+    if args.serve:
+        try:
+            key = nostr.load_key(args.nsec)
+            relays = nostr.resolve_relays(args.relay)
+            capability = build_capability(
+                provider_pubkey=key.pubkey_hex,
+                x25519_pubkey=args.x25519_pubkey,
+                hardware_class=args.hardware_class,
+            )
+            advertisement = build_capability_event(
+                capability, provider_pubkey=key.pubkey_hex
+            )
+            blossom = BlossomClient(args.blossom, timeout=args.timeout)
+
+            def handle(req: Mapping[str, Any]) -> List[Dict[str, Any]]:
+                params = parse_request_event(req)
+                output = generate_image(
+                    params,
+                    backend=args.backend,
+                    command=args.command,
+                    timeout=args.timeout,
+                )
+                blossom.put_verified_blob(output.data, output.mime_type)
+                return [
+                    build_result_event_template(
+                        req,
+                        params,
+                        output,
+                        provider_pubkey=key.pubkey_hex,
+                    )
+                ]
+
+            handled = nostr.run_relay_worker(
+                key,
+                relays,
+                advertisement,
+                {"kinds": [KIND_DVM_GENERAL_REQUEST], "#service": [SERVICE_IMAGE_GEN]},
+                handle,
+                max_events=args.max_events,
+            )
+            print(f"image-gen worker stopped after {handled} request(s)")
+            return 0
+        except Exception as exc:  # noqa: BLE001 - CLI boundary
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+    publish_relays = nostr.resolve_relays(args.relay) if args.relay else []
+    key = nostr.load_key(args.nsec) if (args.nsec or args.relay) else None
+    provider_pubkey = key.pubkey_hex if key is not None else args.provider_pubkey
+
     try:
         capability = build_capability(
-            provider_pubkey=args.provider_pubkey,
+            provider_pubkey=provider_pubkey,
             x25519_pubkey=args.x25519_pubkey,
             hardware_class=args.hardware_class,
         )
         if args.print_capability:
             event = build_capability_event(
-                capability, provider_pubkey=args.provider_pubkey
+                capability, provider_pubkey=provider_pubkey
             )
+            if key is not None:
+                event = nostr.sign_event(key, event)
+            if publish_relays:
+                results = nostr.publish_events(publish_relays, [event])
+                for url, accepted, detail in results:
+                    status = "accepted" if accepted else "rejected"
+                    print(f"relay {url}: {status} {detail}".strip(), file=sys.stderr)
+                if not any(accepted for _, accepted, _ in results):
+                    return 1
             print(json.dumps(event, separators=(",", ":")))
             return 0
 
@@ -995,8 +1059,17 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 request_event,
                 params,
                 output,
-                provider_pubkey=args.provider_pubkey,
+                provider_pubkey=provider_pubkey,
             )
+            if key is not None:
+                result_event = nostr.sign_event(key, result_event)
+            if publish_relays:
+                results = nostr.publish_events(publish_relays, [result_event])
+                for url, accepted, detail in results:
+                    status = "accepted" if accepted else "rejected"
+                    print(f"relay {url}: {status} {detail}".strip(), file=sys.stderr)
+                if not any(accepted for _, accepted, _ in results):
+                    return 1
             print(
                 json.dumps(
                     {
@@ -1022,7 +1095,7 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
                 )
             )
         return 0
-    except WorkerError as exc:
+    except (WorkerError, ValueError) as exc:
         print(f"error: {exc}", file=sys.stderr)
         return 2
 

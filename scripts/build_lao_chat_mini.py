@@ -18,7 +18,9 @@ JSONL_PATH = OUT_DIR / "lao_chat_mini.jsonl"
 TXT_PATH = OUT_DIR / "lao_chat_mini.txt"
 MANIFEST_PATH = OUT_DIR / "lao_chat_mini_manifest.json"
 
-SYSTEM_PROMPT = "ເຈົ້າແມ່ນຜູ້ຊ່ວຍ AI ທີ່ສື່ສານພາສາລາວໄດ້ຢ່າງສຸພາບ ຊັດເຈນ ແລະ ເປັນປະໂຫຍດ."
+# Matches `DEFAULT_SYSTEM_PROMPT` in `crates/bitos-ai-cli/src/chat.rs` so `bitos-ai chat`
+# aligns with SFT training out of the box (no manual `/system` override needed).
+SYSTEM_PROMPT = "You are BitOS Seed, a helpful local-first AI assistant from BitOS Intelligence."
 
 # Single-turn and multi-turn conversations in natural Lao.
 # Each entry is (category, turns) where turns is a list of (user, assistant) pairs.

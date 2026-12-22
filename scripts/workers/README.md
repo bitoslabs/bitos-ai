@@ -79,6 +79,30 @@ python3 scripts/workers/scrape_worker.py --self-test
 python3 scripts/workers/image_gen_worker.py --self-test
 ```
 
+### Standalone Nostr signing & relay publishing
+
+`scripts/workers/nostr_common.py` implements stdlib-only BIP-340 Schnorr
+signing over secp256k1, NIP-01 event IDs, NIP-19 `nsec` decoding, and a minimal
+`ws://`/`wss://` relay WebSocket client — no third-party packages required.
+
+Every sidecar accepts `--relay <url>` (repeatable or
+`BITOS_AI_NOSTR_RELAYS`), `--nsec <nsec|hex>` (`BITOS_AI_NOSTR_NSEC`, never
+logged), `--max-events N`, and `--serve`:
+
+```bash
+# Publish a signed kind: 31990 advertisement and exit
+python3 scripts/workers/ocr_worker.py --advertise \
+  --relay ws://192.168.2.9:8080 --nsec "$BITOS_AI_NOSTR_NSEC"
+
+# Run the full worker loop: advertise, poll kind: 5000, publish kind: 7000/6000
+python3 scripts/workers/scrape_worker.py --serve \
+  --relay ws://192.168.2.9:8080 --nsec "$BITOS_AI_NOSTR_NSEC" \
+  --allow-host example.org
+```
+
+Without `--nsec`/`--relay` the scripts keep emitting unsigned event templates
+for the host `bitos-ai` node or tests to sign and publish.
+
 ## Rust contract tests
 
 The authoritative wire types, reference in-process workers, and security tests

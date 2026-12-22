@@ -36,6 +36,8 @@ firewall, non-root user).
 Usage:
     python3 scripts/workers/scrape_worker.py --url https://example.org/ [--format json]
     python3 scripts/workers/scrape_worker.py --self-test
+    python3 scripts/workers/scrape_worker.py --serve --relay ws://192.168.2.9:8080 \\
+        --nsec "$BITOS_AI_NOSTR_NSEC" --allow-host example.org
 """
 from __future__ import annotations
 
@@ -43,6 +45,7 @@ import argparse
 import hashlib
 import ipaddress
 import json
+import os
 import re
 import socket
 import sys
@@ -51,7 +54,15 @@ import urllib.parse
 import urllib.request
 from dataclasses import dataclass, field
 from html.parser import HTMLParser
-from typing import Callable, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, List, Optional, Sequence, Tuple
+
+import nostr_common as nostr
+
+SERVICE_SCRAPE = "scrape"
+KIND_NODE_CAPABILITY = 31_990
+KIND_DVM_REQUEST = 5000
+KIND_DVM_RESULT = 6000
+NODE_CAPABILITY_D_TAG = "bitos-ai-node"
 
 DEFAULT_MAX_RESPONSE_BYTES = 2_000_000
 MAX_ALLOWED_RESPONSE_BYTES = 16_000_000
@@ -699,6 +710,134 @@ def sha256_hex(data: bytes) -> str:
     return hashlib.sha256(data).hexdigest()
 
 
+def _tag_value(tags: Any, name: str) -> Optional[str]:
+    for tag in tags or []:
+        if len(tag) >= 2 and tag[0] == name:
+            return str(tag[1])
+    return None
+
+
+def _param_map(tags: Any) -> Dict[str, str]:
+    params: Dict[str, str] = {}
+    for tag in tags or []:
+        if len(tag) >= 3 and tag[0] == "param":
+            params[str(tag[1])] = str(tag[2])
+    return params
+
+
+def build_advertisement_event(
+    provider_pubkey: str = "",
+    *,
+    mode: str = "paid",
+    amount_msats: int = DEFAULT_SCRAPE_PRICE_MSATS,
+    pricing_unit: str = "per_request",
+    hardware_class: str = "cpu-x86",
+) -> Dict[str, Any]:
+    """Build an unsigned `kind: 31990` scrape capability advertisement."""
+    if mode not in ("paid", "free", "pool"):
+        raise ScrapeError(f"unsupported service mode `{mode}`")
+    if mode == "free":
+        amount_msats, pricing_unit = 0, "free"
+    pricing = {"amount_msats": int(amount_msats), "unit": pricing_unit}
+    capability = {
+        "node_pubkey": provider_pubkey,
+        "models": [],
+        "quantizations": [],
+        "vram_mb": 0,
+        "ram_mb": 4096,
+        "price_msats_per_1k_tokens": 0,
+        "status": "online",
+        "updated_at": 0,
+        "service_types": [SERVICE_SCRAPE],
+        "mode": mode,
+        "pricing": pricing,
+        "hardware_class": hardware_class,
+    }
+    tags = [
+        ["d", NODE_CAPABILITY_D_TAG],
+        ["status", "online"],
+        ["service", SERVICE_SCRAPE],
+        ["mode", mode],
+        ["pricing", f"{pricing['amount_msats']}:{pricing['unit']}"],
+        ["hardware", hardware_class],
+    ]
+    return {
+        "id": "",
+        "pubkey": provider_pubkey,
+        "created_at": 0,
+        "kind": KIND_NODE_CAPABILITY,
+        "tags": tags,
+        "content": json.dumps(capability, ensure_ascii=False, separators=(",", ":")),
+        "sig": "",
+    }
+
+
+def parse_scrape_request(event: Dict[str, Any]) -> Dict[str, Any]:
+    """Parse a `kind: 5000` scrape request (URL + format + policy flag)."""
+    if int(event.get("kind", 0)) != KIND_DVM_REQUEST:
+        raise ScrapeError(
+            f"expected scrape request kind {KIND_DVM_REQUEST}, got {event.get('kind')}"
+        )
+    tags = event.get("tags") or []
+    service = (_tag_value(tags, "service") or "").strip().lower()
+    if service != SERVICE_SCRAPE:
+        raise ScrapeError(f"service worker serves `{SERVICE_SCRAPE}`, got `{service}`")
+    params = _param_map(tags)
+    url = (_tag_value(tags, "i") or "").strip()
+    if not url:
+        url = (params.get("url") or "").strip()
+    if not url:
+        raise ScrapeError("scrape request missing target URL (`i` tag or url param)")
+    guard = params.get("ssrf_guard")
+    if guard is not None and guard.strip().lower() not in ("", "strict", "true", "1"):
+        raise ScrapeError(
+            f"ssrf_guard={guard!r} is not allowed: the SSRF guard cannot be disabled"
+        )
+    fmt = parse_format(params.get("format", "markdown"))
+    return {
+        "request_id": str(event.get("id") or _tag_value(tags, "e") or ""),
+        "client_pubkey": str(event.get("pubkey") or _tag_value(tags, "p") or ""),
+        "url": url,
+        "format": fmt,
+    }
+
+
+def process_scrape_request(
+    event: Dict[str, Any],
+    policy: ScrapePolicy,
+) -> Dict[str, Any]:
+    """Validate, fetch (SSRF-guarded), and build a `kind: 6000` result template."""
+    parsed = parse_scrape_request(event)
+    validated, data = fetch_url(parsed["url"], policy)
+    content = scrape_content(
+        data.decode("utf-8", errors="replace"), parsed["format"], validated.raw
+    )
+    encoded = content.encode("utf-8")
+    digest = sha256_hex(encoded)
+    mime = "application/json" if parsed["format"] == "json" else "text/markdown"
+    tags: List[List[str]] = []
+    if parsed["request_id"]:
+        tags.append(["e", parsed["request_id"]])
+    if parsed["client_pubkey"]:
+        tags.append(["p", parsed["client_pubkey"]])
+    tags.extend(
+        [
+            ["service", SERVICE_SCRAPE],
+            ["x", digest],
+            ["m", mime],
+        ]
+    )
+    return {
+        "id": "",
+        "pubkey": "",
+        "created_at": 0,
+        "kind": KIND_DVM_RESULT,
+        "tags": tags,
+        "content": content,
+        "sig": "",
+    }
+
+
 def _self_test() -> None:
     blocked_ips = [
         "0.0.0.0",
@@ -825,6 +964,44 @@ def _self_test() -> None:
     if len(sha256_hex(json_content.encode("utf-8"))) != 64:
         raise AssertionError("sha256_hex did not return 64 hex characters")
 
+    nostr.self_test()
+    advertisement = build_advertisement_event("")
+    if advertisement["kind"] != KIND_NODE_CAPABILITY:
+        raise AssertionError("scrape advertisement kind mismatch")
+    if _tag_value(advertisement["tags"], "service") != SERVICE_SCRAPE:
+        raise AssertionError("scrape advertisement service tag mismatch")
+    parsed_request = parse_scrape_request(
+        {
+            "id": "req-1",
+            "pubkey": "client-pk",
+            "kind": KIND_DVM_REQUEST,
+            "tags": [
+                ["service", SERVICE_SCRAPE],
+                ["i", "https://example.org/docs", "text"],
+                ["param", "format", "json"],
+            ],
+        }
+    )
+    if parsed_request["url"] != "https://example.org/docs" or parsed_request["format"] != "json":
+        raise AssertionError(f"unexpected scrape request parse: {parsed_request}")
+    try:
+        parse_scrape_request(
+            {
+                "id": "req-2",
+                "pubkey": "pk",
+                "kind": KIND_DVM_REQUEST,
+                "tags": [
+                    ["service", SERVICE_SCRAPE],
+                    ["i", "https://example.org/", "text"],
+                    ["param", "ssrf_guard", "off"],
+                ],
+            }
+        )
+    except ScrapeError:
+        pass
+    else:
+        raise AssertionError("ssrf_guard=off must be rejected")
+
     print(
         "self-test passed: "
         f"{len(blocked_ips)} blocked IPs, {len(blocked_urls)} rejected URLs, "
@@ -843,7 +1020,9 @@ def main(argv: Optional[List[str]] = None) -> int:
     parser.add_argument("--max-redirects", type=int, default=DEFAULT_MAX_REDIRECTS, help="Max redirects")
     parser.add_argument("--allow-host", action="append", default=[], help="Allowlist host or *.domain (repeatable)")
     parser.add_argument("--deny-host", action="append", default=[], help="Denylist host or *.domain (repeatable)")
+    parser.add_argument("--advertise", action="store_true", help="Print or publish a kind: 31990 capability event")
     parser.add_argument("--self-test", action="store_true", help="Run offline security self-tests")
+    nostr.add_relay_arguments(parser)
     args = parser.parse_args(argv)
 
     if args.self_test:
@@ -853,17 +1032,55 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(f"self-test failed: {exc}", file=sys.stderr)
             return 1
         return 0
+
+    policy = ScrapePolicy(
+        max_response_bytes=args.max_bytes,
+        timeout_s=args.timeout,
+        max_redirects=args.max_redirects,
+        allowed_hosts=args.allow_host,
+        denied_hosts=args.deny_host,
+    )
+
+    if args.serve:
+        try:
+            key = nostr.load_key(args.nsec)
+            relays = nostr.resolve_relays(args.relay)
+            advertisement = build_advertisement_event(key.pubkey_hex)
+            handle = lambda req: [process_scrape_request(req, policy)]
+            handled = nostr.run_relay_worker(
+                key,
+                relays,
+                advertisement,
+                {"kinds": [KIND_DVM_REQUEST], "#service": [SERVICE_SCRAPE]},
+                handle,
+                max_events=args.max_events,
+            )
+            print(f"scrape worker stopped after {handled} request(s)")
+            return 0
+        except Exception as exc:  # noqa: BLE001 - CLI boundary
+            print(f"error: {exc}", file=sys.stderr)
+            return 1
+
+    if args.advertise:
+        publish_relays = nostr.resolve_relays(args.relay) if args.relay else []
+        key = nostr.load_key(args.nsec) if (args.nsec or args.relay) else None
+        event = build_advertisement_event(key.pubkey_hex if key else "")
+        if key is not None:
+            event = nostr.sign_event(key, event)
+        if publish_relays:
+            results = nostr.publish_events(publish_relays, [event])
+            for url, accepted, detail in results:
+                status = "accepted" if accepted else "rejected"
+                print(f"relay {url}: {status} {detail}".strip(), file=sys.stderr)
+            if not any(accepted for _, accepted, _ in results):
+                return 1
+        print(json.dumps(event, ensure_ascii=False, indent=2))
+        return 0
+
     if not args.url:
-        parser.error("--url is required unless --self-test is given")
+        parser.error("--url is required unless --self-test, --advertise, or --serve is given")
 
     try:
-        policy = ScrapePolicy(
-            max_response_bytes=args.max_bytes,
-            timeout_s=args.timeout,
-            max_redirects=args.max_redirects,
-            allowed_hosts=args.allow_host,
-            denied_hosts=args.deny_host,
-        )
         fmt = parse_format(args.format)
         validated, data = fetch_url(args.url, policy)
         content = scrape_content(data.decode("utf-8", errors="replace"), fmt, validated.raw)
