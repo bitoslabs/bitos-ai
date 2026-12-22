@@ -31,6 +31,58 @@ import {
 const ENDPOINTS_KEY = "bitos.endpoints";
 const ACTIVE_ENDPOINT_KEY = "bitos.activeEndpointId";
 const API_KEYS_SESSION_KEY = "bitos.session.apiKeys";
+const IDENTITY_KEY = "bitos.identity";
+
+interface PersistedIdentity {
+  mode: "nip07" | "watch";
+  npub: string;
+  pubkeyHex: string;
+}
+
+function loadIdentity(): PersistedIdentity | null {
+  if (typeof localStorage === "undefined") return null;
+  try {
+    const raw = localStorage.getItem(IDENTITY_KEY);
+    if (!raw) return null;
+    const parsed = JSON.parse(raw) as Partial<PersistedIdentity>;
+    if (
+      (parsed.mode !== "nip07" && parsed.mode !== "watch") ||
+      typeof parsed.pubkeyHex !== "string" ||
+      !isValidHexPubkey(parsed.pubkeyHex) ||
+      typeof parsed.npub !== "string" ||
+      !isValidNpub(parsed.npub)
+    ) {
+      return null;
+    }
+    return {
+      mode: parsed.mode,
+      npub: parsed.npub.toLowerCase(),
+      pubkeyHex: parsed.pubkeyHex.toLowerCase(),
+    };
+  } catch {
+    return null;
+  }
+}
+
+function saveIdentity(identity: PersistedIdentity | null): void {
+  if (typeof localStorage === "undefined") return;
+  try {
+    if (!identity) {
+      localStorage.removeItem(IDENTITY_KEY);
+    } else {
+      localStorage.setItem(
+        IDENTITY_KEY,
+        JSON.stringify({
+          mode: identity.mode,
+          npub: identity.npub,
+          pubkeyHex: identity.pubkeyHex,
+        }),
+      );
+    }
+  } catch {
+    // ignore storage errors
+  }
+}
 
 export interface IdentityPermissions {
   role: "public" | "provider" | "owner";
@@ -194,6 +246,13 @@ class AuthStore {
   constructor() {
     if (typeof window !== "undefined") {
       this.detectNip07();
+      const saved = loadIdentity();
+      if (saved) {
+        this.mode = saved.mode;
+        this.npub = saved.npub;
+        this.pubkeyHex = saved.pubkeyHex;
+        void this.refreshProfile();
+      }
     }
   }
 
@@ -230,6 +289,9 @@ class AuthStore {
       this.pubkeyHex = pubkey.toLowerCase();
       this.npub = hexToNpub(pubkey);
       this.mode = "nip07";
+      if (this.npub) {
+        saveIdentity({ mode: "nip07", npub: this.npub, pubkeyHex: this.pubkeyHex });
+      }
       void this.refreshProfile();
       return true;
     } catch (error) {
@@ -251,6 +313,7 @@ class AuthStore {
       this.pubkeyHex = identity.pubkey.toLowerCase();
       this.npub = identity.npub;
       this.mode = "nsec";
+      saveIdentity(null);
       void this.refreshProfile();
       return true;
     } catch (error) {
@@ -270,6 +333,7 @@ class AuthStore {
       this.pubkeyHex = identity.pubkey.toLowerCase();
       this.npub = identity.npub;
       this.mode = "nsec";
+      saveIdentity(null);
       void this.refreshProfile();
       return true;
     } catch (error) {
@@ -292,6 +356,7 @@ class AuthStore {
       this.pubkeyHex = connected.pubkey;
       this.npub = connected.npub;
       this.mode = "remote";
+      saveIdentity(null);
       void this.refreshProfile();
       return true;
     } catch (error) {
@@ -312,6 +377,7 @@ class AuthStore {
       this.pubkeyHex = connected.pubkey;
       this.npub = connected.npub;
       this.mode = "remote";
+      saveIdentity(null);
       void this.refreshProfile();
       return true;
     } catch (error) {
@@ -341,6 +407,7 @@ class AuthStore {
       this.pubkeyHex = hex;
       this.npub = value.toLowerCase();
       this.mode = "watch";
+      saveIdentity({ mode: "watch", npub: this.npub, pubkeyHex: this.pubkeyHex });
       void this.refreshProfile();
       return true;
     }
@@ -349,6 +416,9 @@ class AuthStore {
       this.pubkeyHex = value.toLowerCase();
       this.npub = hexToNpub(value);
       this.mode = "watch";
+      if (this.npub) {
+        saveIdentity({ mode: "watch", npub: this.npub, pubkeyHex: this.pubkeyHex });
+      }
       void this.refreshProfile();
       return true;
     }
@@ -464,6 +534,7 @@ class AuthStore {
     this.profileSaving = false;
     this.profileError = null;
     this.authError = null;
+    saveIdentity(null);
   }
 
   setActiveEndpoint(id: string): void {
