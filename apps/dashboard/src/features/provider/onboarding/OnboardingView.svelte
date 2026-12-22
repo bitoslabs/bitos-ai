@@ -154,9 +154,9 @@
   }
 </script>
 
-<div class="space-y-5">
+<div class="space-y-5 sm:space-y-6">
   <PageHeader
-    eyebrow="Provider"
+    eyebrow="Provider · Onboarding"
     title="Provider Onboarding"
     description="Generate a copy-ready CLI command, config.toml, and systemd unit to join the network. Secrets stay as environment placeholders and are never embedded."
     icon={Rocket}

@@ -22,10 +22,10 @@
     <Icon class="size-4" />
   </span>
   <div class="min-w-0">
-    <div class="text-[11px] font-medium text-muted">{label}</div>
+    <div class="text-[11px] font-medium leading-snug text-muted">{label}</div>
     <div class="mt-0.5 truncate font-display text-lg font-bold tracking-[-0.02em] text-fg tabular sm:text-xl">
       {value}
     </div>
-    <div class="mt-0.5 truncate text-[10.5px] text-muted-2">{sub}</div>
+    <div class="mt-0.5 text-[10.5px] leading-snug text-muted-2">{sub}</div>
   </div>
 </div>

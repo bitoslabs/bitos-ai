@@ -1,6 +1,18 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Clock, Copy, Inbox, Layers, Lock, RotateCcw, Search } from "@lucide/svelte";
+  import {
+    CircleCheck,
+    CircleDollarSign,
+    Clock,
+    Copy,
+    Gift,
+    Inbox,
+    Layers,
+    type LucideIcon,
+    Lock,
+    RotateCcw,
+    Search,
+  } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
@@ -65,6 +77,55 @@
   );
   const counts = $derived(countModes(allTasks));
   const eventsInfo = $derived(eventsStatusInfo(jobs.eventsStatus));
+
+  type KpiTone = "ok" | "accent" | "info";
+
+  const kpiToneClasses: Record<KpiTone, { icon: string; value: string }> = {
+    ok: { icon: "bg-ok-soft text-[var(--ok)]", value: "text-[var(--ok)]" },
+    accent: { icon: "bg-accent-soft text-accent", value: "text-accent" },
+    info: { icon: "bg-info-soft text-[var(--info)]", value: "text-[var(--info)]" },
+  };
+
+  const kpiTiles = $derived.by(
+    () =>
+      [
+        {
+          label: "Open tasks",
+          value: String(allTasks.length),
+          sub: `${filtered.length} shown after filters`,
+          icon: Inbox,
+          tone: "accent" as const,
+        },
+        {
+          label: "Match rule",
+          value: String(matchCount),
+          sub: "auto-accept candidates",
+          icon: CircleCheck,
+          tone: "ok" as const,
+        },
+        {
+          label: "Paid",
+          value: String(counts.paid),
+          sub: "bid > 0 sats",
+          icon: CircleDollarSign,
+          tone: "accent" as const,
+        },
+        {
+          label: "Free",
+          value: String(counts.free),
+          sub: "0-sat free requests",
+          icon: Gift,
+          tone: "info" as const,
+        },
+      ] satisfies Array<{
+        label: string;
+        value: string;
+        sub: string;
+        icon: LucideIcon;
+        tone: KpiTone;
+      }>,
+  );
+
   const serviceList = $derived([
     ...new Set<string>([...SERVICE_CATALOG, ...allTasks.map((task) => task.job.service)]),
   ]);
@@ -121,9 +182,9 @@
   });
 </script>
 
-<div class="space-y-5">
+<div class="space-y-5 sm:space-y-6">
   <PageHeader
-    eyebrow="Provider"
+    eyebrow="Provider · Claimable Tasks"
     title="Open Claimable Task Board"
     description="Live board of submitted kind:5000 / kind:5050 requests and Swarm chunks matching your provider capabilities."
     icon={Inbox}
@@ -143,6 +204,33 @@
       {/if}
     {/snippet}
   </PageHeader>
+
+  <div class="grid grid-cols-2 gap-3 xl:grid-cols-4">
+    {#each kpiTiles as tile (tile.label)}
+      <div class="app-card min-w-0 p-4">
+        <div class="flex items-center gap-2.5">
+          <span
+            class={cn(
+              "icon-box size-8 shrink-0 border-transparent",
+              kpiToneClasses[tile.tone].icon,
+            )}
+          >
+            <tile.icon class="size-4" />
+          </span>
+          <span class="dash-eyebrow truncate">{tile.label}</span>
+        </div>
+        <div
+          class={cn(
+            "mt-3 font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] tabular",
+            kpiToneClasses[tile.tone].value,
+          )}
+        >
+          {tile.value}
+        </div>
+        <div class="mt-1.5 truncate text-[11px] text-muted-2">{tile.sub}</div>
+      </div>
+    {/each}
+  </div>
 
   <Card padded={true}>
     <div class="flex flex-col gap-3">

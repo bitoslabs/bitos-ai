@@ -87,6 +87,16 @@
   );
   const authMode = $derived(authModeLabel(adminStatus, Boolean(auth.apiKey)));
   const authTone = $derived(authModeTone(adminStatus, Boolean(auth.apiKey)));
+  const readinessLevel = $derived(readinessTone(readinessValue));
+  const readinessBoxClass = $derived(
+    readinessLevel === "ok"
+      ? "bg-ok-soft text-[var(--ok)]"
+      : readinessLevel === "warn"
+        ? "bg-warn-soft text-[var(--warn)]"
+        : readinessLevel === "err"
+          ? "bg-err-soft text-[var(--err)]"
+          : "bg-accent-soft text-accent",
+  );
   const queueRows = $derived(queueSummary(adminStatus));
   const modelTabs = $derived([
     { id: "overview", label: "Overview" },
@@ -367,9 +377,9 @@
   });
 </script>
 
-<div class="space-y-5">
+<div class="space-y-5 sm:space-y-6">
   <PageHeader
-    eyebrow="Owner"
+    eyebrow="Owner · Models & Runtime"
     title="Models & Runtime"
     description="Load, unload, and reload models through /v1/admin/models, inspect LRU capacity, and attach LoRA adapters."
     icon={Cpu}
@@ -489,28 +499,38 @@
         <div class="grid grid-cols-1 gap-3 sm:grid-cols-2 xl:grid-cols-4">
           <div class="app-card min-w-0 p-4">
             <div class="flex items-center justify-between gap-2">
-              <span class="dash-eyebrow">Readiness</span>
-              <Gauge class="size-3.5 text-muted-2" />
+              <div class="flex min-w-0 items-center gap-2.5">
+                <span class={["icon-box size-8 shrink-0 border-transparent", readinessBoxClass].join(" ")}>
+                  <Gauge class="size-4" />
+                </span>
+                <span class="dash-eyebrow">Readiness</span>
+              </div>
             </div>
-            <div class="mt-2 flex flex-wrap items-center gap-2">
-              <StatusDot state={readinessDot(readinessTone(readinessValue))} />
-              <span class="font-display text-base font-semibold text-fg">{readinessValue ?? "—"}</span>
-              <Badge tone={readinessTone(readinessValue)}>{readinessTone(readinessValue)}</Badge>
+            <div class="mt-3 flex flex-wrap items-center gap-2">
+              <StatusDot state={readinessDot(readinessLevel)} />
+              <span class="font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] text-fg">
+                {readinessValue ?? "—"}
+              </span>
+              <Badge tone={readinessLevel}>{readinessLevel}</Badge>
             </div>
-            <div class="mt-1 truncate text-[10.5px] text-muted-2">
+            <div class="mt-1.5 truncate text-[10.5px] text-muted-2">
               {typeof adminStatus?.service === "string" ? adminStatus.service : "bitos-ai"} · v{typeof adminStatus?.version === "string" ? adminStatus.version : "—"}
             </div>
           </div>
 
           <div class="app-card min-w-0 p-4">
             <div class="flex items-center justify-between gap-2">
-              <span class="dash-eyebrow">LRU capacity</span>
-              <Cpu class="size-3.5 text-muted-2" />
+              <div class="flex min-w-0 items-center gap-2.5">
+                <span class="icon-box size-8 shrink-0 border-transparent bg-surface-2 text-muted">
+                  <Cpu class="size-4" />
+                </span>
+                <span class="dash-eyebrow">LRU capacity</span>
+              </div>
             </div>
-            <div class="mt-2 font-display text-base font-semibold tabular text-fg">
+            <div class="mt-3 truncate font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] tabular text-fg">
               {loadedCount} / {maxLoaded ?? "—"} loaded
             </div>
-            <div class="mt-1 truncate text-[10.5px] text-muted-2">
+            <div class="mt-1.5 truncate text-[10.5px] text-muted-2">
               LRU eviction by last use · keep-alive {snapshot?.keepAliveSecs ? formatRuntimeSecs(snapshot.keepAliveSecs) : "off"}
             </div>
             <div class="mt-1 truncate text-[10px] text-muted-2" title={rows.filter((row) => row.loaded).map((row) => row.id).join(", ")}>
@@ -520,28 +540,38 @@
 
           <div class="app-card min-w-0 p-4">
             <div class="flex items-center justify-between gap-2">
-              <span class="dash-eyebrow">Auth mode</span>
-              <Lock class="size-3.5 text-muted-2" />
+              <div class="flex min-w-0 items-center gap-2.5">
+                <span class="icon-box size-8 shrink-0 border-transparent bg-surface-2 text-muted">
+                  <Lock class="size-4" />
+                </span>
+                <span class="dash-eyebrow">Auth mode</span>
+              </div>
             </div>
-            <div class="mt-2 flex flex-wrap items-center gap-2">
-              <span class="font-display text-base font-semibold text-fg">{authMode}</span>
+            <div class="mt-3 flex flex-wrap items-center gap-2">
+              <span class="min-w-0 truncate font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] text-fg">
+                {authMode}
+              </span>
               <Badge tone={authTone}>{isOwner ? "owner" : "locked"}</Badge>
             </div>
-            <div class="mt-1 truncate text-[10.5px] text-muted-2">
+            <div class="mt-1.5 truncate text-[10.5px] text-muted-2">
               Role {auth.permissions.role} · key {auth.apiKey ? "in session" : "not set"}
             </div>
           </div>
 
           <div class="app-card min-w-0 p-4">
             <div class="flex items-center justify-between gap-2">
-              <span class="dash-eyebrow">Queue & limits</span>
-              <Clock class="size-3.5 text-muted-2" />
+              <div class="flex min-w-0 items-center gap-2.5">
+                <span class="icon-box size-8 shrink-0 border-transparent bg-surface-2 text-muted">
+                  <Clock class="size-4" />
+                </span>
+                <span class="dash-eyebrow">Queue & limits</span>
+              </div>
             </div>
             {#if queueRows.length === 0}
-              <div class="mt-2 font-display text-base font-semibold text-muted">—</div>
-              <div class="mt-1 text-[10.5px] text-muted-2">Not reported by this node</div>
+              <div class="mt-3 font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] text-muted">—</div>
+              <div class="mt-1.5 text-[10.5px] text-muted-2">Not reported by this node</div>
             {:else}
-              <div class="mt-2 grid grid-cols-2 gap-x-3 gap-y-1.5">
+              <div class="mt-3 grid grid-cols-2 gap-x-3 gap-y-1.5">
                 {#each queueRows.slice(0, 4) as item (item.label)}
                   <div class="min-w-0">
                     <div class="truncate text-[10px] text-muted-2">{item.label}</div>
