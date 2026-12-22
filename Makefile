@@ -65,6 +65,15 @@ CHECKPOINT_LICENSE ?= Apache-2.0
 CHECKPOINT_OUTPUT ?= $(DATA_DIR)/checkpoints/$(CHECKPOINT_MODEL_ID)-$(CHECKPOINT_VERSION).manifest.json
 CHECKPOINT_ARGS ?=
 
+# Domain LoRA pipeline options (`scripts/seed_domain_pipeline.py`)
+DOMAIN ?= all
+DOMAIN_TIER ?= nano
+DOMAIN_BASE_MODEL ?= $(MODEL)
+DOMAIN_WORK_DIR ?= $(DATA_DIR)/seed_domains/$(DOMAIN_TIER)
+DOMAIN_MERGE_DOMAINS ?= garden,farmer
+DOMAIN_MERGE_METHOD ?= linear
+DOMAIN_ARGS ?=
+
 # Server / network options
 BIND ?= 127.0.0.1:8080
 ENDPOINT ?= http://$(BIND)
@@ -79,6 +88,7 @@ ARGS ?=
 	edge-check e2e e2e-local pipeline tokenizer data data-nostr-sync train \
 	tier-selftest tier-pipeline tier-bench \
 	seed-checkpoint-selftest seed-checkpoint seed-checkpoint-publish \
+	seed-domain-selftest seed-domain seed-domain-merge seed-domain-publish \
 	bench-m1 eval chat chat-demo chat-model hello hello-lao serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
 	clean-artifacts check-corpus external-info build-ext run
@@ -122,6 +132,10 @@ help:
 	@echo "  make seed-checkpoint   Verify hashes + held-out gate + write provenance manifest"
 	@echo "  make seed-checkpoint-publish  Publish manifest via Blossom/Nostr (CHECKPOINT_ARGS=...)"
 	@echo "  make seed-checkpoint-selftest Validate checkpoint pipeline offline"
+	@echo "  make seed-domain       Train/gate per-domain LoRA adapters (DOMAIN=garden,farmer or all)"
+	@echo "  make seed-domain-merge Merge domain adapters (DOMAIN_MERGE_METHOD=linear|ties|dare)"
+	@echo "  make seed-domain-publish  Publish gated adapters (DOMAIN_ARGS=\"--relays ... --blossom ...\")"
+	@echo "  make seed-domain-selftest Validate domain LoRA pipeline offline"
 	@echo "  make e2e-local         pipeline + non-interactive chat smoke"
 	@echo "  make eval              Evaluate $(MODEL)"
 	@echo "  make quantize          Quantize $(MODEL) -> $(QUANTIZED)"
@@ -330,6 +344,36 @@ seed-checkpoint-publish:
 		--binary "$(abspath $(BIN))" \
 		--manifest "$(CHECKPOINT_OUTPUT)" \
 		$(CHECKPOINT_ARGS)
+
+seed-domain-selftest:
+	python3 scripts/seed_domain_pipeline.py --self-test
+
+seed-domain: $(BUILD_TARGET)
+	python3 scripts/seed_domain_pipeline.py run \
+		--binary "$(abspath $(BIN))" \
+		--tier "$(DOMAIN_TIER)" \
+		--base-model "$(DOMAIN_BASE_MODEL)" \
+		--tokenizer "$(TOKENIZER_LAO)" \
+		--domains "$(DOMAIN)" \
+		--work-dir "$(DOMAIN_WORK_DIR)" \
+		$(DOMAIN_ARGS)
+
+seed-domain-merge: $(BUILD_TARGET)
+	python3 scripts/seed_domain_pipeline.py merge \
+		--binary "$(abspath $(BIN))" \
+		--tier "$(DOMAIN_TIER)" \
+		--base-model "$(DOMAIN_BASE_MODEL)" \
+		--tokenizer "$(TOKENIZER_LAO)" \
+		--domains "$(DOMAIN_MERGE_DOMAINS)" \
+		--method "$(DOMAIN_MERGE_METHOD)" \
+		--work-dir "$(DOMAIN_WORK_DIR)" \
+		$(DOMAIN_ARGS)
+
+seed-domain-publish:
+	python3 scripts/seed_domain_pipeline.py publish \
+		--binary "$(abspath $(BIN))" \
+		--report "$(DOMAIN_WORK_DIR)/report.json" \
+		$(DOMAIN_ARGS)
 
 e2e: info test-e2e
 	@printf '/help\n/model\n/exit\n' | $(BIN) chat --mode local

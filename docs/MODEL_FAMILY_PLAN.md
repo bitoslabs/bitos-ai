@@ -228,9 +228,13 @@ weights inside relay events — ADR-004).
 
 ### Phase 3 — Instruct & domain fine-tunes
 - [ ] `bitos-seed-instruct` chat/business assistant from Base
-- [ ] Domain LoRA/fine-tunes (`garden`, `farmer`, `livestock`,
+- [/] Domain LoRA/fine-tunes (`garden`, `farmer`, `livestock`,
       `live-commerce`, `marketplace`, `pharmacy`, `business`, `general-instruct`,
       `thai-lao`); merge/eval adapters
+      (`scripts/seed_domain_pipeline.py` + `make seed-domain*` train per-domain
+      `.btla` adapters, merge Linear/TIES/DARE, gate merged checkpoints, and
+      verify/prepare LoRA Swarm publish; smoke/self-tests run; reviewed domain
+      training and publication pending)
 - [ ] Quantized `.btq` variants with unchanged model IDs
 
 ### Phase 4 — Ecosystem & publication

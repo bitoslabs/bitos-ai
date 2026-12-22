@@ -748,12 +748,17 @@ impl AppConfig {
         let lora = subcommand(matches, "lora")?;
         match action {
             LoraAction::Merge(args) => {
-                let sub = subcommand(lora, "merge")?;
-                if !is_explicit(sub, "relays") && args.relays.is_none() {
-                    args.relays = self.default_relays();
-                }
-                if !is_explicit(sub, "blossom") && args.blossom.is_none() {
-                    args.blossom = self.default_blossom();
+                // Local `--input` merges must not inherit network defaults; otherwise
+                // `resolve_merge_source` sees a relay/blossom pair and rejects the
+                // local adapter inputs as a mixed swarm/local source.
+                if args.input.is_empty() {
+                    let sub = subcommand(lora, "merge")?;
+                    if !is_explicit(sub, "relays") && args.relays.is_none() {
+                        args.relays = self.default_relays();
+                    }
+                    if !is_explicit(sub, "blossom") && args.blossom.is_none() {
+                        args.blossom = self.default_blossom();
+                    }
                 }
             }
             LoraAction::Publish(args) => {
@@ -2592,6 +2597,54 @@ mod tests {
         assert_eq!(args.layers, "2");
         assert_eq!(args.reconnect_initial_ms, Some(500));
         assert_eq!(args.reconnect_max_ms, Some(30_000));
+    }
+
+    #[test]
+    fn apply_defaults_scopes_lora_merge_network_defaults_to_swarm_mode() {
+        let cfg = from_toml_str(
+            "[network.nostr]\nrelays = [\"wss://a.example\", \"wss://b.example\"]\nblossom_servers = [\"https://blossom.example\"]\n",
+        )
+        .unwrap();
+
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "lora",
+            "merge",
+            "--output",
+            "merged.safetensors",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Lora {
+            action: LoraAction::Merge(args),
+        } = &cli.command
+        else {
+            panic!("expected lora merge");
+        };
+        assert_eq!(
+            args.relays.as_deref(),
+            Some("wss://a.example,wss://b.example")
+        );
+        assert_eq!(args.blossom.as_deref(), Some("https://blossom.example"));
+
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "lora",
+            "merge",
+            "--input",
+            "a.btla",
+            "--output",
+            "merged.safetensors",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Lora {
+            action: LoraAction::Merge(args),
+        } = &cli.command
+        else {
+            panic!("expected lora merge with local inputs");
+        };
+        assert_eq!(args.input.len(), 1);
+        assert!(args.relays.is_none());
+        assert!(args.blossom.is_none());
     }
 
     #[test]

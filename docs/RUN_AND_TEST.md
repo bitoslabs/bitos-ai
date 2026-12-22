@@ -116,6 +116,10 @@ Run `make help` to print all targets.
 | `make seed-checkpoint` | Verify hashes + held-out gate + write checkpoint provenance manifest |
 | `make seed-checkpoint-publish` | Verify manifest and publish via Blossom/Nostr (`CHECKPOINT_ARGS=...`) |
 | `make seed-checkpoint-selftest` | Offline checkpoint manifest/publish pipeline self-test |
+| `make seed-domain` | Train/gate per-domain LoRA adapters (`DOMAIN=all` or comma list) |
+| `make seed-domain-merge` | Merge domain adapters with Linear/TIES/DARE and gate |
+| `make seed-domain-publish` | Publish gated domain adapters to the LoRA Swarm |
+| `make seed-domain-selftest` | Offline domain LoRA pipeline self-test |
 | `make chat` / `make chat-demo` | Interactive local chat with built-in demo model |
 | `make chat-model` | Interactive local chat with `MODEL` + tokenizer |
 | `make serve` | Start HTTP API server with `MODEL` |
@@ -461,6 +465,41 @@ make seed-checkpoint-selftest
 make seed-checkpoint RELEASE=1 \
   CHECKPOINT_ARGS="--gate-min-records 12 --gate-max-loss 9.7 --gate-max-ppl 15000"
 make seed-checkpoint-publish CHECKPOINT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+### Domain LoRA fine-tunes, merge & evaluation (`MODEL_FAMILY_PLAN` Phase 3)
+
+`scripts/seed_domain_pipeline.py` trains per-domain low-rank adapters
+(`bitos-seed-garden` … `bitos-seed-thai-lao`) against the BitOS Seed Dataset,
+saves both `.btla` adapters and merged checkpoints, runs the held-out gate on
+every merged model, records per-domain metrics, and emits LoRA Swarm publish
+plans. `merge` combines selected adapters with Linear/TIES/DARE and gates the
+merged checkpoint; `publish` re-verifies adapter hashes and refuses failed
+held-out gates.
+
+```bash
+python3 scripts/seed_domain_pipeline.py --self-test
+
+python3 scripts/seed_domain_pipeline.py run \
+  --domains garden,farmer \
+  --base-model data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --lora-rank 8 --max-steps 50 --work-dir data/seed_domains/nano
+
+python3 scripts/seed_domain_pipeline.py merge \
+  --domains garden,farmer --method ties \
+  --base-model data/seed.safetensors --work-dir data/seed_domains/nano
+
+# Dry-run / execute LoRA Swarm publication (publisher nsec from env only)
+python3 scripts/seed_domain_pipeline.py publish \
+  --report data/seed_domains/nano/report.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-domain-selftest
+make seed-domain DOMAIN=garden,farmer DOMAIN_ARGS="--max-steps 50"
+make seed-domain-merge DOMAIN_MERGE_DOMAINS=garden,farmer DOMAIN_MERGE_METHOD=ties
+make seed-domain-publish DOMAIN_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
 ```
 
 ### Step 6 — Quantize (optional)
