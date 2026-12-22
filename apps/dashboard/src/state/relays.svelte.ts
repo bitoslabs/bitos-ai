@@ -7,6 +7,9 @@ const RELAYS_KEY = "bitos.relays";
 const HISTORY_LIMIT = 40;
 
 const DEFAULT_RELAYS: RelayConfig[] = [
+  { url: "wss://nostr-01.yakihonne.com", enabled: true, read: true, write: true },
+  { url: "wss://relay.bitos.space", enabled: true, read: true, write: true },
+  { url: "wss://nostr-01.yakihonne.com", enabled: true, read: true, write: true },
   { url: "wss://relay.damus.io", enabled: true, read: true, write: true },
   { url: "wss://nos.lol", enabled: true, read: true, write: true },
   { url: "wss://relay.nostr.band", enabled: false, read: true, write: false },

@@ -47,8 +47,13 @@ afterEach(() => {
 describe("RelaysStore config management", () => {
   it("loads default relays and derives enabled/read/write URLs", async () => {
     const relays = await freshRelays();
-    expect(relays.configs.length).toBe(3);
-    expect(relays.enabledUrls).toEqual(["wss://relay.damus.io", "wss://nos.lol"]);
+    expect(relays.configs.length).toBe(5);
+    expect(relays.enabledUrls).toEqual([
+      "wss://relay.bitos.space",
+      "wss://nostr-01.yakihonne.com",
+      "wss://relay.damus.io",
+      "wss://nos.lol",
+    ]);
     expect(relays.readUrls).toEqual(relays.enabledUrls);
     expect(relays.writeUrls).toEqual(relays.enabledUrls);
     expect(relays.connectedCount).toBe(0);
@@ -67,7 +72,7 @@ describe("RelaysStore config management", () => {
     expect(relays.addRelay("javascript:alert(1)")).toBe(false);
     expect(relays.addRelay("ftp://relay.example")).toBe(false);
     expect(relays.addRelay("wss://relay.damus.io")).toBe(false);
-    expect(relays.configs).toHaveLength(3);
+    expect(relays.configs).toHaveLength(5);
     expect(localStorage.getItem("bitos.relays")).toBeNull();
   });
 
@@ -75,7 +80,7 @@ describe("RelaysStore config management", () => {
     const relays = await freshRelays();
     expect(relays.addRelay("  wss://relay.test  ")).toBe(true);
     expect(relays.addRelay("ws://192.168.1.5:7777")).toBe(true);
-    expect(relays.configs).toHaveLength(5);
+    expect(relays.configs).toHaveLength(7);
     expect(relays.configs.find((c) => c.url === "wss://relay.test")).toEqual({
       url: "wss://relay.test",
       enabled: true,
@@ -100,7 +105,11 @@ describe("RelaysStore config management", () => {
   it("toggles and removes relays while keeping storage in sync", async () => {
     const relays = await freshRelays();
     relays.toggleRelay("wss://relay.damus.io", false);
-    expect(relays.enabledUrls).toEqual(["wss://nos.lol"]);
+    expect(relays.enabledUrls).toEqual([
+      "wss://relay.bitos.space",
+      "wss://nostr-01.yakihonne.com",
+      "wss://nos.lol",
+    ]);
     expect(relays.readUrls).not.toContain("wss://relay.damus.io");
     const storedAfterToggle = JSON.parse(
       localStorage.getItem("bitos.relays") ?? "[]",

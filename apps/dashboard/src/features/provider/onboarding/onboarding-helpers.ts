@@ -52,7 +52,12 @@ export interface GeneratedOutput {
   modeLabel: string;
 }
 
-export const DEFAULT_RELAYS = ["wss://relay.damus.io", "wss://nos.lol"];
+export const DEFAULT_RELAYS = [
+  "wss://relay.bitos.space",
+  "wss://nostr-01.yakihonne.com",
+  "wss://relay.damus.io",
+  "wss://nos.lol",
+];
 
 export const DEVICES: DeviceDef[] = [
   {

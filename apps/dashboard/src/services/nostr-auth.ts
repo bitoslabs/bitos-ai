@@ -6,6 +6,8 @@ import { decrypt as decryptNcryptsec, encrypt as encryptNcryptsec } from "nostr-
 /** Default relays used to negotiate a NIP-46 `nostrconnect://` QR session. */
 export const DEFAULT_NIP46_RELAYS = [
   "wss://relay.nsec.app",
+  "wss://relay.bitos.space",
+  "wss://nostr-01.yakihonne.com",
   "wss://relay.damus.io",
   "wss://relay.primal.net",
 ] as const;
@@ -301,9 +303,7 @@ export async function restoreBunkerSession(
 }
 
 /** Connect to a NIP-46 mobile/remote signer via client-initiated QR (`nostrconnect://`). */
-export async function connectQrSigner(
-  options: QrConnectOptions,
-): Promise<{
+export async function connectQrSigner(options: QrConnectOptions): Promise<{
   signer: ActiveNostrSigner;
   pubkey: string;
   npub: string;

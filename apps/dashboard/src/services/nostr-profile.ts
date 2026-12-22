@@ -6,6 +6,8 @@ import { SimplePool } from "nostr-tools";
 
 /** Fallback relays queried for `kind:0` profile metadata when none are configured. */
 export const DEFAULT_PROFILE_RELAYS = [
+  "wss://relay.bitos.space",
+  "wss://nostr-01.yakihonne.com",
   "wss://relay.damus.io",
   "wss://nos.lol",
   "wss://relay.primal.net",
