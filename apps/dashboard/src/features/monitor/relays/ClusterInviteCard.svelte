@@ -61,7 +61,7 @@
 
 <Card
   title="Cluster / Pool invite"
-  description="Join a pool with a cluster npub or invite ticket. Scopes the Task Board and Fleet Monitor to that pool; Marketplace discovery stays global."
+  description="Scope Task Board & Fleet Monitor to a specific pool via npub or invite JSON."
   icon={Users}
   class="min-w-0"
 >
@@ -99,8 +99,8 @@
     </label>
     <textarea
       id="cluster-invite-input"
-      class="input h-auto min-h-[84px] resize-y py-2 font-mono text-[11.5px] leading-relaxed"
-      rows="3"
+      class="input h-auto min-h-[72px] resize-y py-2 font-mono text-[11.5px] leading-relaxed"
+      rows="2"
       placeholder={'npub1…  or  {"cluster_npub":"npub1…","label":"Local Pool","relays":["wss://relay.example.com"]}'}
       spellcheck="false"
       autocomplete="off"
@@ -116,10 +116,8 @@
       </p>
     {/if}
     <div class="flex flex-wrap items-center justify-between gap-2">
-      <p class="text-[11px] leading-relaxed text-muted-2">
-        Ticket fields: <code class="font-mono text-toned">cluster_npub</code> (required),
-        <code class="font-mono text-toned">label</code>, <code class="font-mono text-toned">relays[]</code>. Plain
-        <code class="font-mono text-toned">npub1…</code> is also accepted.
+      <p class="text-[11px] text-muted-2">
+        Accepts <code class="font-mono text-toned">npub1…</code> or JSON with <code class="font-mono text-toned">cluster_npub</code>.
       </p>
       <Button
         type="submit"

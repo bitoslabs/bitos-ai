@@ -6,18 +6,23 @@
   import EmptyState from "$components/EmptyState.svelte";
   import PageHeader from "$components/PageHeader.svelte";
   import StatusDot from "$components/StatusDot.svelte";
-  import Toggle from "$components/Toggle.svelte";
   import { cn, copyText, formatNumber, shortKey } from "$lib/utils";
   import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
   import ClusterInviteCard from "./ClusterInviteCard.svelte";
-  import RelayRow from "./RelayRow.svelte";
   import QuickIdentityCard from "./QuickIdentityCard.svelte";
-  import { validateRelayInput } from "./relays-helpers";
+  import RelayRow from "./RelayRow.svelte";
+  import {
+    type RelayFilter,
+    relayMatchesFilter,
+    validateRelayInput,
+  } from "./relays-helpers";
 
   let relayInput = $state("");
   let addError = $state<string | null>(null);
   let probing = $state(false);
+  let probingUrls = $state<Record<string, boolean>>({});
+  let activeFilter = $state<RelayFilter>("all");
   let copiedUrl = $state<string | null>(null);
   let now = $state(Date.now());
   let copyTimer: ReturnType<typeof setTimeout> | null = null;
@@ -38,6 +43,30 @@
   const clusterScopeLabel = $derived(
     relays.clusterLabel ?? (relays.clusterNpub ? shortKey(relays.clusterNpub, 10) : "Global"),
   );
+  const filterCounts = $derived.by(() => {
+    let enabled = 0;
+    let connected = 0;
+    let issues = 0;
+    for (const cfg of relays.configs) {
+      const st = relays.statusFor(cfg.url);
+      if (cfg.enabled) enabled += 1;
+      if (cfg.enabled && st.state === "connected") connected += 1;
+      if (relayMatchesFilter(cfg, st, "issues")) issues += 1;
+    }
+    return { all: relays.configs.length, enabled, connected, issues };
+  });
+  const filteredConfigs = $derived(
+    relays.configs.filter((cfg) => relayMatchesFilter(cfg, relays.statusFor(cfg.url), activeFilter)),
+  );
+  const fleetBadgeTone = $derived(
+    relays.connectedCount > 0 ? "ok" : relays.enabledUrls.length > 0 ? "warn" : "muted",
+  );
+  const filterOptions: Array<{ id: RelayFilter; label: string }> = [
+    { id: "all", label: "All" },
+    { id: "enabled", label: "Enabled" },
+    { id: "connected", label: "Connected" },
+    { id: "issues", label: "Issues" },
+  ];
 
   function addRelay(): void {
     const url = relayInput.trim();
@@ -73,6 +102,18 @@
 
   function toggleRelay(url: string, enabled: boolean): void {
     relays.toggleRelay(url, enabled);
+  }
+
+  async function probeSingle(url: string): Promise<void> {
+    if (probingUrls[url]) return;
+    probingUrls = { ...probingUrls, [url]: true };
+    try {
+      await relays.probeOne(url);
+    } finally {
+      const next = { ...probingUrls };
+      delete next[url];
+      probingUrls = next;
+    }
   }
 
   async function probeAll(): Promise<void> {
@@ -126,133 +167,134 @@
       ui.toast("Periodic probing paused", { tone: "info", dedupeKey: "monitor-toggle" });
     }
   }
-
 </script>
 
-<div class="space-y-5 sm:space-y-6">
+<div class="space-y-4 sm:space-y-5">
   <PageHeader
     eyebrow="Monitor · Relay Network"
-  title="Join Relay Manager"
-  description="Add public or LAN Nostr relays, monitor live RTT and errors, apply Web-of-Trust filtering, and join cluster pools so discovery stays healthy."
-  icon={Radio}
->
-  {#snippet actions()}
-    <Button
-      variant="outline"
-      size="sm"
-      icon={RefreshCw}
-      loading={probing}
-      onclick={() => void probeAll()}
-      title="Probe all enabled relays now"
-    >
-      Probe all relays
-    </Button>
-  {/snippet}
-</PageHeader>
+    title="Relay Manager"
+    description="Manage public and LAN Nostr relays, monitor live RTT latency, and filter discovery."
+    icon={Radio}
+  >
+    {#snippet actions()}
+      <Button
+        variant="outline"
+        size="sm"
+        icon={RefreshCw}
+        loading={probing}
+        onclick={() => void probeAll()}
+        title="Probe all enabled relays now"
+      >
+        Probe all
+      </Button>
+    {/snippet}
+  </PageHeader>
 
-<div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
-  <!-- Connected relays -->
-  <div class="app-card p-4">
-    <div class="flex items-center justify-between gap-2">
-      <div class="flex items-center gap-2.5">
+  <!-- Compact KPI summary strip -->
+  <div class="grid gap-3 sm:grid-cols-2 xl:grid-cols-4">
+    <div class="app-card flex items-center justify-between gap-3 px-4 py-3">
+      <div class="flex min-w-0 items-center gap-3">
         <span class="icon-box size-8 shrink-0 border-transparent bg-accent-soft text-accent">
           <Radio class="size-4" />
         </span>
-        <span class="dash-eyebrow">Connected relays</span>
+        <div class="min-w-0">
+          <div class="dash-eyebrow">Connected</div>
+          <div class="font-display text-lg font-bold leading-tight tracking-[-0.02em] tabular text-fg">
+            {relays.connectedCount}<span class="text-xs font-medium text-muted">/{relays.enabledUrls.length}</span>
+          </div>
+        </div>
       </div>
       <StatusDot state={relays.connectedCount > 0 ? "connected" : "offline"} pulse={relays.connectedCount > 0} />
     </div>
-    <div class="mt-3 font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] tabular text-fg">
-      {relays.connectedCount}<span class="text-sm font-medium text-muted">/{relays.enabledUrls.length}</span>
-    </div>
-    <p class="mt-1.5 text-[11px] text-muted">enabled relays currently reachable</p>
-  </div>
 
-  <!-- Periodic probes -->
-  <div class="app-card p-4">
-    <div class="flex items-center justify-between gap-2">
-      <div class="flex items-center gap-2.5">
+    <div class="app-card flex items-center justify-between gap-3 px-4 py-3">
+      <div class="flex min-w-0 items-center gap-3">
         <span class="icon-box size-8 shrink-0 border-transparent bg-surface-2 text-muted">
           <RefreshCw class="size-4" />
         </span>
-        <span class="dash-eyebrow">Periodic probes</span>
+        <div class="min-w-0">
+          <div class="dash-eyebrow">Auto-probe</div>
+          <div class="font-display text-lg font-bold leading-tight tracking-[-0.02em] text-fg">
+            {relays.monitoring ? "Every 20s" : "Paused"}
+          </div>
+        </div>
       </div>
       <StatusDot state={relays.monitoring ? "ok" : "paused"} pulse={relays.monitoring} />
     </div>
-    <div class="mt-3 font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] text-fg">
-      {relays.monitoring ? "Active" : "Paused"}
-    </div>
-    <p class="mt-1.5 text-[11px] text-muted">
-      {relays.monitoring ? "auto-probe every 20s · RTT history rolling" : "manual probe only"}
-    </p>
-  </div>
 
-  <!-- Events per minute -->
-  <div class="app-card p-4">
-    <div class="flex items-center justify-between gap-2">
-      <div class="flex items-center gap-2.5">
+    <div class="app-card flex items-center justify-between gap-3 px-4 py-3">
+      <div class="flex min-w-0 items-center gap-3">
         <span class="icon-box size-8 shrink-0 border-transparent bg-info-soft text-[var(--info)]">
           <Activity class="size-4" />
         </span>
-        <span class="dash-eyebrow">Events / min</span>
+        <div class="min-w-0">
+          <div class="dash-eyebrow">Events / min</div>
+          <div class="font-display text-lg font-bold leading-tight tracking-[-0.02em] tabular text-fg">
+            {formatNumber(totalEventsPerMin)}
+          </div>
+        </div>
       </div>
       <Badge tone="muted">live</Badge>
     </div>
-    <div class="mt-3 font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] tabular text-fg">
-      {formatNumber(totalEventsPerMin)}
-    </div>
-    <p class="mt-1.5 text-[11px] text-muted">sum across enabled relays</p>
-  </div>
 
-  <!-- Cluster scope -->
-  <div class="app-card p-4">
-    <div class="flex items-center justify-between gap-2">
-      <div class="flex items-center gap-2.5">
+    <div class="app-card flex items-center justify-between gap-3 px-4 py-3">
+      <div class="flex min-w-0 items-center gap-3">
         <span class="icon-box size-8 shrink-0 border-transparent bg-surface-2 text-muted">
           <Globe class="size-4" />
         </span>
-        <span class="dash-eyebrow">Cluster scope</span>
+        <div class="min-w-0">
+          <div class="dash-eyebrow">Cluster scope</div>
+          <div
+            class="truncate font-display text-lg font-bold leading-tight tracking-[-0.02em] text-fg"
+            title={clusterScopeLabel}
+          >
+            {clusterScopeLabel}
+          </div>
+        </div>
       </div>
       <Badge tone={relays.clusterNpub ? "accent" : "muted"}>{relays.clusterNpub ? "Scoped" : "Global"}</Badge>
     </div>
-    <div class="mt-3 truncate font-display text-xl font-bold leading-none tracking-[-0.03em] text-fg" title={clusterScopeLabel}>
-      {clusterScopeLabel}
-    </div>
-    <p class="mt-1.5 truncate text-[11px] text-muted">
-      {relays.clusterNpub ? "Task Board & Fleet filtered to pool" : "all public pools visible"}
-    </p>
   </div>
-</div>
 
-<div class="grid gap-4 lg:grid-cols-[minmax(0,1.25fr)_minmax(0,1fr)]">
+  <!-- Primary workspace: Add relay + Filters/Controls + Live Fleet Table -->
   <Card
-    title="Add relay"
-    description="Accepts wss:// public relays and LAN ws:// relays such as ws://192.168.2.8:7777."
-    icon={Plus}
+    title="Relay fleet"
+    description="Add public wss:// or LAN ws:// relays. Toggle a relay off to pause reading, writing, and probes."
+    icon={Radio}
   >
+    {#snippet actions()}
+      <span class="hidden text-[11px] text-muted-2 sm:inline">
+        {relays.readUrls.length} read · {relays.writeUrls.length} write
+      </span>
+      <Badge tone={fleetBadgeTone}>
+        {relays.connectedCount}/{relays.enabledUrls.length} connected
+      </Badge>
+    {/snippet}
+
+    <!-- Inline add relay bar -->
     <form
-      class="space-y-2.5"
+      class="mb-4 space-y-1.5"
       onsubmit={(event) => {
         event.preventDefault();
         addRelay();
       }}
     >
-      <label for="relay-url-input" class="block text-[11px] font-medium text-muted">Relay URL</label>
       <div class="flex flex-col gap-2 sm:flex-row">
         <input
           id="relay-url-input"
           class={cn("input min-w-0 flex-1 font-mono text-[12px]", addError && "!border-[var(--err-border)]")}
-          placeholder="wss://relay.example.com or ws://192.168.2.8:7777"
+          placeholder="Add relay URL — e.g. wss://relay.example.com or ws://192.168.2.8:7777"
+          aria-label="Relay URL"
           autocomplete="off"
           spellcheck="false"
           bind:value={relayInput}
           aria-invalid={addError ? "true" : "false"}
-          aria-describedby={addError ? "relay-url-error" : "relay-url-hint"}
+          aria-describedby={addError ? "relay-url-error" : undefined}
           oninput={() => {
             if (addError) addError = null;
           }}
         />
-        <Button type="submit" variant="primary" icon={Plus}>
+        <Button type="submit" variant="primary" size="sm" icon={Plus} class="shrink-0">
           Add relay
         </Button>
       </div>
@@ -261,102 +303,144 @@
           <AlertTriangle class="mt-0.5 size-3 shrink-0" />
           <span>{addError}</span>
         </p>
-      {:else}
-        <p id="relay-url-hint" class="text-[11px] leading-relaxed text-muted-2">
-          Validation rejects empty, malformed, and non-WebSocket schemes. LAN <span class="font-mono">ws://</span> relays
-          are allowed for local meshes.
-        </p>
       {/if}
     </form>
-    <div class="mt-4 flex items-start gap-2 rounded-[var(--radius-widget)] border border-line bg-[var(--info-soft)] px-3 py-2.5">
-      <Radio class="mt-0.5 size-3.5 shrink-0 text-[var(--info)]" />
-      <p class="text-[11px] leading-relaxed text-toned">
-        <span class="font-semibold text-fg">Live discovery:</span> healthy read-enabled relays connect immediately and feed
-        Marketplace discovery (kind:31990 service announcements and job events) without a page reload.
-      </p>
-    </div>
-  </Card>
 
-  <Card title="Filtering & probing" description="Applies to Nostr discovery and background relay health probes." icon={RefreshCw}>
-    <div class="space-y-4">
-      <Toggle
-        checked={relays.wotEnabled}
-        label="Web of Trust (WoT) filter"
-        description="Only show requesters whose NIP-32 reputation labels (kind:1985) average 80% or higher. Unknown pubkeys are hidden while this is on."
-        onchange={toggleWot}
-      />
-      <div class="border-t border-line"></div>
-      <Toggle
-        checked={relays.monitoring}
-        label="Periodic relay probing"
-        description="Probe all enabled relays every 20s and append RTT samples to the sparklines."
-        onchange={toggleMonitoring}
-      />
-      <div class="flex flex-wrap items-center gap-2 pt-1">
-        <span class="text-[11px] text-muted-2">
-          {relays.enabledUrls.length} enabled · {relays.readUrls.length} read · {relays.writeUrls.length} write
-        </span>
-        <span class="text-[11px] text-muted-2">·</span>
-        <span class="text-[11px] text-muted-2">Use “Probe all relays” above for an immediate check.</span>
+    <!-- Single-row toolbar: filter pills + compact inline switches -->
+    <div class="mb-3 flex flex-wrap items-center justify-between gap-2.5 border-y border-line/70 py-2.5">
+      <div class="flex flex-wrap items-center gap-1.5" role="tablist" aria-label="Filter relays">
+        {#each filterOptions as opt (opt.id)}
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeFilter === opt.id}
+            class={cn(
+              "inline-flex items-center gap-1.5 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
+              activeFilter === opt.id
+                ? "border-accent bg-accent-soft text-accent"
+                : "border-line bg-surface text-muted hover:bg-surface-2 hover:text-fg",
+            )}
+            onclick={() => (activeFilter = opt.id)}
+          >
+            <span>{opt.label}</span>
+            <span class="tabular text-[10px] opacity-75">{filterCounts[opt.id]}</span>
+          </button>
+        {/each}
+      </div>
+
+      <div class="flex flex-wrap items-center gap-3">
+        <button
+          type="button"
+          role="switch"
+          aria-checked={relays.wotEnabled}
+          class={cn(
+            "inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
+            relays.wotEnabled
+              ? "border-accent bg-accent-soft text-accent"
+              : "border-line bg-surface text-muted hover:bg-surface-2 hover:text-fg",
+          )}
+          title="Only show requesters with NIP-32 reputation >= 80%"
+          onclick={() => toggleWot(!relays.wotEnabled)}
+        >
+          <span
+            class={cn(
+              "inline-block size-1.5 rounded-full",
+              relays.wotEnabled ? "bg-accent" : "bg-muted-2",
+            )}
+          ></span>
+          <span>WoT filter</span>
+        </button>
+
+        <button
+          type="button"
+          role="switch"
+          aria-checked={relays.monitoring}
+          class={cn(
+            "inline-flex items-center gap-2 rounded-full border px-2.5 py-1 text-[11px] font-medium transition-colors",
+            relays.monitoring
+              ? "border-[var(--ok-border)] bg-[var(--ok-soft)] text-[var(--ok)]"
+              : "border-line bg-surface text-muted hover:bg-surface-2 hover:text-fg",
+          )}
+          title="Probe all enabled relays every 20 seconds"
+          onclick={() => toggleMonitoring(!relays.monitoring)}
+        >
+          <span
+            class={cn(
+              "inline-block size-1.5 rounded-full",
+              relays.monitoring ? "bg-[var(--ok)]" : "bg-muted-2",
+            )}
+          ></span>
+          <span>Auto-probe 20s</span>
+        </button>
       </div>
     </div>
-  </Card>
-</div>
 
-<Card
-  title="Relay fleet"
-  description="Live connection state, RTT latency, events/min, last error, and rolling RTT history. Toggle a relay off to stop reading from it."
-  icon={Radio}
->
-  {#snippet actions()}
-    <Badge tone={relays.connectedCount > 0 ? "ok" : "muted"}>
-      {relays.connectedCount}/{relays.enabledUrls.length} connected
-    </Badge>
-    {#if relays.wotEnabled}
-      <Badge tone="accent">WoT on</Badge>
-    {/if}
-  {/snippet}
-
-  {#if relays.configs.length === 0}
-    <EmptyState
-      title="No relays configured"
-      description="Add a public wss:// relay or a LAN relay such as ws://192.168.2.8:7777 to start discovering services and tasks."
-      icon={Radio}
-    />
-  {:else}
-    <div class="overflow-hidden rounded-[var(--radius-widget)] border border-line">
-      <div
-        class="hidden gap-3 border-b border-line bg-surface px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-muted-2 xl:grid xl:grid-cols-[minmax(0,1fr)_108px_72px_84px_104px_112px_34px] xl:items-center"
+    {#if relays.configs.length === 0}
+      <EmptyState
+        title="No relays configured"
+        description="Add a public wss:// relay or a LAN relay such as ws://192.168.2.8:7777 to start discovering services and tasks."
+        icon={Radio}
+      />
+    {:else if filteredConfigs.length === 0}
+      <EmptyState
+        title="No matching relays"
+        description="No relays match the selected filter right now."
+        icon={Radio}
       >
-        <span>Relay</span>
-        <span>State</span>
-        <span class="text-right">RTT</span>
-        <span class="text-right">Events/min</span>
-        <span>Last connected</span>
-        <span>RTT history</span>
-        <span class="sr-only">Remove</span>
+        <Button variant="outline" size="sm" onclick={() => (activeFilter = "all")}>
+          Show all relays
+        </Button>
+      </EmptyState>
+    {:else}
+      <div class="overflow-hidden rounded-[var(--radius-widget)] border border-line">
+        <div
+          class="hidden gap-3 border-b border-line bg-surface px-3 py-2 text-[10px] font-semibold uppercase tracking-wider text-muted-2 xl:grid xl:grid-cols-[minmax(0,1fr)_116px_84px_80px_102px_124px_76px] xl:items-center"
+        >
+          <span>Relay</span>
+          <span>State</span>
+          <span class="text-right">RTT</span>
+          <span class="text-right">Events/min</span>
+          <span>Last connected</span>
+          <span>RTT history</span>
+          <span class="text-right">Actions</span>
+        </div>
+
+        {#each filteredConfigs as config (config.url)}
+          <RelayRow
+            {config}
+            {now}
+            {copiedUrl}
+            probing={Boolean(probingUrls[config.url])}
+            onCopy={(url) => void copyRelayUrl(url)}
+            onProbe={(url) => void probeSingle(url)}
+            onRemove={removeRelay}
+            onToggle={toggleRelay}
+          />
+        {/each}
       </div>
+    {/if}
 
-      {#each relays.configs as config (config.url)}
-        <RelayRow
-          {config}
-          {now}
-          {copiedUrl}
-          onCopy={(url) => void copyRelayUrl(url)}
-          onRemove={removeRelay}
-          onToggle={toggleRelay}
-        />
-      {/each}
+    <div class="mt-3 flex flex-wrap items-center justify-between gap-2 text-[11px] text-muted-2">
+      <span>
+        Healthy read relays feed Marketplace discovery live.
+      </span>
+      <div class="flex flex-wrap items-center gap-3">
+        <span class="inline-flex items-center gap-1">
+          <span class="inline-block size-1.5 rounded-full bg-[var(--ok)]"></span>&lt;150 ms
+        </span>
+        <span class="inline-flex items-center gap-1">
+          <span class="inline-block size-1.5 rounded-full bg-[var(--warn)]"></span>150–400 ms
+        </span>
+        <span class="inline-flex items-center gap-1">
+          <span class="inline-block size-1.5 rounded-full bg-[var(--err)]"></span>&gt;400 ms / failed
+        </span>
+      </div>
     </div>
-    <p class="mt-3 text-[11px] leading-relaxed text-muted-2">
-      Probes open a short-lived WebSocket and request <code class="font-mono text-toned">kind:0</code> with limit 0 to
-      measure handshake RTT. Enabled read relays are also subscribed by the Task Board and Fleet views.
-    </p>
-  {/if}
-</Card>
+  </Card>
 
-<div class="grid gap-4 lg:grid-cols-2">
-  <ClusterInviteCard />
-  <QuickIdentityCard />
-</div>
+  <!-- Secondary configuration: Cluster scope + Identity -->
+  <div class="grid gap-4 lg:grid-cols-2">
+    <ClusterInviteCard />
+    <QuickIdentityCard />
+  </div>
 </div>

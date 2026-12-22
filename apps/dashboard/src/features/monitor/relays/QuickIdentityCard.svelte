@@ -88,25 +88,25 @@
 </script>
 
 <Card
-  title="Quick identity & auth"
-  description="Connect a signer or watch a public key for this network session. Secrets are never displayed, logged, or persisted."
+  title="Identity & auth"
+  description="Optional NIP-07 signer or read-only watch key. Private keys stay in your extension."
   icon={ShieldCheck}
   class="min-w-0"
 >
-  <div class="mb-4 rounded-[var(--radius-widget)] border border-line bg-surface p-3">
+  <div class="mb-3 rounded-[var(--radius-widget)] border border-line bg-surface px-3 py-2.5">
     <div class="flex flex-wrap items-center gap-2">
       {#if auth.mode !== "none"}
         <StatusDot state="connected" pulse label={auth.mode === "nip07" ? "NIP-07 signer" : "Watch-only"} />
         <Badge tone="accent">{auth.permissions.role}</Badge>
         {#if auth.apiKey}
-          <Badge tone="ok">API key in session</Badge>
+          <Badge tone="ok">API key</Badge>
         {/if}
         <Button variant="outline" size="sm" icon={LogOut} onclick={disconnect} class="ml-auto">
           Disconnect
         </Button>
       {:else}
-        <StatusDot state="offline" label="No identity connected" />
-        <span class="text-[11px] text-muted">Read-only relay subscriptions still work without an identity.</span>
+        <StatusDot state="offline" label="No identity" />
+        <span class="text-[11px] text-muted-2">Read-only relay discovery works without signing in.</span>
       {/if}
     </div>
     {#if auth.npub}
@@ -199,22 +199,15 @@
     </div>
   {/if}
 
-  <div class="mt-3 flex flex-wrap items-center justify-between gap-2 rounded-[var(--radius-widget)] border border-line bg-surface px-3 py-2">
-    <div class="min-w-0">
-      <div class="text-[11px] font-medium text-toned">Node endpoint · {auth.activeEndpoint?.label ?? "—"}</div>
-      <div class="truncate font-mono text-[10.5px] text-muted-2" title={auth.activeEndpoint?.baseUrl}>
-        {auth.activeEndpoint?.baseUrl ?? "—"}
+  {#if auth.apiKey}
+    <div class="mt-3 flex items-center justify-between gap-2 rounded-[var(--radius-widget)] border border-line bg-surface px-3 py-2">
+      <div class="min-w-0">
+        <span class="text-[11px] font-medium text-toned">{auth.activeEndpoint?.label ?? "Node"}</span>
+        <span class="ml-2 font-mono text-[10.5px] text-muted-2">{auth.activeEndpoint?.baseUrl ?? "—"}</span>
       </div>
+      <Button variant="ghost" size="sm" icon={LogOut} onclick={clearKey} title="Clear API key from this session">
+        Clear API key
+      </Button>
     </div>
-    {#if auth.apiKey}
-      <div class="flex items-center gap-1.5">
-        <Badge tone="ok">API key in session</Badge>
-        <Button variant="ghost" size="sm" icon={LogOut} onclick={clearKey} title="Clear API key from this session">
-          Clear key
-        </Button>
-      </div>
-    {:else}
-      <span class="text-[10.5px] text-muted-2">No API key · manage in Identity dialog</span>
-    {/if}
-  </div>
+  {/if}
 </Card>

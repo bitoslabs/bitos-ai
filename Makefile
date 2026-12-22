@@ -107,6 +107,16 @@ REVIEW_INPUT ?= $(REVIEW_WORK_DIR)/review.csv
 REVIEW_MERGED_DIR ?= $(REVIEW_WORK_DIR)/merged
 REVIEW_ARGS ?=
 
+# Dataset release archive/publish options (`scripts/seed_dataset_release.py`)
+DATASET_RELEASE_DIR ?= $(DATA_DIR)/seed_dataset_release
+DATASET_RELEASE_ID ?= bitoslabs/bitos-seed-dataset
+DATASET_RELEASE_ARGS ?=
+
+# SFT/LoRA recipe sweep options (`scripts/seed_sft_experiment.py`)
+SFT_EXPERIMENT_BASE_MODEL ?= $(MODEL)
+SFT_EXPERIMENT_WORK_DIR ?= $(DATA_DIR)/seed_experiments
+SFT_EXPERIMENT_ARGS ?=
+
 # Server / network options
 BIND ?= 127.0.0.1:8080
 ENDPOINT ?= http://$(BIND)
@@ -127,6 +137,8 @@ ARGS ?=
 	seed-audit-selftest seed-audit \
 	seed-review-selftest seed-review-export seed-review-import \
 	seed-thla-selftest seed-thla seed-thla-publish \
+	seed-dataset-release-selftest seed-dataset-release seed-dataset-release-publish \
+	seed-sft-experiment-selftest seed-sft-experiment \
 	bench-m1 eval chat chat-demo chat-model hello hello-lao serve serve-demo chat-remote quantize \
 	blossom nostr-dvm hub lora worker agent marketplace p2p cli clean \
 	clean-artifacts check-corpus external-info build-ext run
@@ -188,6 +200,11 @@ help:
 	@echo "  make seed-thla         Curate Thai/Lao splits, SFT, gate, manifest bitos-seed-thla"
 	@echo "  make seed-thla-publish Publish the THLA manifest (THLA_ARGS=--relays ... --blossom ...)"
 	@echo "  make seed-thla-selftest Validate THLA specialization pipeline offline"
+	@echo "  make seed-dataset-release  Build deterministic dataset archive + release manifest"
+	@echo "  make seed-dataset-release-publish Publish dataset release (DATASET_RELEASE_ARGS=...)"
+	@echo "  make seed-dataset-release-selftest Validate dataset release pipeline offline"
+	@echo "  make seed-sft-experiment  Sweep SFT/LoRA recipes against the held-out gate"
+	@echo "  make seed-sft-experiment-selftest Validate SFT experiment harness offline"
 	@echo "  make e2e-local         pipeline + non-interactive chat smoke"
 	@echo "  make eval              Evaluate $(MODEL)"
 	@echo "  make quantize          Quantize $(MODEL) -> $(QUANTIZED)"
@@ -506,6 +523,34 @@ seed-thla-publish:
 		--binary "$(abspath $(BIN))" \
 		--manifest "$(THLA_WORK_DIR)/manifest.json" \
 		$(THLA_ARGS)
+
+seed-dataset-release-selftest:
+	python3 scripts/seed_dataset_release.py --self-test
+
+seed-dataset-release:
+	python3 scripts/seed_dataset_release.py build \
+		--dataset "$(SEED_DATASET_DIR)" \
+		--output-dir "$(DATASET_RELEASE_DIR)" \
+		--id "$(DATASET_RELEASE_ID)" \
+		--binary "$(abspath $(BIN))" \
+		$(DATASET_RELEASE_ARGS)
+
+seed-dataset-release-publish:
+	python3 scripts/seed_dataset_release.py publish \
+		--manifest "$(DATASET_RELEASE_DIR)/release-manifest.json" \
+		--binary "$(abspath $(BIN))" \
+		$(DATASET_RELEASE_ARGS)
+
+seed-sft-experiment-selftest:
+	python3 scripts/seed_sft_experiment.py --self-test
+
+seed-sft-experiment: $(BUILD_TARGET)
+	python3 scripts/seed_sft_experiment.py run \
+		--binary "$(abspath $(BIN))" \
+		--base-model "$(SFT_EXPERIMENT_BASE_MODEL)" \
+		--tokenizer "$(TOKENIZER_LAO)" \
+		--work-dir "$(SFT_EXPERIMENT_WORK_DIR)" \
+		$(SFT_EXPERIMENT_ARGS)
 
 e2e: info test-e2e
 	@printf '/help\n/model\n/exit\n' | $(BIN) chat --mode local

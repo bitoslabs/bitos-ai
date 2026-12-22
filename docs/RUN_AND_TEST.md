@@ -134,6 +134,11 @@ Run `make help` to print all targets.
 | `make seed-review-export` | Export editable human-review CSV/JSONL queue with audit flags |
 | `make seed-review-import` | Import review decisions/edits into reviewed split copies |
 | `make seed-review-selftest` | Offline review kit self-test |
+| `make seed-dataset-release` | Build deterministic dataset archive + release manifest |
+| `make seed-dataset-release-publish` | Verify and publish dataset release via Blossom/Nostr |
+| `make seed-dataset-release-selftest` | Offline dataset release pipeline self-test |
+| `make seed-sft-experiment` | Sweep SFT/LoRA recipes against held-out gate and save best checkpoint |
+| `make seed-sft-experiment-selftest` | Offline SFT experiment harness self-test |
 | `make chat` / `make chat-demo` | Interactive local chat with built-in demo model |
 | `make chat-model` | Interactive local chat with `MODEL` + tokenizer |
 | `make serve` | Start HTTP API server with `MODEL` |
@@ -414,6 +419,60 @@ Current Seed package audit: **PASS** (0 errors, 4 warnings: garden share 14.8%
 vs 20%, eval missing business/general_instruct/thai_lao, 177 records pending
 human review, 1 near-duplicate training pair). `--fail-on-warnings` enables a
 strict CI gate.
+
+### SFT/LoRA recipe sweep
+
+`scripts/seed_sft_experiment.py` evaluates deterministic candidate recipes
+(`name:mode:steps:lr:warmup[:rank:alpha:dropout]`) from a checkpoint, ranks them
+by the held-out gate, and saves the best checkpoint:
+
+```bash
+python3 scripts/seed_sft_experiment.py --self-test
+python3 scripts/seed_sft_experiment.py run \
+  --base-model data/seed.safetensors \
+  --work-dir data/seed_experiments --gate-min-records 12
+
+# Custom candidates (repeatable --recipe)
+python3 scripts/seed_sft_experiment.py run \
+  --recipe full_10:full:10:5e-5:3 \
+  --recipe lora_40:lora:40:5e-5:8:8:16:0 \
+  --work-dir data/seed_experiments --gate-min-records 12
+
+make seed-sft-experiment-selftest
+make seed-sft-experiment SFT_EXPERIMENT_ARGS="--gate-min-records 12"
+```
+
+Latest sweep against `data/seed.safetensors` (baseline NLL `9.3786`, ppl
+`11,832.87`): best `lora_20_lr1e-4` at NLL `9.3104`, ppl `11,052.74`, saved at
+`data/seed_experiments/best.safetensors`.
+
+### Dataset release archive & Hub manifest
+
+`scripts/seed_dataset_release.py` creates a byte-deterministic dataset archive
+and provenance manifest with a `hub publish --kind dataset` plan for
+`bitoslabs/bitos-seed-dataset@0.1.0`. Publication is blocked while audit
+warnings remain unless explicitly overridden:
+
+```bash
+python3 scripts/seed_dataset_release.py --self-test
+
+python3 scripts/seed_dataset_release.py build \
+  --dataset data/bitos_seed/v0.1 --output-dir data/seed_dataset_release
+
+python3 scripts/seed_dataset_release.py publish \
+  --manifest data/seed_dataset_release/release-manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-dataset-release-selftest
+make seed-dataset-release
+make seed-dataset-release-publish DATASET_RELEASE_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+`build` records archive/file SHA-256s, the dataset manifest hash, audit summary,
+and deterministic archive contents (fixed mtime/uid/gid). `publish` verifies
+archive hash, byte size, tar member hashes, and dataset manifest hash before
+executing; `--nsec` is passed only via `BITOS_AI_NOSTR_NSEC` and never logged.
 
 ### Human / native-speaker review kit
 

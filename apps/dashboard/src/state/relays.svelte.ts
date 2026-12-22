@@ -51,7 +51,7 @@ class RelaysStore {
   }
 
   get connectedCount(): number {
-    return Object.values(this.statuses).filter((s) => s.state === "connected").length;
+    return this.enabledUrls.filter((url) => this.statuses[url]?.state === "connected").length;
   }
 
   get readUrls(): string[] {
@@ -117,7 +117,18 @@ class RelaysStore {
   toggleRelay(url: string, enabled: boolean): void {
     this.configs = this.configs.map((c) => (c.url === url ? { ...c, enabled } : c));
     this.persist();
-    if (enabled) void this.probeOne(url);
+    if (enabled) {
+      void this.probeOne(url);
+    } else {
+      this.poolConnected.delete(url);
+      const prev = this.statuses[url];
+      if (prev && (prev.state === "connected" || prev.state === "connecting")) {
+        this.statuses = {
+          ...this.statuses,
+          [url]: { ...prev, state: "disconnected" },
+        };
+      }
+    }
   }
 
   setWot(enabled: boolean): void {
@@ -204,8 +215,9 @@ class RelaysStore {
   /** Reconcile pool connection state for relays the pool has opened. */
   syncPoolStatus(status: Map<string, boolean>): void {
     for (const [url, connected] of status) {
-      if (!this.configs.some((c) => c.url === url)) continue;
-      if (connected) this.markConnected(url);
+      const cfg = this.configs.find((c) => c.url === url);
+      if (!cfg) continue;
+      if (connected && cfg.enabled) this.markConnected(url);
       else if (this.poolConnected.has(url)) this.markDisconnected(url);
     }
   }

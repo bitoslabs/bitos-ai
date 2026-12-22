@@ -28,7 +28,7 @@
 <header
   class={cn(
     "bd-glass-header relative sticky top-0 z-30 grid h-16 w-full shrink-0 items-center gap-3 px-4 sm:px-6",
-    "grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1fr)_minmax(13rem,21rem)_minmax(0,1fr)]",
+    "grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]",
     scrolled && "is-scrolled",
   )}
 >
@@ -55,18 +55,18 @@
   </div>
 
   <!-- Center: single glass command search pill -->
-  <div class="hidden justify-center md:flex">
+  <div class="hidden min-w-0 justify-center md:flex">
     <button
       type="button"
-      class="bd-search-pill flex h-9 w-full max-w-sm cursor-pointer items-center gap-2.5 rounded-[var(--radius-control)] px-3 text-[12.5px] text-muted transition active:scale-[0.99] hover:text-fg focus-visible:border-accent focus-visible:outline-none"
+      class="bd-search-pill flex h-9 w-auto max-w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-control)] px-3 text-[12.5px] whitespace-nowrap text-muted transition active:scale-[0.99] hover:text-fg focus-visible:border-accent focus-visible:outline-none"
       aria-label="Open command palette"
       title="Command palette (⌘K)"
       onclick={() => ui.setCommandOpen(true)}
     >
       <Search class="size-4 shrink-0 text-muted-2" />
-      <span class="truncate">Search views and commands…</span>
+      <span class="min-w-0 truncate">Search views and commands…</span>
       <kbd
-        class="ml-auto rounded-md border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-2"
+        class="ml-1 shrink-0 rounded-md border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-2"
       >
         {shortcut}
       </kbd>

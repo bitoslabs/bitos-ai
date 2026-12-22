@@ -1,34 +1,43 @@
 <script lang="ts">
-  import { AlertTriangle, Check, Copy, Trash2 } from "@lucide/svelte";
+  import { AlertTriangle, Check, Copy, RefreshCw, Trash2 } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import StatusDot from "$components/StatusDot.svelte";
-  import TimeSeriesChart from "$components/TimeSeriesChart.svelte";
   import type { RelayConfig } from "$lib/types";
   import { cn, formatAgo, formatNumber } from "$lib/utils";
   import { relays } from "$state/relays.svelte";
-  import { relayKindLabel, relaySparkline, relayStateMeta } from "./relays-helpers";
+  import RelaySparkline from "./RelaySparkline.svelte";
+  import { relayKindLabel, relayRttTone, relayStateMeta } from "./relays-helpers";
 
   let {
     config,
     now,
     copiedUrl,
+    probing = false,
     onCopy,
+    onProbe,
     onRemove,
     onToggle,
   }: {
     config: RelayConfig;
     now: number;
     copiedUrl: string | null;
+    probing?: boolean;
     onCopy: (url: string) => void;
+    onProbe: (url: string) => void;
     onRemove: (url: string) => void;
     onToggle: (url: string, enabled: boolean) => void;
   } = $props();
 
   const status = $derived(relays.statusFor(config.url));
-  const meta = $derived(relayStateMeta(status.state));
+  const meta = $derived(
+    config.enabled
+      ? relayStateMeta(status.state)
+      : { label: "Disabled", dot: "offline" as const, tone: "muted" as const },
+  );
   const kind = $derived(relayKindLabel(config.url));
-  const spark = $derived(relaySparkline(status.history));
+  const isStaleRtt = $derived(!config.enabled || status.state === "error");
+  const rttTone = $derived(status.rttMs !== null ? relayRttTone(status.rttMs) : null);
   const configLabel = $derived.by(() => {
     const flags: string[] = [];
     if (config.read) flags.push("read");
@@ -37,8 +46,13 @@
   });
 </script>
 
-<div class="border-b border-line/60 px-3 py-3 transition-colors last:border-0 hover:bg-surface-2/60">
-  <div class="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_108px_72px_84px_104px_112px_34px] xl:items-center">
+<div
+  class={cn(
+    "border-b border-line/60 px-3 py-3 transition-colors last:border-0 hover:bg-surface-2/60",
+    !config.enabled && "bg-surface/35 opacity-80 hover:opacity-100",
+  )}
+>
+  <div class="grid grid-cols-1 gap-3 xl:grid-cols-[minmax(0,1fr)_116px_84px_80px_102px_124px_76px] xl:items-center">
     <div class="flex min-w-0 items-start gap-2.5">
       <button
         type="button"
@@ -82,46 +96,60 @@
             {/if}
           </button>
         </div>
-        {#if status.lastError}
+        {#if !config.enabled}
+          <p class="mt-1 text-[11px] text-muted-2">Disabled — not used for reads, writes, or probes.</p>
+        {:else if status.lastError}
           <p class="mt-1 flex items-start gap-1 text-[11px] leading-relaxed text-[var(--err)]" title={status.lastError}>
             <AlertTriangle class="mt-0.5 size-3 shrink-0" />
             <span class="line-clamp-2 break-all">{status.lastError}</span>
           </p>
-        {:else if !config.enabled}
-          <p class="mt-1 text-[11px] text-muted-2">Disabled — not used for reads, writes, or probes.</p>
         {/if}
       </div>
     </div>
 
     <div class="flex items-center justify-between gap-2 xl:justify-start">
       <span class="text-[10px] uppercase tracking-wider text-muted-2 xl:hidden">State</span>
-      <StatusDot state={meta.dot} pulse={status.state === "connected" || status.state === "connecting"} label={meta.label} />
+      <StatusDot
+        state={meta.dot}
+        pulse={config.enabled && (status.state === "connected" || status.state === "connecting")}
+        label={meta.label}
+      />
     </div>
 
     <div class="flex items-center justify-between gap-2 xl:block xl:text-right">
       <span class="text-[10px] uppercase tracking-wider text-muted-2 xl:hidden">RTT</span>
       {#if status.rttMs !== null}
-        <span
-          class={cn(
-            "tabular inline-flex items-center justify-end gap-1.5 text-xs font-medium",
-            status.rttMs < 150
-              ? "text-[var(--ok)]"
-              : status.rttMs < 400
-                ? "text-[var(--warn)]"
-                : "text-[var(--err)]",
-          )}
-        >
-          {status.rttMs} ms
-        </span>
+        <div class="inline-flex items-baseline justify-end gap-1 xl:flex">
+          <span
+            class={cn(
+              "tabular text-xs font-medium",
+              isStaleRtt
+                ? "text-muted"
+                : rttTone === "ok"
+                  ? "text-[var(--ok)]"
+                  : rttTone === "warn"
+                    ? "text-[var(--warn)]"
+                    : "text-[var(--err)]",
+            )}
+            title={isStaleRtt ? "Last recorded RTT before disconnect/error" : "Latest probe RTT"}
+          >
+            {status.rttMs} ms
+          </span>
+          {#if isStaleRtt}
+            <span class="text-[9.5px] text-muted-2">last</span>
+          {/if}
+        </div>
         <div class="mt-1 hidden h-1 w-full overflow-hidden rounded-full bg-surface-2 xl:block" aria-hidden="true">
           <div
             class={cn(
               "h-full rounded-full transition-all",
-              status.rttMs < 150
-                ? "bg-[var(--ok)]"
-                : status.rttMs < 400
-                  ? "bg-[var(--warn)]"
-                  : "bg-[var(--err)]",
+              isStaleRtt
+                ? "bg-muted-2/60"
+                : rttTone === "ok"
+                  ? "bg-[var(--ok)]"
+                  : rttTone === "warn"
+                    ? "bg-[var(--warn)]"
+                    : "bg-[var(--err)]",
             )}
             style:width={`${Math.min(100, Math.max(8, (status.rttMs / 600) * 100))}%`}
           ></div>
@@ -148,19 +176,23 @@
 
     <div class="flex items-center gap-2 xl:block">
       <span class="shrink-0 text-[10px] uppercase tracking-wider text-muted-2 xl:hidden">RTT history</span>
-      <div class="min-w-0 flex-1 xl:w-[112px]">
-        <TimeSeriesChart
-          labels={spark.labels}
-          series={spark.series}
-          height={44}
-          showLegend={false}
-          min={0}
-          emptyLabel="No samples"
-        />
+      <div class="min-w-0 flex-1 xl:w-[124px]">
+        <RelaySparkline history={status.history} disabled={!config.enabled} />
       </div>
     </div>
 
-    <div class="flex items-center justify-end">
+    <div class="flex items-center justify-end gap-1">
+      <Button
+        variant="ghost"
+        size="sm"
+        class="btn-icon"
+        icon={RefreshCw}
+        loading={probing}
+        disabled={!config.enabled}
+        ariaLabel={`Probe relay ${config.url}`}
+        title={config.enabled ? "Probe this relay now" : "Enable relay to probe"}
+        onclick={() => onProbe(config.url)}
+      />
       <Button
         variant="ghost"
         size="sm"

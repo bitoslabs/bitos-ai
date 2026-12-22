@@ -242,6 +242,20 @@ describe("RelaysStore live pool integration", () => {
     expect(relays.statusFor("wss://relay.damus.io").state).toBe("disconnected");
   });
 
+  it("counts only enabled configured relays in connectedCount", async () => {
+    const relays = await freshRelays();
+    const url = "wss://relay.damus.io";
+    relays.markConnected(url);
+    expect(relays.connectedCount).toBe(1);
+
+    relays.toggleRelay(url, false);
+    expect(relays.connectedCount).toBe(0);
+    expect(relays.statusFor(url).state).toBe("disconnected");
+
+    relays.markConnected("wss://not-configured.example");
+    expect(relays.connectedCount).toBe(0);
+  });
+
   it("clears event counters when a relay is removed", async () => {
     const relays = await freshRelays();
     const url = "wss://relay.damus.io";

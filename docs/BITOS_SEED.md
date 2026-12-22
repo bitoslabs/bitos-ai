@@ -244,6 +244,37 @@ make seed-review-import
   --output data/seed.safetensors
 ```
 
+### SFT/LoRA recipe sweep
+
+`scripts/seed_sft_experiment.py` runs deterministic SFT/LoRA candidate recipes
+from a checkpoint over the cleaned SFT split, gates each candidate on
+`evaluation/seed_eval.jsonl`, ranks by mean NLL/perplexity, and saves the best
+checkpoint (`<work-dir>/best.safetensors`). Recipes use
+`name:mode:steps:lr:warmup[:rank:alpha:dropout]` (mode `full` or `lora`):
+
+```bash
+python3 scripts/seed_sft_experiment.py --self-test
+python3 scripts/seed_sft_experiment.py run \
+  --base-model data/seed.safetensors \
+  --work-dir data/seed_experiments --gate-min-records 12
+
+make seed-sft-experiment-selftest
+make seed-sft-experiment SFT_EXPERIMENT_ARGS="--gate-min-records 12"
+```
+
+**Latest sweep (3 default LoRA candidates, 12 held-out records):**
+
+| Candidate | Steps | LR | Mean NLL | Perplexity | Gate |
+| :--- | ---: | ---: | ---: | ---: | :--- |
+| baseline `seed` | — | — | 9.3786 | 11,832.87 | pass |
+| `lora_20_lr5e-5` | 20 | 5e-5 | 9.3457 | 11,449.68 | pass |
+| `lora_20_lr1e-4` | 20 | 1e-4 | **9.3104** | **11,052.74** | pass |
+| `lora_40_lr5e-5` | 40 | 5e-5 | 9.3140 | 11,092.21 | pass |
+
+The best candidate is saved to `data/seed_experiments/best.safetensors` and is
+not promoted over the canonical `data/seed.safetensors` automatically; use
+`--promote-to <path>` or build its manifest with `scripts/seed_checkpoint.py`.
+
 ### Instruct SFT pipeline (`bitos-seed-instruct`)
 
 `scripts/seed_instruct_pipeline.py` runs the same two-stage recipe (base SFT →
@@ -421,6 +452,38 @@ gate. Seed Nano results (12 records / 580 reference tokens; dense baseline NLL
 | `q4_0` | 7,280,272 | 7.1× | 9.3935 | 12,009.53 |
 | `q4_k` | 7,280,272 | 7.1× | 9.3845 | 11,902.40 |
 
+### Dataset release archive & Hub manifest
+
+`scripts/seed_dataset_release.py` builds a deterministic `.tar.gz` of the
+canonical dataset package (22 files, fixed mtime/uid/gid), runs the data audit,
+and writes a `bitos-ai.seed-dataset-release-manifest.v1` manifest with per-file
+checksums and a `hub publish --kind dataset` plan for
+`bitoslabs/bitos-seed-dataset@0.1.0`:
+
+```bash
+python3 scripts/seed_dataset_release.py build \
+  --dataset data/bitos_seed/v0.1 --output-dir data/seed_dataset_release
+
+# Preview the publish command; actual publish is blocked while audit warnings
+# remain (currently 4: review coverage/balance/eval-domain warnings) unless
+# --allow-audit-warnings is explicitly passed for a non-production experiment.
+python3 scripts/seed_dataset_release.py publish \
+  --manifest data/seed_dataset_release/release-manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+make seed-dataset-release-selftest
+make seed-dataset-release
+make seed-dataset-release-publish DATASET_RELEASE_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+- Archive rebuilds are byte-identical; extraction verifies every member
+  SHA-256 against the release manifest.
+- `publish` re-verifies archive bytes/hash/contents and the dataset manifest
+  hash before invoking `hub publish`; the publisher `nsec` stays in
+  `BITOS_AI_NOSTR_NSEC` and is never printed or recorded.
+- Dataset release publication remains pending human review (see review kit
+  above); `--allow-audit-warnings` is only for non-production experiments.
+
 ---
 
 ## 7. Next Steps
@@ -432,6 +495,7 @@ gate. Seed Nano results (12 records / 580 reference tokens; dense baseline NLL
 3. Scale domain pretraining with real corpora (`data/corpus/topics/`) before
    SFT, and gate every checkpoint with `bitos-ai eval --gate` on
    `evaluation/seed_eval.jsonl`.
-4. Run `scripts/seed_checkpoint.py manifest` / `publish` for published
-   checkpoints and dataset provenance manifests over Blossom/Hub (hosted relay
-   and Blossom publication still pending actual reviewed releases).
+4. Run `scripts/seed_checkpoint.py manifest` / `publish` and
+   `scripts/seed_dataset_release.py` for published checkpoints and the dataset
+   release archive over Blossom/Hub (hosted relay and Blossom publication still
+   pending actual reviewed releases).

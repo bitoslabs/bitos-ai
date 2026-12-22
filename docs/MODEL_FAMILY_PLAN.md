@@ -210,7 +210,10 @@ weights inside relay events — ADR-004).
       (canonical system prompt + canonical domain metadata normalized; 24 eval
       Q/A lines excluded from pretrain; `scripts/seed_data_audit.py` audit PASS
       with 0 errors / 4 review warnings; seed baseline improved to NLL 9.3786 /
-      ppl 11,832.87; more reviewed SFT data still needed)
+      ppl 11,832.87; `scripts/seed_sft_experiment.py` sweep found
+      `lora_20_lr1e-4` candidate at NLL 9.3104 / ppl 11,052.74 saved under
+      `data/seed_experiments/best.safetensors`; more reviewed SFT data still
+      needed and candidate promotion pending)
 - [/] Human review + native-speaker pass on synthetic seed data
       (`scripts/seed_review_kit.py` + `make seed-review-*` export/import workflow
       ready; 177-record review queue exported under `data/seed_review/` with
@@ -259,7 +262,10 @@ weights inside relay events — ADR-004).
       (`scripts/seed_checkpoint.py` verifies weights/tokenizer/dataset hashes +
       held-out gate, writes `bitos-ai.seed-checkpoint-manifest.v1` with
       canonical/global IDs and a Hub publish plan, and refuses failed gates;
-      actual Blossom/Nostr publication pending reviewed releases)
+      `scripts/seed_dataset_release.py` + `make seed-dataset-release*` builds a
+      deterministic dataset `.tar.gz` + release manifest and blocks unreviewed
+      audit-warning releases unless overridden; actual Blossom/Nostr
+      publication pending reviewed releases)
 - [/] `bitos-seed-thla` Thai+Lao specialization
       (`scripts/seed_thla_pipeline.py` + `make seed-thla*` curates Thai/Lao SFT
       (112 records) and held-out (6 records) splits, runs SFT + held-out gate,
