@@ -365,14 +365,15 @@ impl QuantizedTransformer {
         quant_matmul(&layer.o_proj, &context)
     }
 
-    /// Cached forward pass returning logits `[batch_size, seq_len, vocab_size]`.
-    fn forward_cached(
+    /// Cached forward pass returning final normalized hidden states
+    /// `[batch_size, seq_len, d_model]`.
+    fn forward_hidden_cached(
         &self,
         token_ids: &[usize],
         batch_size: usize,
         seq_len: usize,
         cache: &mut ModelKvCache,
-    ) -> InferResult<Tensor> {
+    ) -> InferResult<Var> {
         let pos_offset = self.validate_forward_inputs(token_ids, batch_size, seq_len, cache)?;
         let embedding = embedding_rows(
             &self.embed_tokens,
@@ -409,7 +410,18 @@ impl QuantizedTransformer {
             h = h.add(&ffn_out)?;
         }
 
-        let normed = rms_norm(&h, &self.final_norm, self.config.rms_norm_eps)?;
+        rms_norm(&h, &self.final_norm, self.config.rms_norm_eps)
+    }
+
+    /// Cached forward pass returning logits `[batch_size, seq_len, vocab_size]`.
+    fn forward_cached(
+        &self,
+        token_ids: &[usize],
+        batch_size: usize,
+        seq_len: usize,
+        cache: &mut ModelKvCache,
+    ) -> InferResult<Tensor> {
+        let normed = self.forward_hidden_cached(token_ids, batch_size, seq_len, cache)?;
         let logits = if let Some(head) = &self.lm_head {
             quant_matmul(head, &normed)?
         } else {
@@ -432,6 +444,17 @@ impl InferenceModel for QuantizedTransformer {
         cache: &mut ModelKvCache,
     ) -> InferResult<Tensor> {
         self.forward_cached(token_ids, batch_size, seq_len, cache)
+    }
+
+    fn forward_hidden(
+        &self,
+        token_ids: &[usize],
+        batch_size: usize,
+        seq_len: usize,
+    ) -> InferResult<Tensor> {
+        let mut cache = self.new_kv_cache();
+        let hidden = self.forward_hidden_cached(token_ids, batch_size, seq_len, &mut cache)?;
+        Ok(hidden.data().clone())
     }
 }
 

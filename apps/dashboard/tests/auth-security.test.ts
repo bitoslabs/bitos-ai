@@ -159,8 +159,8 @@ describe("permissions and session-scoped API keys", () => {
     auth.connectWatch(TEST_NPUB);
     auth.setApiKey("local", `  ${SECRET_API_KEY}  `);
     expect(auth.apiKey).toBe(SECRET_API_KEY);
-    expect(localStorage.length).toBe(0);
     expect(dumpLocalStorage()).not.toContain(SECRET_API_KEY);
+    expect(dumpLocalStorage()).not.toContain("apiKey");
     expect(sessionStorage.getItem("bitos.session.apiKeys")).toContain(SECRET_API_KEY);
 
     auth.persistEndpoints();
@@ -270,5 +270,19 @@ describe("endpoint persistence", () => {
     fresh.auth.persistEndpoints();
     expect(dumpLocalStorage()).not.toContain("LEAKED_FROM_LOCALSTORAGE");
     expect(dumpLocalStorage()).not.toMatch(/apiKey/i);
+  });
+
+  it("persists public watch/nip07 identity across reloads and clears on disconnect", async () => {
+    auth.connectWatch(TEST_NPUB);
+    expect(localStorage.getItem("bitos.identity")).toContain(TEST_NPUB.toLowerCase());
+
+    vi.resetModules();
+    const reloaded = await import("$state/auth.svelte");
+    expect(reloaded.auth.mode).toBe("watch");
+    expect(reloaded.auth.pubkeyHex).toBe(TEST_HEX);
+    expect(reloaded.auth.npub).toBe(TEST_NPUB.toLowerCase());
+
+    reloaded.auth.disconnectIdentity();
+    expect(localStorage.getItem("bitos.identity")).toBeNull();
   });
 });

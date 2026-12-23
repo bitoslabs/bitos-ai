@@ -375,6 +375,24 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-16`)
   - Add Hub Browser for searching/verifying/pulling Blossom-backed models, datasets, and LoRA adapters.
   - Provide `deploy/docker/docker-compose.hub.yml` bundling a Nostr Relay, Blossom server, `bitos-ai serve`, and `apps/dashboard` behind a single reverse proxy for instant community/LAN hub deployment.
   - *DoD:* `docker compose -f deploy/docker/docker-compose.hub.yml up` brings up a working local marketplace hub with healthchecks passing.
+- [x] **T-15.8 [P1]** **Enhanced Nostr Auth, Profile & Backup UX** (`apps/dashboard/`):
+  - Add NIP-46 QR (`nostrconnect://`) and `bunker://`/NIP-05 remote signer login, in-memory `nsec1…` / NIP-49 `ncryptsec1…` login, client-side account creation with encrypted backup export, `kind:0` profile fetch/edit/publish, and avatar/display-name hydration in Topbar and sidebars.
+  - *DoD:* All auth modes sign events & NIP-44 payloads; `nsec` never enters `localStorage`/`sessionStorage`; unit tests pass.
+- [x] **T-15.9 [P1]** **Provider Task Claim, Result & `kind:31990` Announcement Publisher** (`apps/dashboard/`):
+  - Enable providers to claim open `kind:5000`/`5050` tasks (`kind:7000`), publish `kind:6000`/`6050` results (plaintext or NIP-44 E2EE) or failures directly from Claimable Tasks and Job Detail Drawer, and publish/update `kind:31990` service announcements from Provider Onboarding.
+  - *DoD:* Event builders and publish flows covered by unit tests; UI wired to active signer & relays with clear status feedback.
+- [x] **T-15.10 [P2]** **Relay Job Cancellation (`kind:5`)** (`apps/dashboard/`):
+  - Broadcast a signed NIP-09 `kind:5` deletion/cancellation event when a user cancels a relay-published job from the Job Detail Drawer (in addition to HTTP API cancellation).
+  - *DoD:* Cancelling a Nostr-backed job publishes `kind:5` with `["e", eventId]` and updates local job state cleanly.
+- [x] **T-15.11 [P2]** **NIP-05 Verification Check** (`apps/dashboard/`):
+  - Verify `profile.nip05` against `https://<domain>/.well-known/nostr.json?name=<local>` and display a verified badge in `ProfileCard`.
+  - *DoD:* Unit tests cover parsing/matching/mismatch/invalid inputs; badge updates reactively on profile load.
+- [x] **T-15.12 [P2]** **NIP-65 Relay List Sync (`kind:10002`)** (`apps/dashboard/`):
+  - Fetch/import and publish the user's preferred read/write relay list (`kind:10002`) directly from the Relay Manager.
+  - *DoD:* Unit tests cover `r` tag parsing (`read`/`write`/both) and template building; UI exposes Sync & Publish buttons.
+- [x] **T-15.13 [P2]** **Hub `kind:31995` Manifest Publisher** (`apps/dashboard/`):
+  - Allow operators to publish new model, dataset, or LoRA adapter manifests (`kind:31995`) with SHA-256, license, mirrors, and tags directly from the Hub view.
+  - *DoD:* Template matches `parseHubManifestEvent` schema; unit tests pass; modal form validates required fields.
 
 ---
 
@@ -382,23 +400,23 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-16`)
 
 **Goal:** Support **embedding, file-transform, OCR, transcribe, scrape, and image-gen** across the BitOS Marketplace without bloating `bitos-ai-core` or Raspberry Pi edge builds. Core lightweight tasks run natively in Rust; heavy/multimodal tasks run as pluggable sidecar workers exchanging **Blossom (BUD-01) SHA-256 hashes** over Nostr `kind: 31990 / 5000 / 6000 / 7000`.
 
-- [ ] **T-16.1 [P1]** **Native Embeddings Engine & OpenAI `/v1/embeddings` API** (`bitos-ai-infer`, `bitos-ai-api`):
+- [x] **T-16.1 [P1]** **Native Embeddings Engine & OpenAI `/v1/embeddings` API** (`bitos-ai-infer`, `bitos-ai-api`):
   - Expose pooling/embedding extraction from `TransformerLM` (mean/last-token pooling + optional L2 norm) and add `POST /v1/embeddings` compatible with OpenAI SDKs.
   - Advertise `service: embedding` via `kind: 31990` for local/distributed RAG (EN/TH/LO).
   - *DoD:* Unit/API tests verify deterministic normalized vectors, batching, and OpenAI-shaped JSON response.
-- [ ] **T-16.2 [P1]** **Native `file-transform` Swarm Service** (`bitos-ai-data`, `bitos-ai-net`, `bitos-ai-cli`):
+- [x] **T-16.2 [P1]** **Native `file-transform` Swarm Service** (`bitos-ai-data`, `bitos-ai-net`, `bitos-ai-cli`):
   - Expose document cleaning, format conversion (`.txt`/`.md`/`.json`/`.csv`/`.parquet`), and chunking as a reusable `service: file-transform` worker compatible with `split: true` Swarm jobs and Blossom inputs/outputs.
   - *DoD:* E2E test splits a document batch across 2+ workers, verifies SHA-256 output hashes, and returns aggregated chunks.
-- [ ] **T-16.3 [P1]** **Pluggable `ocr` Sidecar Worker Spec & Reference Client** (`bitos-ai-net`, `scripts/workers/`):
+- [x] **T-16.3 [P1]** **Pluggable `ocr` Sidecar Worker Spec & Reference Client** (`bitos-ai-net`, `scripts/workers/`):
   - Define wire contract for `service: ocr` (`kind: 5000` with Blossom image SHA-256 + `lang` param `lo,th,en` → `kind: 6000` extracted text/JSON bounding boxes).
   - Provide a lightweight external sidecar template (e.g. Python wrapping Tesseract / PaddleOCR) keeping Rust edge builds dependency-free.
   - *DoD:* Sidecar advertises `kind: 31990` (`service: ocr`), processes a sample image from Blossom, and publishes verified `kind: 6000` result.
-- [ ] **T-16.4 [P2]** **Pluggable `transcribe` Sidecar Worker (`per_sec` Audio-to-Text)** (`bitos-ai-net`, `scripts/workers/`):
+- [x] **T-16.4 [P2]** **Pluggable `transcribe` Sidecar Worker (`per_sec` Audio-to-Text)** (`bitos-ai-net`, `scripts/workers/`):
   - Define contract for `service: transcribe` (Blossom audio SHA-256 input, `per_sec` or `per_request` pricing, `kind: 7000` partial progress → `kind: 6000` transcript/SRT).
   - *DoD:* Mock/sidecar worker (e.g. `whisper.cpp`) passes contract test with exact duration-based pricing calculation.
-- [ ] **T-16.5 [P2]** **Sandboxed `scrape` Sidecar Worker with SSRF Guard** (`bitos-ai-net`, `scripts/workers/`):
+- [x] **T-16.5 [P2]** **Sandboxed `scrape` Sidecar Worker with SSRF Guard** (`bitos-ai-net`, `scripts/workers/`):
   - Define contract for `service: scrape` returning clean Markdown/JSON with strict URL allow/deny rules (block private RFC1918/loopback/metadata IPs, enforce response size and timeout caps).
   - *DoD:* Security tests verify loopback/private-IP URLs are rejected cleanly before fetching.
-- [ ] **T-16.6 [P2]** **Optional GPU `image-gen` Worker Adapter** (`bitos-ai-net`, `scripts/workers/`):
+- [x] **T-16.6 [P2]** **Optional GPU `image-gen` Worker Adapter** (`bitos-ai-net`, `scripts/workers/`):
   - Define contract for `service: image-gen` (prompt/negative_prompt/size/seed → Blossom PNG/WebP SHA-256 output, `per_request` sats pricing) targeting GPU providers (`sd.cpp` / ComfyUI / Flux bridge).
   - *DoD:* GPU worker template advertises `hardware_class: gpu-cuda` + `service: image-gen` and returns a verified Blossom artifact hash in `kind: 6000`.

@@ -6,8 +6,10 @@
   import Card from "$components/Card.svelte";
   import Toggle from "$components/Toggle.svelte";
   import type { JobRecord } from "$lib/types";
-  import { formatBytes, formatNumber } from "$lib/utils";
+  import { formatBytes, formatNumber, isValidHexPubkey, shortKey } from "$lib/utils";
+  import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
+  import { nodes } from "$state/nodes.svelte";
   import { ui } from "$state/ui.svelte";
   import {
     clearTaskPrefill,
@@ -30,7 +32,11 @@
   let bidSats = $state(0);
   let split = $state(false);
   let chunks = $state(4);
-  let e2ee = $state(true);
+  // E2EE is opt-in: it requires a targeted provider, and we never claim
+  // encryption while publishing plaintext.
+  let e2ee = $state(false);
+  let lockEscrow = $state(false);
+  let providerPubkey = $state<string>("");
   let submitting = $state(false);
   let prefillNode = $state<string | null>(null);
   let prefillService = $state<string | null>(null);
@@ -49,7 +55,15 @@
   const safeBid = $derived(Number.isFinite(bidSats) ? Math.max(0, Math.round(bidSats)) : 0);
   const effectiveChunks = $derived(split ? Math.min(32, Math.max(2, Math.round(chunks) || 2)) : 1);
   const perChunkSats = $derived(split ? safeBid / effectiveChunks : safeBid);
-  const canSubmit = $derived(!submitting && fullPrompt.trim().length > 0);
+  /** Providers reachable as targeted (kind:5000/5050 + p tag) DVM workers. */
+  const eligibleProviders = $derived(
+    nodes.all.filter((node) => isValidHexPubkey(node.npub)),
+  );
+  const selectedProvider = $derived(
+    eligibleProviders.find((node) => node.npub.toLowerCase() === providerPubkey) ?? null,
+  );
+  const e2eeBlocked = $derived(e2ee && providerPubkey === "");
+  const canSubmit = $derived(!submitting && fullPrompt.trim().length > 0 && !e2eeBlocked);
 
   const bidPresets = [0, 10, 50, 120];
 
@@ -61,6 +75,10 @@
       prefillService = prefill.service;
     }
     if (prefill.node) prefillNode = prefill.node;
+    if (prefill.providerPubkey && isValidHexPubkey(prefill.providerPubkey)) {
+      providerPubkey = prefill.providerPubkey.toLowerCase();
+      prefillNode = prefill.providerName ?? prefill.node ?? prefillNode;
+    }
     clearTaskPrefill();
     if (prefill.node || prefill.service) {
       ui.toast("Task prefill loaded", {
@@ -82,8 +100,27 @@
         split,
         chunks: effectiveChunks,
         e2ee,
+        providerPubkey: providerPubkey || null,
         payloadBytes,
       });
+      if (lockEscrow && safeBid > 0) {
+        try {
+          await auth.api.depositEscrow({
+            job_id: job.id,
+            requester_id: job.requester,
+            worker_id: providerPubkey || job.worker || "marketplace",
+            rail: "Lightning",
+            amount_msats: safeBid * 1000,
+          });
+          jobs.updateJob(job.id, {}, { label: `Escrow locked · ${safeBid} sats` });
+        } catch (escrowError) {
+          ui.toast("Job posted, escrow lock skipped", {
+            tone: "warning",
+            description:
+              escrowError instanceof Error ? escrowError.message : "Marketplace escrow API unavailable.",
+          });
+        }
+      }
       ui.toast("Job submitted", {
         tone: "success",
         description: `${serviceLabel(job.service)} · ${job.bidSats === 0 ? "free" : `${job.bidSats} sats`}`,
@@ -224,8 +261,44 @@
         <Toggle
           bind:checked={e2ee}
           label="NIP-44 E2EE"
-          description="Encrypt the payload to the assigned worker (private DVM jobs need NIP-07)."
+          description="Encrypt the payload to the targeted provider with your active signer (encrypted nip44 + x25519 tags)."
         />
+      </div>
+      {#if safeBid > 0}
+        <div class="border-t border-line pt-3">
+          <Toggle
+            bind:checked={lockEscrow}
+            label="Lock escrow on node API"
+            description={`Calls /v1/marketplace/escrow/deposit for ${formatNumber(safeBid)} sats when submitting.`}
+          />
+        </div>
+      {/if}
+      <div class="border-t border-line pt-3">
+        <label class="block">
+          <span class="mb-1 block text-[11px] font-medium text-muted">Target provider</span>
+          <select class="input" aria-label="Target provider" bind:value={providerPubkey}>
+            <option value="">Broadcast — any worker (plaintext unless E2EE)</option>
+            {#each eligibleProviders as provider (provider.id)}
+              <option value={provider.npub.toLowerCase()}>
+                {provider.name} · {provider.service}
+                {provider.x25519Pubkey ? "· NIP-44 advertised" : ""}
+              </option>
+            {/each}
+          </select>
+          <span class="mt-1 block text-[10.5px] text-muted-2">
+            {#if e2eeBlocked}
+              E2EE needs a targeted provider
+              {eligibleProviders.length === 0
+                ? " — no relay-discovered workers yet; turn E2EE off to broadcast plaintext."
+                : " — pick one above. Broadcast E2EE requests are never published in plaintext."}
+            {:else if selectedProvider}
+              Targeted <span class="font-mono">{shortKey(selectedProvider.npub, 10)}</span>
+              {e2ee ? "· payload encrypted to this provider" : "· plaintext request to this provider"}
+            {:else}
+              Relay-discovered workers with a pubkey become targeted providers.
+            {/if}
+          </span>
+        </label>
       </div>
     </div>
 
@@ -261,7 +334,8 @@
           <div class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">Privacy</div>
           <div class="mt-0.5 inline-flex items-center gap-1 text-toned">
             {#if e2ee}
-              <Lock class="size-3 text-accent" /> NIP-44 E2EE
+              <Lock class="size-3 text-accent" />
+              {selectedProvider ? "NIP-44 E2EE → provider" : "NIP-44 E2EE (needs provider)"}
             {:else}
               Public request
             {/if}

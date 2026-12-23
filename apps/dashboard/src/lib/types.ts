@@ -14,7 +14,7 @@ export interface EndpointConfig {
   scope?: "public" | "provider" | "owner";
 }
 
-export type IdentityMode = "nip07" | "watch" | "none";
+export type IdentityMode = "nip07" | "remote" | "nsec" | "watch" | "none";
 
 export interface RelayConfig {
   url: string;
@@ -60,6 +60,11 @@ export interface NodeListing {
   reliabilityBps: number;
   status: "online" | "busy" | "idle_only" | "paused" | "offline" | "quarantined";
   region?: string;
+  /** Advertised capacity when the source reports it (worker profile / kind:31990 content). */
+  ramMb?: number | null;
+  vramMb?: number | null;
+  /** Advertised NIP-44 peer key (hex) when the announcement carries one. */
+  x25519Pubkey?: string | null;
   source: "api" | "nostr" | "merged";
   eventId?: string;
   updatedAt: number;
@@ -92,6 +97,7 @@ export interface WorkerProfile {
   mode?: "paid" | "free" | "pool";
   pricing?: ServicePricing;
   hardware_class?: string;
+  x25519_pubkey_hex?: string;
 }
 
 export interface JobRequirements {
@@ -372,6 +378,8 @@ export interface NostrEventLike {
 
 export interface JobRecord {
   id: string;
+  /** Signed NIP-90 event id when the request was published to Nostr relays. */
+  nostrEventId?: string;
   service: ServiceType;
   requester: string;
   worker: string | null;
@@ -399,6 +407,8 @@ export interface JobRecord {
   receiptRef?: string;
   steps: Array<{ label: string; at: number; detail?: string }>;
   e2ee?: boolean;
+  /** Targeted provider secp256k1 pubkey (hex) for E2EE/targeted requests. */
+  providerPubkey?: string | null;
 }
 
 export interface HubItem {

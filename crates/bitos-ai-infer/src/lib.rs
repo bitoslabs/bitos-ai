@@ -4,6 +4,7 @@
 
 pub mod agent;
 pub mod batching;
+pub mod embedding;
 pub mod engine;
 pub mod error;
 pub mod inference_model;
@@ -17,6 +18,7 @@ pub use batching::{
     BatchCompletion, BatchRequest, BatchStepEvent, ContinuousBatchScheduler, PrefixCache,
     PrefixCacheStats,
 };
+pub use embedding::{EmbeddingConfig, EmbeddingEngine, EmbeddingOutput, EmbeddingPooling};
 pub use engine::{GenerationEngine, GenerationOutput, StopReason};
 pub use error::{InferError, InferResult};
 pub use inference_model::InferenceModel;

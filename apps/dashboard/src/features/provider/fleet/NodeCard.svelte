@@ -108,7 +108,7 @@
     {#if row.live}
       <Badge tone="ok">Live snapshot</Badge>
     {:else}
-      <Badge tone="muted">Demo telemetry</Badge>
+      <Badge tone="muted">No live telemetry</Badge>
     {/if}
   </div>
 

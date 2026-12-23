@@ -1,5 +1,6 @@
 import {
   Activity,
+  Award,
   Cpu,
   Inbox,
   ListChecks,
@@ -22,6 +23,7 @@ export const NAV_ICONS: Record<string, Component<any>> = {
   server: Server,
   inbox: Inbox,
   rocket: Rocket,
+  award: Award,
   cpu: Cpu,
   settings: Settings,
   activity: Activity,

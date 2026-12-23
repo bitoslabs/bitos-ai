@@ -1,5 +1,5 @@
 import type { EndpointConfig, NodeListing } from "$lib/types";
-import { formatBps } from "$lib/utils";
+import { formatBps, isValidHexPubkey } from "$lib/utils";
 
 export const CHAT_TARGET_STORAGE_KEY = "bitos.chat.target";
 
@@ -58,24 +58,45 @@ export function buildChatTargets(nodesList: NodeListing[], endpoint: EndpointCon
     const bRank = b.service === "llm-inference" ? 0 : 1;
     return aRank - bRank;
   });
-  const nodeTargets: ChatTarget[] = sortedNodes.map((node) => ({
-    id: `node:${node.id}`,
-    type: "node",
-    label: node.name,
-    detail: `${node.service} · ${node.mode} · ${formatBps(node.reliabilityBps)}`,
-    service: node.service,
-    model: node.models[0],
-    nodeId: node.id,
-    node,
-    e2ee: false,
-  }));
+  const nodeTargets: ChatTarget[] = sortedNodes.map((node) => {
+    // Relay-discovered workers have no HTTP endpoint to stream from; reach them
+    // as targeted NIP-90 DVM workers (kind:5050 with a p tag) instead.
+    const isRelayWorker =
+      (node.source === "nostr" || node.source === "merged") && isValidHexPubkey(node.npub);
+    if (isRelayWorker) {
+      // A worker that advertises a NIP-44 peer key can take encrypted requests.
+      const e2ee = Boolean(node.x25519Pubkey);
+      return {
+        id: `dvm:${node.id}`,
+        type: "dvm",
+        label: node.name,
+        detail: `${node.service} · targeted DVM${e2ee ? " · NIP-44" : ""} · ${formatBps(node.reliabilityBps)}`,
+        service: node.service,
+        model: node.models[0],
+        nodeId: node.id,
+        node,
+        e2ee,
+      };
+    }
+    return {
+      id: `node:${node.id}`,
+      type: "node",
+      label: node.name,
+      detail: `${node.service} · ${node.mode} · ${formatBps(node.reliabilityBps)}`,
+      service: node.service,
+      model: node.models[0],
+      nodeId: node.id,
+      node,
+      e2ee: false,
+    };
+  });
   const dvm: ChatTarget = {
     id: "dvm",
     type: "dvm",
     label: "Nostr NIP-90 DVM",
-    detail: "kind 5050 → 7000 → 6050 · NIP-44 E2EE",
+    detail: "kind 5050 → 7000 → 6050 · signed via NIP-07 · broadcast (plaintext)",
     service: "llm-inference",
-    e2ee: true,
+    e2ee: false,
   };
   return [local, ...nodeTargets, dvm];
 }
@@ -127,6 +148,9 @@ export function networkErrorHint(message: string, status?: number): string {
   if (status === 401 || status === 403) {
     return "Authentication was rejected. Add or refresh the endpoint API key in Owner → Settings.";
   }
+  if (status === 404 && /model.*does not exist|model_not_found/i.test(message)) {
+    return "The requested model is not registered on the endpoint. Pick an available model ID from /v1/models or import one with `bitos-ai model import <path> --id <id>`.";
+  }
   if (status === 404) {
     return "The endpoint does not expose /v1/chat/completions. Verify the base URL in Settings or start bitos-ai serve.";
   }
@@ -134,73 +158,4 @@ export function networkErrorHint(message: string, status?: number): string {
     return "No endpoint is reachable at the active URL. Start `bitos-ai serve` or update the endpoint in Settings/Auth.";
   }
   return "Check the active endpoint URL and API key in Settings, or switch to another target.";
-}
-
-/**
- * Deterministic local streaming used for the NIP-90 DVM target when no live
- * DVM responder is connected. Splits by code point so emoji and Thai/Lao
- * combining sequences stream as complete chunks (no dropped bytes).
- */
-export function simulateDvmStream(
-  input: string,
-  signal: AbortSignal,
-  onToken: (token: string) => void,
-): Promise<void> {
-  const prompt = input.trim().slice(0, 160);
-  const response = [
-    "**NIP-90 DVM preview** — routed over `kind: 5050 → 7000 → 6050`.",
-    "",
-    `> ${prompt}`,
-    "",
-    "The requester publishes a `kind: 5050` job, the worker streams `kind: 7000` feedback while generating, and the final answer arrives as a `kind: 6050` result. Private prompts are NIP-44 encrypted before leaving the browser.",
-    "",
-    "- Transport: Nostr relays (ciphertext only)",
-    "- Encryption: NIP-44 v2 (X25519 + ChaCha20)",
-    "- Thai: สวัสดีครับ ระบบประมวลผลแบบท้องถิ่นพร้อมให้บริการ",
-    "- Lao: ສະບາຍດີ ລະບົບປະມວນຜົນທ້ອງຖິ່ນພ້ອມໃຫ້ບໍລິການ",
-    "- Emoji: 🚀 🔐 ✨",
-    "",
-    "_Simulated DVM stream (no live responder connected). Connect a local endpoint for live model tokens._",
-  ].join("\n");
-
-  const codePoints = Array.from(response);
-  return new Promise<void>((resolve) => {
-    let index = 0;
-    let timer: ReturnType<typeof setTimeout> | null = null;
-
-    const cleanup = () => {
-      if (timer) clearTimeout(timer);
-      timer = null;
-      signal.removeEventListener("abort", onAbort);
-    };
-    const finish = () => {
-      cleanup();
-      resolve();
-    };
-    const onAbort = () => {
-      finish();
-    };
-
-    if (signal.aborted) {
-      resolve();
-      return;
-    }
-    signal.addEventListener("abort", onAbort, { once: true });
-
-    const tick = () => {
-      if (signal.aborted) {
-        finish();
-        return;
-      }
-      const piece = codePoints.slice(index, index + 2).join("");
-      index += 2;
-      if (piece) onToken(piece);
-      if (index >= codePoints.length) {
-        finish();
-        return;
-      }
-      timer = setTimeout(tick, 18);
-    };
-    timer = setTimeout(tick, 140);
-  });
 }

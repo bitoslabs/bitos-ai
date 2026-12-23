@@ -98,6 +98,22 @@ Do not rename the CLI presets yet (scripts and tests depend on them); use
 canonical model IDs in user-facing docs, Hub manifests, and model store
 entries. Preset renaming can be a later compatibility task with aliases.
 
+### Tier config files (`configs/bitos-seed-*.toml`)
+
+Custom `[model]` configs define the larger tiers without touching CLI preset
+names. Pass `--config <file>` and omit `--preset` so the custom dimensions and
+auto-computed `ffn_dim = default_swiglu_hidden_dim(d_model, 256)` apply:
+
+| Public tier | Config file | `d_model` | `n_layers` | `n_heads` / `n_kv_heads` | `max_seq_len` | `ffn_dim` | Parameters |
+| :--- | :--- | ---: | ---: | :--- | ---: | ---: | ---: |
+| Mini (~30M) | `configs/bitos-seed-mini.toml` | 320 | 16 | 8 / 2 | 512 | 1,024 | 30,075,200 |
+| Small (~50M) | `configs/bitos-seed-small.toml` | 384 | 24 | 12 / 4 | 1024 | 1,024 | 50,055,552 |
+| Base (~125M) | `configs/bitos-seed-base.toml` | 768 | 16 | 12 / 4 | 2048 | 2,048 | 125,264,640 |
+
+All three use `vocab_size = 32000`, `rope_theta = 10000`, and
+`tie_embeddings = true`; the config test verifies validation and parameter
+counts against the target scales.
+
 ---
 
 ## 4. Domain Models
@@ -183,34 +199,79 @@ weights inside relay events — ADR-004).
 
 ### Phase 0 — Seed Nano foundation (done)
 - [x] BitOS Seed Dataset v0.1.0 package (`data/bitos_seed/v0.1/`, 165 SFT
-      records / 9 domains, 12 held-out eval, 9,701-token pretrain shard)
+      records / 9 domains, 12 held-out eval, 8,925-token pretrain shard)
 - [x] Nano checkpoint (12,913,920 params) trained and registered as `seed`
       v0.1.0; base archive `data/archive/seed-nano-base.safetensors`; focused
       identity SFT pass removed legacy `LaoNano (lao-nano-1)` output
 - [x] Model card + dataset card in `docs/BITOS_SEED.md`
 
 ### Phase 1 — Data + Nano quality
-- [ ] Continue SFT / data quality work until eval/perplexity is usable
-- [ ] Human review + native-speaker pass on synthetic seed data
+- [/] Continue SFT / data quality work until eval/perplexity is usable
+      (canonical system prompt + canonical domain metadata normalized; 24 eval
+      Q/A lines excluded from pretrain; `scripts/seed_data_audit.py` audit PASS
+      with 0 errors / 4 review warnings; seed baseline improved to NLL 9.3786 /
+      ppl 11,832.87; `scripts/seed_sft_experiment.py` sweep found
+      `lora_20_lr1e-4` candidate at NLL 9.3104 / ppl 11,052.74 saved under
+      `data/seed_experiments/best.safetensors`; more reviewed SFT data still
+      needed and candidate promotion pending)
+- [/] Human review + native-speaker pass on synthetic seed data
+      (`scripts/seed_review_kit.py` + `make seed-review-*` export/import workflow
+      ready; 177-record review queue exported under `data/seed_review/` with
+      near-duplicate flags; native-speaker decisions pending)
 - [ ] Add reviewed, licensed datasets (esp. `business`, `general_instruct`,
       `thai_lao`) with provenance metadata
-- [ ] Establish evaluation gate on held-out `evaluation/seed_eval.jsonl`
+- [x] Establish evaluation gate on held-out `evaluation/seed_eval.jsonl`
+      (`bitos-ai eval --gate`; `seed` baseline mean NLL 9.3786 / ppl 11,832.87,
+      12 samples / 580 assistant reference tokens after canonical prompt/eval
+      leakage cleanup)
 
 ### Phase 2 — Size scaling (Mini / Small / Base)
-- [ ] Define custom configs (no CLI preset rename required) for ~30M, ~50M, ~125M
-- [ ] Train tokenizer/data pipeline for larger tiers; benchmark CPU/Metal/edge
+- [x] Define custom configs (no CLI preset rename required) for ~30M, ~50M, ~125M
+      (`configs/bitos-seed-mini.toml` 30,075,200; `configs/bitos-seed-small.toml`
+      50,055,552; `configs/bitos-seed-base.toml` 125,264,640)
+- [/] Train tokenizer/data pipeline for larger tiers; benchmark CPU/Metal/edge
+      (`scripts/seed_tier_pipeline.py` + `make tier-pipeline`/`tier-bench` wired
+      and self-tested; Mini 30M CPU smoke checkpoint + `bench --json` verified;
+      full tier training and Metal/edge hardware runs pending)
 - [ ] Publish checkpoints as `bitos-seed-mini`, `bitos-seed-small`, `bitos-seed-base`
+      (`scripts/seed_checkpoint.py` provenance/gate/Hub-publish pipeline ready;
+      full tier training and publication pending)
 
 ### Phase 3 — Instruct & domain fine-tunes
-- [ ] `bitos-seed-instruct` chat/business assistant from Base
-- [ ] Domain LoRA/fine-tunes (`garden`, `farmer`, `livestock`,
+- [/] `bitos-seed-instruct` chat/business assistant from Base
+      (`scripts/seed_instruct_pipeline.py` + `make seed-instruct*` runs base +
+      identity SFT stages, held-out gate, checkpoint manifest/register/publish
+      plan; self-tested and smoke-verified from archived Nano base; real Base
+      training and publication pending)
+- [/] Domain LoRA/fine-tunes (`garden`, `farmer`, `livestock`,
       `live-commerce`, `marketplace`, `pharmacy`, `business`, `general-instruct`,
       `thai-lao`); merge/eval adapters
-- [ ] Quantized `.btq` variants with unchanged model IDs
+      (`scripts/seed_domain_pipeline.py` + `make seed-domain*` train per-domain
+      `.btla` adapters, merge Linear/TIES/DARE, gate merged checkpoints, and
+      verify/prepare LoRA Swarm publish; smoke/self-tests run; reviewed domain
+      training and publication pending)
+- [x] Quantized `.btq` variants with unchanged model IDs
+      (`scripts/seed_quantize_pipeline.py` + `make seed-quantize*` quantizes
+      `q8_0`/`q4_0`/`q4_k`, gates each variant, and emits provenance/publish
+      manifests; verified on `seed` Nano: q8_0 3.76× NLL 9.3764 / ppl 11,806.55,
+      q4_0/q4_k 7.1× NLL 9.3935/9.3845 / ppl 12,009.53/11,902.40; no weights
+      committed to git per ADR-006)
 
 ### Phase 4 — Ecosystem & publication
-- [ ] Hub/Blossom manifests, checksums, licenses, provenance for every artifact
-- [ ] `bitos-seed-thla` Thai+Lao specialization
+- [/] Hub/Blossom manifests, checksums, licenses, provenance for every artifact
+      (`scripts/seed_checkpoint.py` verifies weights/tokenizer/dataset hashes +
+      held-out gate, writes `bitos-ai.seed-checkpoint-manifest.v1` with
+      canonical/global IDs and a Hub publish plan, and refuses failed gates;
+      `scripts/seed_dataset_release.py` + `make seed-dataset-release*` builds a
+      deterministic dataset `.tar.gz` + release manifest and blocks unreviewed
+      audit-warning releases unless overridden; actual Blossom/Nostr
+      publication pending reviewed releases)
+- [/] `bitos-seed-thla` Thai+Lao specialization
+      (`scripts/seed_thla_pipeline.py` + `make seed-thla*` curates Thai/Lao SFT
+      (112 records) and held-out (6 records) splits, runs SFT + held-out gate,
+      and writes a manifest/publish plan; self-tested and smoke-verified from
+      archived Nano base; reviewed TH/LO corpus, real Base training, and
+      publication pending)
 - [ ] Optional `bitos-seed-life` general assistant once data exists
 
 ---

@@ -1,6 +1,18 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { Clock, Copy, Inbox, Layers, Lock, RotateCcw, Search } from "@lucide/svelte";
+  import {
+    CircleCheck,
+    CircleDollarSign,
+    Clock,
+    Copy,
+    Gift,
+    Inbox,
+    Layers,
+    type LucideIcon,
+    Lock,
+    RotateCcw,
+    Search,
+  } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
@@ -19,9 +31,12 @@
     formatNumber,
     shortKey,
   } from "$lib/utils";
+  import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
   import { relays } from "$state/relays.svelte";
+  import { reputation } from "$state/reputation.svelte";
   import { ui } from "$state/ui.svelte";
+  import JobDetailDrawer from "$features/public/tasks/JobDetailDrawer.svelte";
   import AutoAcceptPanel from "./AutoAcceptPanel.svelte";
   import {
     SERVICE_CATALOG,
@@ -31,8 +46,20 @@
     filterTasks,
     modeLabel,
     type ModeFilter,
+    type RequesterReputation,
     type TaskMode,
+    WOT_TRUST_BPS,
   } from "./claimable-helpers";
+
+  function lookupReputation(pubkey: string): RequesterReputation | null {
+    const summary = reputation.summaryFor(pubkey);
+    if (!summary) return null;
+    return {
+      bps: summary.reputationBps,
+      trusted: !summary.quarantined && summary.meanScoreBps >= WOT_TRUST_BPS,
+      reviews: summary.totalReviews,
+    };
+  }
 
   let now = $state(Date.now());
   let mode = $state<ModeFilter>("all");
@@ -40,8 +67,14 @@
   let service = $state("all");
   let search = $state("");
   let wotOnly = $state(relays.wotEnabled);
+  let claimingId = $state<string | null>(null);
+  let selectedJobId = $state<string | null>(null);
+  let drawerOpen = $state(false);
+  const selectedJob = $derived(
+    selectedJobId ? (jobs.jobs.find((j) => j.id === selectedJobId) ?? null) : null,
+  );
 
-  const allTasks = $derived(buildTaskViews(jobs.jobs, jobs.autoAccept));
+  const allTasks = $derived(buildTaskViews(jobs.jobs, jobs.autoAccept, lookupReputation));
   const matchCount = $derived(allTasks.filter((task) => task.matchesRule).length);
   const minBidSats = $derived.by(() => {
     const parsed = Number(minBidInput);
@@ -52,6 +85,55 @@
   );
   const counts = $derived(countModes(allTasks));
   const eventsInfo = $derived(eventsStatusInfo(jobs.eventsStatus));
+
+  type KpiTone = "ok" | "accent" | "info";
+
+  const kpiToneClasses: Record<KpiTone, { icon: string; value: string }> = {
+    ok: { icon: "bg-ok-soft text-[var(--ok)]", value: "text-[var(--ok)]" },
+    accent: { icon: "bg-accent-soft text-accent", value: "text-accent" },
+    info: { icon: "bg-info-soft text-[var(--info)]", value: "text-[var(--info)]" },
+  };
+
+  const kpiTiles = $derived.by(
+    () =>
+      [
+        {
+          label: "Open tasks",
+          value: String(allTasks.length),
+          sub: `${filtered.length} shown after filters`,
+          icon: Inbox,
+          tone: "accent" as const,
+        },
+        {
+          label: "Match rule",
+          value: String(matchCount),
+          sub: "auto-accept candidates",
+          icon: CircleCheck,
+          tone: "ok" as const,
+        },
+        {
+          label: "Paid",
+          value: String(counts.paid),
+          sub: "bid > 0 sats",
+          icon: CircleDollarSign,
+          tone: "accent" as const,
+        },
+        {
+          label: "Free",
+          value: String(counts.free),
+          sub: "0-sat free requests",
+          icon: Gift,
+          tone: "info" as const,
+        },
+      ] satisfies Array<{
+        label: string;
+        value: string;
+        sub: string;
+        icon: LucideIcon;
+        tone: KpiTone;
+      }>,
+  );
+
   const serviceList = $derived([
     ...new Set<string>([...SERVICE_CATALOG, ...allTasks.map((task) => task.job.service)]),
   ]);
@@ -95,6 +177,38 @@
     });
   }
 
+  function openTask(id: string): void {
+    selectedJobId = id;
+    drawerOpen = true;
+  }
+
+  async function claimTask(id: string): Promise<void> {
+    if (!auth.permissions.canSign) {
+      ui.authDialogOpen = true;
+      ui.toast("Sign in required", {
+        tone: "info",
+        description: "Connect Extension, Remote/QR, or Local Key to claim tasks.",
+      });
+      return;
+    }
+    claimingId = id;
+    try {
+      await jobs.claimTask(id);
+      ui.toast("Task claimed (kind:7000)", {
+        tone: "success",
+        description: "Open details to publish the result.",
+      });
+      openTask(id);
+    } catch (error) {
+      ui.toast("Claim failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Could not claim task.",
+      });
+    } finally {
+      claimingId = null;
+    }
+  }
+
   function onWotChange(value: boolean): void {
     wotOnly = value;
     relays.setWot(value);
@@ -108,9 +222,9 @@
   });
 </script>
 
-<div class="space-y-5">
+<div class="space-y-5 sm:space-y-6">
   <PageHeader
-    eyebrow="Provider"
+    eyebrow="Provider · Claimable Tasks"
     title="Open Claimable Task Board"
     description="Live board of submitted kind:5000 / kind:5050 requests and Swarm chunks matching your provider capabilities."
     icon={Inbox}
@@ -130,6 +244,33 @@
       {/if}
     {/snippet}
   </PageHeader>
+
+  <div class="grid grid-cols-2 gap-3 xl:grid-cols-4">
+    {#each kpiTiles as tile (tile.label)}
+      <div class="app-card min-w-0 p-4">
+        <div class="flex items-center gap-2.5">
+          <span
+            class={cn(
+              "icon-box size-8 shrink-0 border-transparent",
+              kpiToneClasses[tile.tone].icon,
+            )}
+          >
+            <tile.icon class="size-4" />
+          </span>
+          <span class="dash-eyebrow truncate">{tile.label}</span>
+        </div>
+        <div
+          class={cn(
+            "mt-3 font-display text-[1.6rem] font-bold leading-none tracking-[-0.03em] tabular",
+            kpiToneClasses[tile.tone].value,
+          )}
+        >
+          {tile.value}
+        </div>
+        <div class="mt-1.5 truncate text-[11px] text-muted-2">{tile.sub}</div>
+      </div>
+    {/each}
+  </div>
 
   <Card padded={true}>
     <div class="flex flex-col gap-3">
@@ -288,9 +429,15 @@
                     <span class="truncate font-mono text-[11px] text-fg" title={task.job.requester}>
                       {shortKey(task.job.requester, 8)}
                     </span>
-                    <Badge tone={task.trusted ? "ok" : "muted"}>
-                      {formatBps(task.reputationBps)}
-                    </Badge>
+                    {#if task.reputationBps === null}
+                      <Badge tone="muted">No NIP-32 reputation</Badge>
+                    {:else}
+                      <Badge tone={task.trusted ? "ok" : "muted"}>
+                        {formatBps(task.reputationBps)} · {task.reputationReviews} rater{task.reputationReviews === 1
+                          ? ""
+                          : "s"}
+                      </Badge>
+                    {/if}
                   </dd>
                 </div>
                 <div class="min-w-0">
@@ -332,14 +479,28 @@
                     <span class="tabular">{task.job.chunksVerified}/{task.job.chunksTotal} verified</span>
                   {/if}
                 </div>
-                <Button
-                  variant="ghost"
-                  size="sm"
-                  icon={Copy}
-                  onclick={() => copyJobId(task.job.id)}
-                >
-                  Copy ID
-                </Button>
+                <div class="flex flex-wrap items-center gap-1.5">
+                  <Button
+                    variant="ghost"
+                    size="sm"
+                    icon={Copy}
+                    onclick={() => copyJobId(task.job.id)}
+                  >
+                    Copy ID
+                  </Button>
+                  <Button variant="outline" size="sm" onclick={() => openTask(task.job.id)}>
+                    Details
+                  </Button>
+                  <Button
+                    variant="primary"
+                    size="sm"
+                    icon={CircleCheck}
+                    loading={claimingId === task.job.id}
+                    onclick={() => void claimTask(task.job.id)}
+                  >
+                    Claim
+                  </Button>
+                </div>
               </div>
             </article>
           {/each}
@@ -352,3 +513,5 @@
     </div>
   </div>
 </div>
+
+<JobDetailDrawer bind:open={drawerOpen} job={selectedJob} />

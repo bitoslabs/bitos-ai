@@ -1,6 +1,18 @@
 <script lang="ts">
   import { onMount } from "svelte";
-  import { LayoutGrid, List, RefreshCw, Server } from "@lucide/svelte";
+  import {
+    Activity,
+    CircleCheck,
+    CirclePause,
+    LayoutGrid,
+    List,
+    type LucideIcon,
+    MemoryStick,
+    Moon,
+    RefreshCw,
+    Server,
+    ShieldCheck,
+  } from "@lucide/svelte";
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
@@ -37,6 +49,15 @@
   const rows = $derived(buildFleetRows(nodes.all, snapshot, localName));
   const kpis = $derived(fleetKpis(rows));
 
+  type KpiTone = "ok" | "warn" | "accent" | "muted";
+
+  const kpiToneClasses: Record<KpiTone, { icon: string; value: string }> = {
+    ok: { icon: "bg-ok-soft text-[var(--ok)]", value: "text-[var(--ok)]" },
+    warn: { icon: "bg-warn-soft text-[var(--warn)]", value: "text-[var(--warn)]" },
+    accent: { icon: "bg-accent-soft text-accent", value: "text-accent" },
+    muted: { icon: "bg-surface-2 text-muted", value: "text-muted" },
+  };
+
   const kpiCards = $derived.by(
     () =>
       [
@@ -44,43 +65,50 @@
           label: "Available",
           value: String(kpis.online),
           sub: `${kpis.totalNodes} nodes in fleet`,
+          icon: CircleCheck,
           tone: "ok" as const,
         },
         {
           label: "Idle only",
           value: String(kpis.idleOnly),
           sub: "claims when host is idle",
+          icon: Moon,
           tone: "warn" as const,
         },
         {
           label: "Busy",
           value: String(kpis.busy),
           sub: "running jobs",
+          icon: Activity,
           tone: "accent" as const,
         },
         {
           label: "Paused / offline",
           value: String(kpis.pausedOrOffline),
           sub: "needs attention",
+          icon: CirclePause,
           tone: kpis.pausedOrOffline > 0 ? ("warn" as const) : ("muted" as const),
         },
         {
           label: "Avg reliability",
           value: formatBps(kpis.avgReliabilityBps),
           sub: "across fleet",
+          icon: ShieldCheck,
           tone: "ok" as const,
         },
         {
           label: "Capacity",
           value: `${formatMemMb(kpis.totalVramMb)} VRAM`,
           sub: `${formatMemMb(kpis.totalRamMb)} RAM`,
+          icon: MemoryStick,
           tone: "accent" as const,
         },
       ] satisfies Array<{
         label: string;
         value: string;
         sub: string;
-        tone: "ok" | "warn" | "accent" | "muted";
+        icon: LucideIcon;
+        tone: KpiTone;
       }>,
   );
 
@@ -107,11 +135,8 @@
       key: "vram",
       label: "VRAM",
       value: (row: FleetRow) =>
-        row.telemetry.vramTotalMb > 0
-          ? row.telemetry.vramUsedMb
-          : row.telemetry.vramUnified
-            ? row.telemetry.ramUsedMb
-            : 0,
+        row.telemetry.vramUsedMb ??
+        (row.telemetry.vramUnified ? (row.telemetry.ramUsedMb ?? -1) : row.telemetry.vramTotalMb),
     },
     {
       key: "reliabilityBps",
@@ -156,7 +181,9 @@
     if (nodes.lastError) {
       ui.toast("Fleet refresh incomplete", {
         tone: "warning",
-        description: "Live marketplace API unreachable — showing demo fleet.",
+        description: nodes.demoMode
+          ? "Live marketplace API unreachable — showing cached/demo listings."
+          : "Live marketplace API unreachable — showing last known listings.",
         dedupeKey: "fleet-refresh",
       });
     } else {
@@ -168,13 +195,6 @@
     }
   }
 
-  function kpiValueClass(tone: "ok" | "warn" | "accent" | "muted"): string {
-    if (tone === "ok") return "text-[var(--ok)]";
-    if (tone === "warn") return "text-[var(--warn)]";
-    if (tone === "accent") return "text-accent";
-    return "text-muted";
-  }
-
   onMount(() => {
     void loadNodeStatus();
     const timer = setInterval(() => {
@@ -184,11 +204,11 @@
   });
 </script>
 
-<div class="space-y-5">
+<div class="space-y-5 sm:space-y-6">
   <PageHeader
-    eyebrow="Provider"
+    eyebrow="Provider · Fleet Monitor"
     title="Fleet Monitor"
-    description="Monitor owned nodes, compute scores, idle-guard thresholds, thermal pauses, and reliability. Telemetry is simulated deterministically unless a live node-status snapshot is reachable."
+    description="Monitor owned nodes, compute scores, idle-guard thresholds, thermal pauses, and reliability. Load and temperature are shown only when a live node-status snapshot reports them."
     icon={Server}
   >
     {#snippet actions()}
@@ -253,19 +273,29 @@
     </div>
   </div>
 
-  <div class="grid grid-cols-2 gap-3 md:grid-cols-3 xl:grid-cols-6">
+  <div class="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
     {#each kpiCards as card (card.label)}
-      <div class="app-card min-w-0 p-3.5">
-        <div class="dash-eyebrow truncate">{card.label}</div>
+      <div class="app-card min-w-0 p-4">
+        <div class="flex items-center gap-2.5">
+          <span
+            class={cn(
+              "icon-box size-8 shrink-0 border-transparent",
+              kpiToneClasses[card.tone].icon,
+            )}
+          >
+            <card.icon class="size-4" />
+          </span>
+          <span class="dash-eyebrow min-w-0 leading-tight">{card.label}</span>
+        </div>
         <div
           class={cn(
-            "mt-1.5 truncate font-display text-lg font-semibold tracking-tight tabular",
-            kpiValueClass(card.tone),
+            "mt-3 truncate font-display text-[1.35rem] font-bold leading-none tracking-[-0.03em] tabular sm:text-[1.6rem]",
+            kpiToneClasses[card.tone].value,
           )}
         >
           {card.value}
         </div>
-        <div class="mt-0.5 truncate text-[10.5px] text-muted-2">{card.sub}</div>
+        <div class="mt-1.5 truncate text-[11px] text-muted-2">{card.sub}</div>
       </div>
     {/each}
   </div>
@@ -317,7 +347,7 @@
               <div class="min-w-0">
                 <div class="truncate font-medium text-fg">{row.name}</div>
                 <div class="truncate text-[10.5px] text-muted-2">
-                  {row.region ?? row.service} · {row.live ? "live" : "demo"}
+                  {row.region ?? row.service} · {row.live ? "live telemetry" : "no live telemetry"}
                 </div>
               </div>
             </div>
@@ -343,16 +373,20 @@
             <div class="truncate text-[10px] text-muted-2">{row.telemetry.layerSlice}</div>
           {:else if col.key === "vram"}
             <div class="tabular">
-              {#if row.telemetry.vramTotalMb > 0}
+              {#if row.telemetry.vramUsedMb !== null && row.telemetry.vramTotalMb > 0}
                 {formatMemMb(row.telemetry.vramUsedMb)} / {formatMemMb(row.telemetry.vramTotalMb)}
-              {:else if row.telemetry.vramUnified}
-                {formatMemMb(row.telemetry.ramUsedMb)} unified
+              {:else if row.telemetry.vramUsedMb !== null && row.telemetry.vramUnified}
+                {formatMemMb(row.telemetry.vramUsedMb)} unified
+              {:else if row.telemetry.vramTotalMb > 0}
+                {formatMemMb(row.telemetry.vramTotalMb)} advertised
               {:else}
-                CPU only
+                —
               {/if}
             </div>
             <div class="text-[10px] text-muted-2">
-              {row.status === "offline" ? "—" : `${Math.round(row.telemetry.tempC)}°C`}
+              {row.status === "offline" || row.telemetry.tempC === null
+                ? "—"
+                : `${Math.round(row.telemetry.tempC)}°C`}
             </div>
           {:else if col.key === "reliabilityBps"}
             <div class="text-right">

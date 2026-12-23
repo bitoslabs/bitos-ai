@@ -165,6 +165,405 @@ impl EvalReport {
     }
 }
 
+/// One held-out example prepared for assistant-response likelihood scoring.
+///
+/// `prompt_ids` must encode the chat context up to and including the assistant
+/// generation header; `reference_ids` must encode the reference assistant reply
+/// (including its closing `<|eos|>` token when the tokenizer registers one).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HeldOutItem {
+    pub id: String,
+    pub prompt_ids: Vec<usize>,
+    pub reference_ids: Vec<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+}
+
+/// Per-example held-out assistant response score.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeldOutSampleScore {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub language: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub domain: Option<String>,
+    pub prompt_tokens: usize,
+    pub reference_tokens: usize,
+    pub log_likelihood: f64,
+    pub nll: f64,
+    pub perplexity: f64,
+    pub truncated: bool,
+}
+
+/// Aggregated held-out metrics for a language or domain group.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeldOutGroupScore {
+    pub samples: usize,
+    pub reference_tokens: usize,
+    pub mean_nll: f64,
+    pub perplexity: f64,
+}
+
+/// Held-out evaluation report over `evaluation/seed_eval.jsonl`-style datasets.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct HeldOutEvalReport {
+    pub dataset: String,
+    pub total_samples: usize,
+    pub evaluated_reference_tokens: usize,
+    pub truncated_samples: usize,
+    pub mean_nll: f64,
+    pub perplexity: f64,
+    pub samples: Vec<HeldOutSampleScore>,
+    pub by_language: BTreeMap<String, HeldOutGroupScore>,
+    pub by_domain: BTreeMap<String, HeldOutGroupScore>,
+}
+
+impl HeldOutEvalReport {
+    /// Serialize this held-out report as pretty-printed deterministic JSON.
+    pub fn to_json_pretty(&self) -> TrainResult<String> {
+        serde_json::to_string_pretty(self).map_err(|err| {
+            TrainError::InvalidConfig(format!("failed to serialize held-out eval JSON: {err}"))
+        })
+    }
+
+    /// Render a human-readable Markdown summary for CI/gate logs.
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        let mut md = format!(
+            "# Held-Out Assistant Evaluation\n\n- **Dataset:** `{}`\n- **Samples:** {}\n- **Reference Tokens:** {}\n- **Mean NLL:** {:.4}\n- **Perplexity:** {:.2}\n",
+            self.dataset,
+            self.total_samples,
+            self.evaluated_reference_tokens,
+            self.mean_nll,
+            self.perplexity
+        );
+        if self.truncated_samples > 0 {
+            let _ = writeln!(md, "- **Truncated Samples:** {}", self.truncated_samples);
+        }
+        if !self.by_language.is_empty() {
+            md.push_str("\n## By Language\n\n| Language | Samples | Tokens | Mean NLL | Perplexity |\n|---|---:|---:|---:|---:|\n");
+            for (language, score) in &self.by_language {
+                let _ = writeln!(
+                    md,
+                    "| {} | {} | {} | {:.4} | {:.2} |",
+                    language,
+                    score.samples,
+                    score.reference_tokens,
+                    score.mean_nll,
+                    score.perplexity
+                );
+            }
+        }
+        if !self.by_domain.is_empty() {
+            md.push_str("\n## By Domain\n\n| Domain | Samples | Tokens | Mean NLL | Perplexity |\n|---|---:|---:|---:|---:|\n");
+            for (domain, score) in &self.by_domain {
+                let _ = writeln!(
+                    md,
+                    "| {} | {} | {} | {:.4} | {:.2} |",
+                    domain, score.samples, score.reference_tokens, score.mean_nll, score.perplexity
+                );
+            }
+        }
+        md
+    }
+
+    /// Apply `policy` to this report and return a pass/fail gate report.
+    #[must_use]
+    pub fn check_gate(&self, policy: &EvalGatePolicy) -> EvalGateReport {
+        let mut violations = Vec::new();
+        if let Err(err) = policy.validate() {
+            violations.push(err.to_string());
+        }
+        if self.total_samples < policy.min_samples {
+            violations.push(format!(
+                "held-out samples {} below minimum {}",
+                self.total_samples, policy.min_samples
+            ));
+        }
+        if !self.mean_nll.is_finite() || !self.perplexity.is_finite() {
+            violations.push(format!(
+                "non-finite held-out metrics (mean_nll={}, perplexity={})",
+                self.mean_nll, self.perplexity
+            ));
+        }
+        if let Some(max_nll) = policy.max_mean_nll
+            && self.mean_nll > max_nll
+        {
+            violations.push(format!(
+                "held-out mean NLL {:.4} exceeds gate maximum {:.4}",
+                self.mean_nll, max_nll
+            ));
+        }
+        if let Some(max_ppl) = policy.max_perplexity
+            && self.perplexity > max_ppl
+        {
+            violations.push(format!(
+                "held-out perplexity {:.2} exceeds gate maximum {:.2}",
+                self.perplexity, max_ppl
+            ));
+        }
+        EvalGateReport {
+            passed: violations.is_empty(),
+            policy: policy.clone(),
+            violations,
+            held_out: self.clone(),
+        }
+    }
+}
+
+/// Threshold policy for the held-out evaluation gate.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalGatePolicy {
+    /// Minimum number of held-out records that must be evaluated.
+    #[serde(default = "default_gate_min_samples")]
+    pub min_samples: usize,
+    /// Optional maximum allowed mean assistant NLL (natural log).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mean_nll: Option<f64>,
+    /// Optional maximum allowed held-out assistant perplexity.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_perplexity: Option<f64>,
+}
+
+const fn default_gate_min_samples() -> usize {
+    1
+}
+
+impl Default for EvalGatePolicy {
+    fn default() -> Self {
+        Self {
+            min_samples: default_gate_min_samples(),
+            max_mean_nll: None,
+            max_perplexity: None,
+        }
+    }
+}
+
+impl EvalGatePolicy {
+    /// Validate gate thresholds before evaluation.
+    pub fn validate(&self) -> TrainResult<()> {
+        if self.min_samples == 0 {
+            return Err(TrainError::InvalidConfig(
+                "evaluation gate min_samples must be > 0".into(),
+            ));
+        }
+        if let Some(max_nll) = self.max_mean_nll
+            && (!max_nll.is_finite() || max_nll < 0.0)
+        {
+            return Err(TrainError::InvalidConfig(format!(
+                "evaluation gate max_mean_nll must be finite and >= 0, got {max_nll}"
+            )));
+        }
+        if let Some(max_ppl) = self.max_perplexity
+            && (!max_ppl.is_finite() || max_ppl < 1.0)
+        {
+            return Err(TrainError::InvalidConfig(format!(
+                "evaluation gate max_perplexity must be finite and >= 1, got {max_ppl}"
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Result of applying an [`EvalGatePolicy`] to a [`HeldOutEvalReport`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EvalGateReport {
+    pub passed: bool,
+    pub policy: EvalGatePolicy,
+    pub violations: Vec<String>,
+    pub held_out: HeldOutEvalReport,
+}
+
+impl EvalGateReport {
+    /// Serialize this gate report as pretty-printed deterministic JSON.
+    pub fn to_json_pretty(&self) -> TrainResult<String> {
+        serde_json::to_string_pretty(self).map_err(|err| {
+            TrainError::InvalidConfig(format!("failed to serialize eval gate JSON: {err}"))
+        })
+    }
+
+    /// Render a human-readable Markdown gate report.
+    #[must_use]
+    pub fn to_markdown(&self) -> String {
+        let status = if self.passed { "PASS" } else { "FAIL" };
+        let mut md = format!("# Held-Out Evaluation Gate: {status}\n\n");
+        let max_mean_nll = self
+            .policy
+            .max_mean_nll
+            .map_or_else(|| "none".to_owned(), |value| format!("{value:.4}"));
+        let max_perplexity = self
+            .policy
+            .max_perplexity
+            .map_or_else(|| "none".to_owned(), |value| format!("{value:.2}"));
+        let _ = writeln!(
+            md,
+            "- **Policy:** min_samples={}, max_mean_nll={max_mean_nll}, max_perplexity={max_perplexity}",
+            self.policy.min_samples
+        );
+        if self.violations.is_empty() {
+            md.push_str("- **Violations:** none\n\n");
+        } else {
+            md.push_str("\n## Violations\n\n");
+            for violation in &self.violations {
+                let _ = writeln!(md, "- {violation}");
+            }
+            md.push('\n');
+        }
+        md.push_str(&self.held_out.to_markdown());
+        md
+    }
+}
+
+/// Evaluate held-out chat assistant responses with teacher-forced NLL/perplexity.
+///
+/// Each example is scored by `response_logprob` on the reference assistant tokens.
+/// Overlong examples are truncated from the left of the prompt (never the reference)
+/// to fit `model.config().max_seq_len`.
+#[allow(clippy::too_many_lines)]
+pub fn evaluate_held_out(
+    model: &TransformerLM,
+    dataset: impl Into<String>,
+    items: &[HeldOutItem],
+) -> TrainResult<HeldOutEvalReport> {
+    if items.is_empty() {
+        return Err(TrainError::InvalidConfig(
+            "held-out evaluation dataset contains no records".into(),
+        ));
+    }
+    let max_seq_len = model.config().max_seq_len;
+    let vocab_size = model.config().vocab_size;
+    let mut samples = Vec::with_capacity(items.len());
+    let mut total_logprob = 0.0f64;
+    let mut total_tokens = 0usize;
+    let mut truncated_samples = 0usize;
+    let mut by_language_raw: BTreeMap<String, (usize, usize, f64)> = BTreeMap::new();
+    let mut by_domain_raw: BTreeMap<String, (usize, usize, f64)> = BTreeMap::new();
+
+    for item in items {
+        if item.id.trim().is_empty() {
+            return Err(TrainError::InvalidConfig(
+                "held-out evaluation item id must not be empty".into(),
+            ));
+        }
+        if item.prompt_ids.is_empty() {
+            return Err(TrainError::InvalidConfig(format!(
+                "held-out item `{}` has empty prompt token ids",
+                item.id
+            )));
+        }
+        if item.reference_ids.is_empty() {
+            return Err(TrainError::InvalidConfig(format!(
+                "held-out item `{}` has empty reference token ids",
+                item.id
+            )));
+        }
+        for &token in item.prompt_ids.iter().chain(item.reference_ids.iter()) {
+            if token >= vocab_size {
+                return Err(TrainError::InvalidConfig(format!(
+                    "held-out item `{}` token id {token} out of bounds for vocab_size {vocab_size}",
+                    item.id
+                )));
+            }
+        }
+        let reference_len = item.reference_ids.len();
+        if reference_len >= max_seq_len {
+            return Err(TrainError::InvalidConfig(format!(
+                "held-out item `{}` reference length {reference_len} does not fit max_seq_len {max_seq_len}",
+                item.id
+            )));
+        }
+        let max_prompt = max_seq_len.saturating_sub(reference_len).max(1);
+        let (prompt_slice, truncated) = if item.prompt_ids.len() > max_prompt {
+            let start = item.prompt_ids.len() - max_prompt;
+            (&item.prompt_ids[start..], true)
+        } else {
+            (item.prompt_ids.as_slice(), false)
+        };
+        if truncated {
+            truncated_samples += 1;
+        }
+        let logprob_var = response_logprob(model, prompt_slice, &item.reference_ids)?;
+        let logprob = f64::from(logprob_var.data().sum_all()?);
+        if !logprob.is_finite() {
+            return Err(TrainError::InvalidConfig(format!(
+                "held-out item `{}` produced non-finite log-likelihood",
+                item.id
+            )));
+        }
+        let nll = -logprob / (reference_len as f64);
+        if !nll.is_finite() {
+            return Err(TrainError::InvalidConfig(format!(
+                "held-out item `{}` produced non-finite NLL",
+                item.id
+            )));
+        }
+        let perplexity = nll.exp();
+        total_logprob += logprob;
+        total_tokens += reference_len;
+
+        if let Some(language) = item.language.as_deref().filter(|v| !v.trim().is_empty()) {
+            let entry = by_language_raw
+                .entry(language.to_owned())
+                .or_insert((0, 0, 0.0));
+            entry.0 += 1;
+            entry.1 += reference_len;
+            entry.2 += logprob;
+        }
+        if let Some(domain) = item.domain.as_deref().filter(|v| !v.trim().is_empty()) {
+            let entry = by_domain_raw
+                .entry(domain.to_owned())
+                .or_insert((0, 0, 0.0));
+            entry.0 += 1;
+            entry.1 += reference_len;
+            entry.2 += logprob;
+        }
+        samples.push(HeldOutSampleScore {
+            id: item.id.clone(),
+            language: item.language.clone(),
+            domain: item.domain.clone(),
+            prompt_tokens: prompt_slice.len(),
+            reference_tokens: reference_len,
+            log_likelihood: logprob,
+            nll,
+            perplexity,
+            truncated,
+        });
+    }
+
+    let mean_nll = -total_logprob / (total_tokens as f64);
+    let perplexity = mean_nll.exp();
+    let build_groups = |raw: BTreeMap<String, (usize, usize, f64)>| {
+        raw.into_iter()
+            .map(|(key, (count, tokens, logprob_sum))| {
+                let group_mean_nll = -logprob_sum / (tokens.max(1) as f64);
+                (
+                    key,
+                    HeldOutGroupScore {
+                        samples: count,
+                        reference_tokens: tokens,
+                        mean_nll: group_mean_nll,
+                        perplexity: group_mean_nll.exp(),
+                    },
+                )
+            })
+            .collect()
+    };
+
+    Ok(HeldOutEvalReport {
+        dataset: dataset.into(),
+        total_samples: samples.len(),
+        evaluated_reference_tokens: total_tokens,
+        truncated_samples,
+        mean_nll,
+        perplexity,
+        samples,
+        by_language: build_groups(by_language_raw),
+        by_domain: build_groups(by_domain_raw),
+    })
+}
+
 /// Configurable evaluation suite runner.
 #[derive(Debug, Clone)]
 pub struct EvalSuite {
@@ -496,5 +895,174 @@ mod tests {
         );
         let _ = std::fs::remove_file(json_path);
         let _ = std::fs::remove_file(md_path);
+    }
+
+    fn tiny_eval_model(max_seq_len: usize) -> TransformerLM {
+        let cfg = ModelConfig {
+            vocab_size: 263,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len,
+            rope_theta: 10_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        TransformerLM::new(cfg, 42).unwrap()
+    }
+
+    fn ascii_ids(text: &str) -> Vec<usize> {
+        text.bytes().map(usize::from).collect()
+    }
+
+    #[test]
+    fn held_out_eval_scores_reference_tokens_deterministically() {
+        let model = tiny_eval_model(128);
+        let items = vec![
+            HeldOutItem {
+                id: "seed-eval-1".to_owned(),
+                prompt_ids: ascii_ids("system\nuser\nquestion one\nassistant\n"),
+                reference_ids: ascii_ids("answer one eos"),
+                language: Some("en".to_owned()),
+                domain: Some("garden".to_owned()),
+            },
+            HeldOutItem {
+                id: "seed-eval-2".to_owned(),
+                prompt_ids: ascii_ids("system\nuser\nquestion two\nassistant\n"),
+                reference_ids: ascii_ids("answer two eos"),
+                language: Some("th".to_owned()),
+                domain: Some("garden".to_owned()),
+            },
+        ];
+
+        let report = evaluate_held_out(&model, "evaluation/seed_eval.jsonl", &items).unwrap();
+        let second = evaluate_held_out(&model, "evaluation/seed_eval.jsonl", &items).unwrap();
+        assert_eq!(report, second);
+        assert_eq!(report.dataset, "evaluation/seed_eval.jsonl");
+        assert_eq!(report.total_samples, 2);
+        assert_eq!(report.evaluated_reference_tokens, 28);
+        assert_eq!(report.truncated_samples, 0);
+        assert!(report.mean_nll.is_finite() && report.mean_nll > 0.0);
+        assert!(report.perplexity.is_finite() && report.perplexity > 1.0);
+        assert_eq!(report.samples.len(), 2);
+        assert_eq!(report.samples[0].id, "seed-eval-1");
+        assert_eq!(report.samples[0].reference_tokens, 14);
+        assert_eq!(report.by_language.len(), 2);
+        assert_eq!(report.by_language["en"].samples, 1);
+        assert_eq!(report.by_language["th"].samples, 1);
+        assert_eq!(report.by_domain["garden"].samples, 2);
+        assert_eq!(
+            report.by_domain["garden"].reference_tokens,
+            report.evaluated_reference_tokens
+        );
+
+        let json = report.to_json_pretty().unwrap();
+        let decoded: HeldOutEvalReport = serde_json::from_str(&json).unwrap();
+        assert_eq!(decoded, report);
+        let md = report.to_markdown();
+        assert!(md.contains("Held-Out Assistant Evaluation"));
+        assert!(md.contains("By Language"));
+        assert!(md.contains("By Domain"));
+    }
+
+    #[test]
+    fn held_out_gate_enforces_thresholds_and_reports_violations() {
+        let model = tiny_eval_model(128);
+        let items = vec![HeldOutItem {
+            id: "gate-1".to_owned(),
+            prompt_ids: ascii_ids("prompt\n"),
+            reference_ids: ascii_ids("reference reply"),
+            language: Some("lo".to_owned()),
+            domain: Some("business".to_owned()),
+        }];
+        let report = evaluate_held_out(&model, "heldout", &items).unwrap();
+
+        let passing = report.check_gate(&EvalGatePolicy {
+            min_samples: 1,
+            max_mean_nll: Some(report.mean_nll + 1.0),
+            max_perplexity: Some(report.perplexity * 2.0),
+        });
+        assert!(passing.passed);
+        assert_eq!(passing.violations.len(), 0);
+        assert!(passing.to_markdown().contains("PASS"));
+        let parsed: EvalGateReport =
+            serde_json::from_str(&passing.to_json_pretty().unwrap()).unwrap();
+        assert_eq!(parsed, passing);
+
+        let failing = report.check_gate(&EvalGatePolicy {
+            min_samples: 2,
+            max_mean_nll: Some(0.0),
+            max_perplexity: Some(1.0),
+        });
+        assert!(!failing.passed);
+        assert_eq!(failing.violations.len(), 3);
+        let rendered = failing.to_markdown();
+        assert!(rendered.contains("FAIL"));
+        assert!(rendered.contains("below minimum 2"));
+        assert!(rendered.contains("mean NLL"));
+        assert!(rendered.contains("perplexity"));
+
+        assert!(
+            EvalGatePolicy {
+                min_samples: 0,
+                ..EvalGatePolicy::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            EvalGatePolicy {
+                max_mean_nll: Some(f64::NAN),
+                ..EvalGatePolicy::default()
+            }
+            .validate()
+            .is_err()
+        );
+        assert!(
+            EvalGatePolicy {
+                max_perplexity: Some(0.5),
+                ..EvalGatePolicy::default()
+            }
+            .validate()
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn held_out_eval_truncates_prompt_and_rejects_invalid_inputs() {
+        let model = tiny_eval_model(32);
+        let long_prompt = "x".repeat(100);
+        let item = HeldOutItem {
+            id: "long-1".to_owned(),
+            prompt_ids: ascii_ids(&long_prompt),
+            reference_ids: ascii_ids("short"),
+            language: None,
+            domain: None,
+        };
+        let report = evaluate_held_out(&model, "heldout", &[item]).unwrap();
+        assert_eq!(report.truncated_samples, 1);
+        assert!(report.samples[0].truncated);
+        assert!(report.samples[0].prompt_tokens <= 27);
+        assert!(report.to_markdown().contains("Truncated Samples"));
+
+        assert!(evaluate_held_out(&model, "heldout", &[]).is_err());
+        let too_long = HeldOutItem {
+            id: "too-long".to_owned(),
+            prompt_ids: ascii_ids("p"),
+            reference_ids: ascii_ids(&"r".repeat(32)),
+            language: None,
+            domain: None,
+        };
+        assert!(evaluate_held_out(&model, "heldout", &[too_long]).is_err());
+        let bad_token = HeldOutItem {
+            id: "bad-token".to_owned(),
+            prompt_ids: vec![999],
+            reference_ids: ascii_ids("r"),
+            language: None,
+            domain: None,
+        };
+        assert!(evaluate_held_out(&model, "heldout", &[bad_token]).is_err());
     }
 }

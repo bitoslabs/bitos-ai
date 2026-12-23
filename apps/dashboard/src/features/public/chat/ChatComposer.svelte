@@ -413,7 +413,7 @@
     ></textarea>
 
     <div class="flex items-center justify-between gap-2 px-1 pb-0.5 pt-1">
-      <div class="flex min-w-0 flex-1 items-center gap-0.5 overflow-x-auto">
+      <div class="flex min-w-0 flex-1 flex-wrap items-center gap-0.5">
         <input
           bind:this={imageInputEl}
           type="file"

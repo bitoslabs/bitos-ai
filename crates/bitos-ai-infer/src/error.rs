@@ -24,6 +24,10 @@ pub enum InferError {
     #[error("inference request cancelled")]
     Cancelled,
 
+    /// Requested inference operation is not supported by the selected model backend.
+    #[error("unsupported inference operation: {0}")]
+    Unsupported(String),
+
     /// AI agent runtime, tool, sandbox, or memory error.
     #[error("agent error: {0}")]
     Agent(String),

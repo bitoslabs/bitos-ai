@@ -7,7 +7,7 @@
 use bitos_ai_core::Tensor;
 use bitos_ai_model::{ModelConfig, ModelKvCache, TransformerLM};
 
-use crate::error::InferResult;
+use crate::error::{InferError, InferResult};
 
 /// Causal language model consumed by inference engines.
 ///
@@ -32,6 +32,20 @@ pub trait InferenceModel: Send + Sync {
         seq_len: usize,
         cache: &mut ModelKvCache,
     ) -> InferResult<Tensor>;
+
+    /// Run an uncached forward pass returning final normalized hidden states
+    /// `[batch_size, seq_len, d_model]` for embedding extraction.
+    fn forward_hidden(
+        &self,
+        token_ids: &[usize],
+        batch_size: usize,
+        seq_len: usize,
+    ) -> InferResult<Tensor> {
+        let _ = (token_ids, batch_size, seq_len);
+        Err(InferError::Unsupported(
+            "model does not expose hidden states for embeddings".into(),
+        ))
+    }
 }
 
 impl InferenceModel for TransformerLM {
@@ -48,5 +62,15 @@ impl InferenceModel for TransformerLM {
     ) -> InferResult<Tensor> {
         let logits = self.forward_with_cache(token_ids, batch_size, seq_len, cache)?;
         Ok(logits.data().clone())
+    }
+
+    fn forward_hidden(
+        &self,
+        token_ids: &[usize],
+        batch_size: usize,
+        seq_len: usize,
+    ) -> InferResult<Tensor> {
+        let hidden = TransformerLM::forward_hidden(self, token_ids, batch_size, seq_len)?;
+        Ok(hidden.data().clone())
     }
 }

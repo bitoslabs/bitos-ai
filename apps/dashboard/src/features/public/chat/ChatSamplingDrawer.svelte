@@ -2,6 +2,7 @@
   import { Dices, Info, RotateCcw, SlidersHorizontal, Sparkles, Thermometer } from "@lucide/svelte";
   import Button from "$components/Button.svelte";
   import Modal from "$components/Modal.svelte";
+  import type { ModelInfo } from "$lib/types";
   import { cn } from "$lib/utils";
 
   let {
@@ -11,6 +12,8 @@
     maxTokens = $bindable(512),
     modelOverride = $bindable(""),
     seedInput = $bindable(""),
+    availableModels = [],
+    modelsLoading = false,
     effectiveModelLabel = "default",
     onreset,
   }: {
@@ -20,9 +23,23 @@
     maxTokens?: number;
     modelOverride?: string;
     seedInput?: string;
+    availableModels?: ModelInfo[];
+    modelsLoading?: boolean;
     effectiveModelLabel?: string;
     onreset?: () => void;
   } = $props();
+
+  function formatModelOption(m: ModelInfo): string {
+    const parts: string[] = [m.id];
+    if (typeof m.context_length === "number" && m.context_length > 0) {
+      parts.push(`${m.context_length} ctx`);
+    }
+    if (typeof m.quantization === "string" && m.quantization) parts.push(m.quantization);
+    if (typeof m.size_bytes === "number" && m.size_bytes > 0) {
+      parts.push(`${(m.size_bytes / (1024 * 1024)).toFixed(1)} MiB`);
+    }
+    return parts.join(" · ");
+  }
 
   const presets = [
     { id: "precise", label: "Precise", hint: "Deterministic", temperature: 0.2, topP: 0.8, maxTokens: 512 },
@@ -213,16 +230,37 @@
           {/each}
         </div>
       </div>
-      <label class="block">
-        <span class="mb-1.5 block text-xs font-semibold text-fg">Model override</span>
+      <div class="space-y-1.5">
+        <div class="flex items-center justify-between gap-2">
+          <label for="chat-model-select" class="text-xs font-semibold text-fg">Model</label>
+          {#if modelsLoading}
+            <span class="font-mono text-[9.5px] text-muted-2">Loading /v1/models…</span>
+          {:else if availableModels.length > 0}
+            <span class="font-mono text-[9.5px] text-muted-2">{availableModels.length} from /v1/models</span>
+          {/if}
+        </div>
+        {#if availableModels.length > 0}
+          <select
+            id="chat-model-select"
+            class="input font-mono text-[12px]"
+            value={modelOverride}
+            onchange={(e) => (modelOverride = (e.currentTarget as HTMLSelectElement).value)}
+          >
+            <option value="">Auto ({effectiveModelLabel})</option>
+            {#each availableModels as m (m.id)}
+              <option value={m.id}>{formatModelOption(m)}</option>
+            {/each}
+          </select>
+        {/if}
         <input
           id="chat-model"
           type="text"
           class="input font-mono placeholder:italic"
           placeholder={`Auto (${effectiveModelLabel})`}
+          aria-label="Model override"
           bind:value={modelOverride}
         />
-      </label>
+      </div>
       <div>
         <label for="chat-seed" class="mb-1.5 block text-xs font-semibold text-fg">Seed</label>
         <div class="relative flex items-center">

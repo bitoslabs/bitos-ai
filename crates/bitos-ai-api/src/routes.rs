@@ -16,7 +16,7 @@ use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Json, Router};
-use bitos_ai_infer::{StreamChunk, TokenStream};
+use bitos_ai_infer::{EmbeddingConfig, EmbeddingPooling, StreamChunk, TokenStream};
 use bitos_ai_model::ModelManifestEntry;
 use bitos_ai_net::marketplace::MarketplaceCoordinator;
 use bitos_ai_store::Store;
@@ -34,8 +34,9 @@ use crate::runtime::{ModelRuntime, ModelRuntimeStatus};
 use crate::dto::{
     ChatChoice, ChatChunkChoice, ChatChunkDelta, ChatCompletionChunk, ChatCompletionRequest,
     ChatCompletionResponse, CompletionChoice, CompletionChunk, CompletionChunkChoice,
-    CompletionRequest, CompletionResponse, ErrorDetail, ErrorResponse, HealthResponse, ModelObject,
-    ModelsListResponse, OpenAiChatMessage, UsageInfo, finish_reason_str,
+    CompletionRequest, CompletionResponse, EmbeddingObject, EmbeddingRequest, EmbeddingResponse,
+    EmbeddingUsage, ErrorDetail, ErrorResponse, HealthResponse, ModelObject, ModelsListResponse,
+    OpenAiChatMessage, UsageInfo, finish_reason_str,
 };
 use crate::error::{ApiError, ApiResult};
 use crate::security::{
@@ -410,6 +411,7 @@ pub fn build_router_with_security(state: AppState, security: SecurityConfig) -> 
         )
         .route("/v1/completions", post(completions_handler))
         .route("/v1/chat/completions", post(chat_completions_handler))
+        .route("/v1/embeddings", post(embeddings_handler))
         .route(
             "/v1/marketplace/workers",
             get(crate::marketplace::list_workers).post(crate::marketplace::register_worker),
@@ -1353,6 +1355,73 @@ async fn chat_completions_handler(
     Ok(with_response_model(response, model_name))
 }
 
+async fn embeddings_handler(
+    State(state): State<AppState>,
+    Json(req): Json<EmbeddingRequest>,
+) -> Result<Response, HttpApiError> {
+    let texts = req.input.into_texts();
+    if texts.is_empty() {
+        return Err(ApiError::BadRequest("input must not be empty".into()).into());
+    }
+    if let Some((index, _)) = texts.iter().enumerate().find(|(_, text)| text.is_empty()) {
+        return Err(
+            ApiError::BadRequest(format!("input at index {index} must not be empty")).into(),
+        );
+    }
+    let pooling = match req.pooling.as_deref() {
+        Some(raw) => {
+            EmbeddingPooling::parse(raw).map_err(|err| ApiError::BadRequest(err.to_string()))?
+        }
+        None => EmbeddingPooling::default(),
+    };
+    let config = EmbeddingConfig {
+        pooling,
+        normalize: req.normalize.unwrap_or(true),
+        max_seq_len: None,
+    };
+
+    let (model_name, service) = state.resolve_service(req.model.as_deref()).await?;
+    let svc = Arc::clone(&service);
+    let input_count = texts.len();
+
+    // Rule #7: offload compute to blocking thread pool.
+    let output = tokio::task::spawn_blocking(move || svc.embed(&texts, &config))
+        .await
+        .map_err(|err| ApiError::Server(format!("embedding worker panicked: {err}")))??;
+
+    state
+        .metrics
+        .add_tokens(&model_name, "prompt", output.prompt_tokens);
+    let data = output
+        .embeddings
+        .into_iter()
+        .enumerate()
+        .map(|(index, embedding)| EmbeddingObject {
+            object: "embedding".to_owned(),
+            embedding,
+            index,
+        })
+        .collect::<Vec<_>>();
+    if data.len() != input_count {
+        return Err(ApiError::Server(format!(
+            "embedding service returned {} vectors for {input_count} inputs",
+            data.len()
+        ))
+        .into());
+    }
+    let response = Json(EmbeddingResponse {
+        object: "list".to_owned(),
+        data,
+        model: model_name.clone(),
+        usage: EmbeddingUsage {
+            prompt_tokens: output.prompt_tokens,
+            total_tokens: output.prompt_tokens,
+        },
+    })
+    .into_response();
+    Ok(with_response_model(response, model_name))
+}
+
 #[cfg(test)]
 mod tests {
     use axum::body::Body;
@@ -1837,6 +1906,80 @@ mod tests {
             .unwrap();
         let bad_response = app.oneshot(bad_req).await.unwrap();
         assert_eq!(bad_response.status(), StatusCode::BAD_REQUEST);
+    }
+
+    #[tokio::test]
+    async fn embeddings_endpoint_returns_deterministic_openai_json() {
+        let app = test_router();
+        let request = Request::post("/v1/embeddings")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"input":["BitOS Intelligence","ສະບາຍດີ ພາສາລາວ"],"pooling":"mean","normalize":true}"#,
+            ))
+            .unwrap();
+        let response = app.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let bytes = response.into_body().collect().await.unwrap().to_bytes();
+        let first: EmbeddingResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(first.object, "list");
+        assert_eq!(first.model, "bitos-nano-test");
+        assert_eq!(first.data.len(), 2);
+        assert_eq!(first.data[0].object, "embedding");
+        assert_eq!(first.data[0].index, 0);
+        assert_eq!(first.data[1].index, 1);
+        assert_eq!(first.data[0].embedding.len(), 32);
+        assert!(first.usage.prompt_tokens > 0);
+        assert_eq!(first.usage.total_tokens, first.usage.prompt_tokens);
+        for item in &first.data {
+            let norm = item
+                .embedding
+                .iter()
+                .map(|value| value * value)
+                .sum::<f32>()
+                .sqrt();
+            assert!((norm - 1.0).abs() < 1e-4);
+        }
+
+        // Same request yields identical vectors.
+        let second_req = Request::post("/v1/embeddings")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"input":["BitOS Intelligence","ສະບາຍດີ ພາສາລາວ"],"pooling":"mean","normalize":true}"#,
+            ))
+            .unwrap();
+        let second_reply = app.clone().oneshot(second_req).await.unwrap();
+        let bytes = second_reply.into_body().collect().await.unwrap().to_bytes();
+        let second: EmbeddingResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(first.data, second.data);
+
+        // Single-string input is accepted and non-normalized vectors are returned when asked.
+        let single_req = Request::post("/v1/embeddings")
+            .header("content-type", "application/json")
+            .body(Body::from(
+                r#"{"input":"single text","normalize":false,"pooling":"last_token"}"#,
+            ))
+            .unwrap();
+        let single_reply = app.clone().oneshot(single_req).await.unwrap();
+        assert_eq!(single_reply.status(), StatusCode::OK);
+        let bytes = single_reply.into_body().collect().await.unwrap().to_bytes();
+        let single: EmbeddingResponse = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(single.data.len(), 1);
+        assert_eq!(single.data[0].index, 0);
+
+        // Validation and model errors use OpenAI error shapes.
+        let empty_req = Request::post("/v1/embeddings")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"input":[]}"#))
+            .unwrap();
+        let empty_reply = app.clone().oneshot(empty_req).await.unwrap();
+        assert_eq!(empty_reply.status(), StatusCode::BAD_REQUEST);
+
+        let missing = Request::post("/v1/embeddings")
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"model":"missing","input":"hello"}"#))
+            .unwrap();
+        let missing_reply = app.oneshot(missing).await.unwrap();
+        assert_eq!(missing_reply.status(), StatusCode::NOT_FOUND);
     }
 
     fn encode_base64_for_test(bytes: &[u8]) -> String {

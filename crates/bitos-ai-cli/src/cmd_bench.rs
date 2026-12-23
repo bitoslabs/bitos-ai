@@ -45,7 +45,7 @@ pub fn run_bench(args: &BenchArgs) -> Result<()> {
 
     let loaded = crate::model_io::load_local_model(
         Some(std::path::Path::new(&args.model)),
-        None,
+        args.tokenizer.as_deref(),
         "bitos-nano-demo",
     )?;
 

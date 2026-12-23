@@ -5,8 +5,8 @@
 use std::sync::Arc;
 
 use bitos_ai_infer::{
-    GenerationEngine, GenerationOutput, InferenceModel, SamplingConfig, TokenStream,
-    generate_stream,
+    EmbeddingConfig, EmbeddingEngine, EmbeddingOutput, GenerationEngine, GenerationOutput,
+    InferenceModel, SamplingConfig, TokenStream, generate_stream,
 };
 use bitos_ai_tokenizer::{ChatMessage, ChatRole, ChatTemplate, SpecialTokenLookup, Tokenizer};
 
@@ -52,6 +52,16 @@ pub trait InferenceService: Send + Sync {
     ///
     /// Dropping the returned [`TokenStream`] immediately cancels backend compute.
     fn complete_stream(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<TokenStream>;
+
+    /// Compute embeddings for `texts` (OpenAI `/v1/embeddings`).
+    ///
+    /// Services that do not support hidden-state extraction return an error.
+    fn embed(&self, texts: &[String], config: &EmbeddingConfig) -> ApiResult<EmbeddingOutput> {
+        let _ = (texts, config);
+        Err(ApiError::BadRequest(
+            "this model service does not support embeddings".into(),
+        ))
+    }
 }
 
 /// Local in-process inference service backed by an [`InferenceModel`] and a [`Tokenizer`].
@@ -168,5 +178,10 @@ where
             prompt.to_owned(),
             config.clone(),
         ))
+    }
+
+    fn embed(&self, texts: &[String], config: &EmbeddingConfig) -> ApiResult<EmbeddingOutput> {
+        let engine = EmbeddingEngine::new(self.model.as_ref(), self.tokenizer.as_ref());
+        Ok(engine.embed(texts, config)?)
     }
 }

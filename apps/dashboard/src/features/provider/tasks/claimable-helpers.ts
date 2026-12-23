@@ -18,10 +18,19 @@ export const WOT_TRUST_BPS = 8000;
 export interface TaskView {
   job: JobRecord;
   mode: TaskMode;
-  reputationBps: number;
+  /** Mean NIP-32 reputation in bps, or null when no label exists for the requester. */
+  reputationBps: number | null;
+  /** Number of distinct raters behind the reputation (0 when unknown). */
+  reputationReviews: number;
   trusted: boolean;
   deadlineAt: number;
   matchesRule: boolean;
+}
+
+export interface RequesterReputation {
+  bps: number;
+  trusted: boolean;
+  reviews: number;
 }
 
 export interface TaskFilters {
@@ -39,15 +48,6 @@ export interface ModeCounts {
   pool: number;
 }
 
-export function hashString(input: string): number {
-  let hash = 2166136261;
-  for (let i = 0; i < input.length; i += 1) {
-    hash ^= input.charCodeAt(i);
-    hash = Math.imul(hash, 16777619);
-  }
-  return hash >>> 0;
-}
-
 export function taskMode(job: JobRecord): TaskMode {
   if (job.split) return "pool";
   return job.bidSats > 0 ? "paid" : "free";
@@ -57,12 +57,6 @@ export function modeLabel(mode: TaskMode): string {
   if (mode === "free") return "FREE";
   if (mode === "pool") return "POOL";
   return "PAID";
-}
-
-/** Deterministic local reputation mock (7,200–9,999 bps) for requesters without backend reputation data. */
-export function requesterReputation(requester: string): number {
-  const seed = requester.trim() || "anonymous";
-  return 7200 + (hashString(seed) % 2800);
 }
 
 export function taskDeadline(job: JobRecord): number {
@@ -77,16 +71,25 @@ export function ruleMatches(job: JobRecord, rule: AutoAcceptRule): boolean {
   return true;
 }
 
-export function buildTaskViews(jobs: JobRecord[], rule: AutoAcceptRule): TaskView[] {
+/**
+ * Build task views. `lookupReputation` must return real NIP-32-derived data (or
+ * null when unknown) — unknown requesters are never assigned a fabricated score.
+ */
+export function buildTaskViews(
+  jobs: JobRecord[],
+  rule: AutoAcceptRule,
+  lookupReputation: (pubkey: string) => RequesterReputation | null = () => null,
+): TaskView[] {
   return jobs
     .filter((job) => job.status === "submitted")
     .map((job) => {
-      const reputationBps = requesterReputation(job.requester);
+      const rep = lookupReputation(job.requester);
       return {
         job,
         mode: taskMode(job),
-        reputationBps,
-        trusted: reputationBps >= WOT_TRUST_BPS,
+        reputationBps: rep ? rep.bps : null,
+        reputationReviews: rep?.reviews ?? 0,
+        trusted: rep?.trusted === true,
         deadlineAt: taskDeadline(job),
         matchesRule: ruleMatches(job, rule),
       };
@@ -158,7 +161,7 @@ export function exportAutoAcceptJson(rule: AutoAcceptRule): string {
       minBidSats: rule.minBidSats,
       modes: rule.modes,
       maxPayloadKb: rule.maxPayloadKb,
-      note: "Local provider rule preview — backend worker claim endpoint is pending.",
+      note: "Local provider rule preview; claiming still requires the bitos-ai worker (POST /v1/marketplace/jobs).",
     },
     null,
     2,

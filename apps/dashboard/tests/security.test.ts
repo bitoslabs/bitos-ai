@@ -109,7 +109,13 @@ describe("localStorage secret redaction", () => {
       values.push(localStorage.getItem(key) ?? "");
     }
     keys.sort();
-    expect(keys).toEqual(["bitos.endpoints", "bitos.relays", "bitos.ui"]);
+    expect(keys).toEqual([
+      "bitos.activeEndpointId",
+      "bitos.endpoints",
+      "bitos.identity",
+      "bitos.relays",
+      "bitos.ui",
+    ]);
 
     const allLocal = `${keys.join("\n")}\n${values.join("\n")}`;
     expect(allLocal).not.toContain(secretApiKey);

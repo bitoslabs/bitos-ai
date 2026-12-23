@@ -28,6 +28,7 @@
     formatTime,
     shortKey,
   } from "$lib/utils";
+  import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
   import { ui } from "$state/ui.svelte";
   import {
@@ -60,6 +61,17 @@
   const canSimulate = $derived(job ? !isTerminalStatus(job.status) : false);
   const progressPct = $derived(job ? Math.max(0, Math.min(100, Math.round(job.progress * 100))) : 0);
   const receiptIsUrl = $derived(job?.receiptRef ? /^https?:\/\//i.test(job.receiptRef) : false);
+  // Demo fixtures can be advanced offline; real jobs only expose real API actions.
+  const isDemoJob = $derived(Boolean(job && (jobs.demoMode || job.id.startsWith("demo-"))));
+  const canCancelReal = $derived(
+    Boolean(job) && !isDemoJob && !isTerminalStatus(job?.status ?? "submitted"),
+  );
+  let cancelBusy = $state(false);
+  let confirmCancel = $state(false);
+  let providerBusy = $state(false);
+  let resultOutput = $state("");
+  let failReason = $state("");
+  let showProviderPanel = $state(false);
 
   function progressColor(status: JobRecord["status"]): string {
     if (status === "failed") return "var(--err)";
@@ -116,6 +128,118 @@
     });
   }
 
+  /** Cancel an active job via marketplace API and/or NIP-09 `kind:5` relay event. */
+  async function cancelRealJob(): Promise<void> {
+    if (!job || cancelBusy) return;
+    if (!confirmCancel) {
+      confirmCancel = true;
+      return;
+    }
+    cancelBusy = true;
+    try {
+      let apiOk = false;
+      let nostrOk = false;
+      try {
+        await auth.api.cancelMarketplaceJob(job.id);
+        apiOk = true;
+      } catch (err) {
+        if (!job.nostrEventId || !auth.permissions.canSign) throw err;
+      }
+      if (job.nostrEventId && auth.permissions.canSign) {
+        nostrOk = await jobs.cancelRelayJob(job.id).catch(() => false);
+      }
+      if (!apiOk && !nostrOk) {
+        throw new Error("Could not cancel job on API or Nostr relays.");
+      }
+      jobs.updateJob(
+        job.id,
+        { status: apiOk ? "refunded" : "cancelled", progress: 0 },
+        {
+          label:
+            apiOk && nostrOk
+              ? "Cancelled · API refunded & kind:5 broadcast"
+              : apiOk
+                ? "Cancelled · escrow refunded by marketplace API"
+                : "Cancelled · kind:5 broadcast to relays",
+        },
+      );
+      ui.toast("Job cancelled", {
+        tone: "success",
+        description: nostrOk ? "NIP-09 kind:5 event broadcast." : "Escrow refunded by the marketplace API.",
+        dedupeKey: "job-cancel",
+      });
+    } catch (error) {
+      ui.toast("Cancel failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Unknown error",
+        dedupeKey: "job-cancel-error",
+      });
+    } finally {
+      cancelBusy = false;
+      confirmCancel = false;
+    }
+  }
+
+  async function claimAsProvider(): Promise<void> {
+    if (!job || providerBusy) return;
+    if (!auth.permissions.canSign) {
+      ui.authDialogOpen = true;
+      return;
+    }
+    providerBusy = true;
+    try {
+      await jobs.claimTask(job.id);
+      showProviderPanel = true;
+      ui.toast("Claimed task (kind:7000)", { tone: "success" });
+    } catch (error) {
+      ui.toast("Claim failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Unknown error",
+      });
+    } finally {
+      providerBusy = false;
+    }
+  }
+
+  async function publishResultAsProvider(): Promise<void> {
+    if (!job || providerBusy || !resultOutput.trim()) return;
+    providerBusy = true;
+    try {
+      await jobs.submitTaskResult(job.id, resultOutput);
+      resultOutput = "";
+      showProviderPanel = false;
+      ui.toast("Result published", {
+        tone: "success",
+        description: job.e2ee ? "Encrypted NIP-44 result sent." : "kind:6000/6050 published to relays.",
+      });
+    } catch (error) {
+      ui.toast("Result publish failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Unknown error",
+      });
+    } finally {
+      providerBusy = false;
+    }
+  }
+
+  async function failAsProvider(): Promise<void> {
+    if (!job || providerBusy) return;
+    providerBusy = true;
+    try {
+      await jobs.failTask(job.id, failReason || "Worker reported failure.");
+      failReason = "";
+      showProviderPanel = false;
+      ui.toast("Failure published (kind:7000)", { tone: "warning" });
+    } catch (error) {
+      ui.toast("Fail report failed", {
+        tone: "error",
+        description: error instanceof Error ? error.message : "Unknown error",
+      });
+    } finally {
+      providerBusy = false;
+    }
+  }
+
   function refundJob(): void {
     if (!job) return;
     jobs.updateJob(
@@ -146,19 +270,40 @@
   {#snippet footer()}
     {#if job}
       <div class="mr-auto flex min-w-0 flex-col gap-0.5">
-        {#if canSimulate}
-          <span class="text-[10.5px] text-muted-2">Demo/local jobs can be advanced offline.</span>
+        {#if isDemoJob && canSimulate}
+          <span class="text-[10.5px] text-muted-2">Demo fixtures can be advanced offline.</span>
+        {:else if canCancelReal}
+          <span class="text-[10.5px] text-muted-2">
+            {confirmCancel ? "Click again to confirm the refund." : "Cancel asks the API to refund escrow."}
+          </span>
         {:else}
           <span class="text-[10.5px] text-muted-2">Job reached a terminal state.</span>
         {/if}
       </div>
       <Button variant="outline" icon={Wallet} onclick={() => router.navigate("/wallet")}>Wallet</Button>
-      {#if canSimulate}
+      {#if isDemoJob && canSimulate}
         <Button variant="ghost" size="sm" icon={CircleExclamationPoint} onclick={simulateFailure}>
           Simulate failure
         </Button>
         <Button variant="primary" icon={Play} onclick={simulate}>Simulate progress</Button>
-      {:else if job.status === "failed"}
+      {:else if canCancelReal}
+        <Button
+          variant="outline"
+          size="sm"
+          loading={providerBusy}
+          onclick={() => (showProviderPanel = !showProviderPanel)}
+        >
+          {showProviderPanel ? "Hide provider" : "Respond"}
+        </Button>
+        <Button
+          variant={confirmCancel ? "primary" : "outline"}
+          icon={CircleDollarSign}
+          loading={cancelBusy}
+          onclick={() => void cancelRealJob()}
+        >
+          {confirmCancel ? "Confirm cancel & refund" : "Cancel & refund"}
+        </Button>
+      {:else if isDemoJob && job.status === "failed"}
         <Button variant="outline" icon={CircleDollarSign} onclick={refundJob}>Simulate refund</Button>
       {/if}
     {/if}
@@ -398,6 +543,54 @@
           </p>
         {/if}
       </div>
+
+      {#if showProviderPanel && canCancelReal}
+        <div class="space-y-3 rounded-[var(--radius-widget)] border border-[var(--accent-border)] bg-accent-soft/40 p-3.5">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <h3 class="text-xs font-semibold text-fg">Provider response</h3>
+            {#if job.status === "submitted"}
+              <Button variant="outline" size="sm" loading={providerBusy} onclick={() => void claimAsProvider()}>
+                Claim (kind:7000)
+              </Button>
+            {/if}
+          </div>
+          <label class="block">
+            <span class="mb-1 block text-[11px] font-medium text-muted">
+              Result output {job.e2ee ? "(encrypted via NIP-44)" : "(kind:6000/6050)"}
+            </span>
+            <textarea
+              class="input min-h-[84px] resize-y font-mono text-xs"
+              placeholder="Paste or type the completed job output…"
+              bind:value={resultOutput}
+            ></textarea>
+          </label>
+          <div class="flex flex-wrap items-center justify-end gap-2">
+            <input
+              class="input h-8 min-w-0 flex-1 text-xs"
+              placeholder="Optional failure reason…"
+              bind:value={failReason}
+              aria-label="Failure reason"
+            />
+            <Button
+              variant="ghost"
+              size="sm"
+              loading={providerBusy}
+              onclick={() => void failAsProvider()}
+            >
+              Report failed
+            </Button>
+            <Button
+              variant="primary"
+              size="sm"
+              disabled={!resultOutput.trim()}
+              loading={providerBusy}
+              onclick={() => void publishResultAsProvider()}
+            >
+              Publish result
+            </Button>
+          </div>
+        </div>
+      {/if}
     </div>
   {/if}
 </Drawer>

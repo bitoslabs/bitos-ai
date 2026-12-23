@@ -113,6 +113,32 @@ Run `make help` to print all targets.
 | `make pipeline` | `tokenizer` → `data` → `train` |
 | `make e2e-local` | `pipeline` + non-interactive chat smoke |
 | `make eval` | Evaluate `MODEL` with `--suite` |
+| `make seed-checkpoint` | Verify hashes + held-out gate + write checkpoint provenance manifest |
+| `make seed-checkpoint-publish` | Verify manifest and publish via Blossom/Nostr (`CHECKPOINT_ARGS=...`) |
+| `make seed-checkpoint-selftest` | Offline checkpoint manifest/publish pipeline self-test |
+| `make seed-domain` | Train/gate per-domain LoRA adapters (`DOMAIN=all` or comma list) |
+| `make seed-domain-merge` | Merge domain adapters with Linear/TIES/DARE and gate |
+| `make seed-domain-publish` | Publish gated domain adapters to the LoRA Swarm |
+| `make seed-domain-selftest` | Offline domain LoRA pipeline self-test |
+| `make seed-instruct` | Run base+identity SFT, gate, and manifest `bitos-seed-instruct` |
+| `make seed-instruct-publish` | Publish the instruct manifest via Blossom/Nostr |
+| `make seed-instruct-selftest` | Offline instruct SFT pipeline self-test |
+| `make seed-thla` | Curate Thai/Lao splits, SFT, gate, and manifest `bitos-seed-thla` |
+| `make seed-thla-publish` | Publish the THLA manifest via Blossom/Nostr |
+| `make seed-thla-selftest` | Offline THLA specialization pipeline self-test |
+| `make seed-quantize` | Quantize/gate/manifest `q8_0`,`q4_0`,`q4_k` `.btq` variants with unchanged IDs |
+| `make seed-quantize-publish` | Publish one gated variant manifest via Blossom/Nostr |
+| `make seed-quantize-selftest` | Offline quantized variants pipeline self-test |
+| `make seed-audit` | Audit seed dataset schema, hashes, leakage, balance and review status |
+| `make seed-audit-selftest` | Offline seed data audit self-test |
+| `make seed-review-export` | Export editable human-review CSV/JSONL queue with audit flags |
+| `make seed-review-import` | Import review decisions/edits into reviewed split copies |
+| `make seed-review-selftest` | Offline review kit self-test |
+| `make seed-dataset-release` | Build deterministic dataset archive + release manifest |
+| `make seed-dataset-release-publish` | Verify and publish dataset release via Blossom/Nostr |
+| `make seed-dataset-release-selftest` | Offline dataset release pipeline self-test |
+| `make seed-sft-experiment` | Sweep SFT/LoRA recipes against held-out gate and save best checkpoint |
+| `make seed-sft-experiment-selftest` | Offline SFT experiment harness self-test |
 | `make chat` / `make chat-demo` | Interactive local chat with built-in demo model |
 | `make chat-model` | Interactive local chat with `MODEL` + tokenizer |
 | `make serve` | Start HTTP API server with `MODEL` |
@@ -373,6 +399,325 @@ Suites: `all | ppl | en | th | lo | th-en | reasoning | hallucination`.
 `vocab_size` matches the model config. If no `--tokenizer` is given, it looks
 for sidecar files next to the model: `tokenizer.json` or
 `<model-stem>.tokenizer.json`.
+
+### Seed data quality audit
+
+`scripts/seed_data_audit.py` checks schema/roles, canonical system prompts,
+metadata/license/review fields, manifest counts/hashes, duplicate and
+near-duplicate examples, train/eval leakage, pretrain/eval overlap, domain
+balance, language coverage, and eval domain gaps:
+
+```bash
+python3 scripts/seed_data_audit.py --self-test
+python3 scripts/seed_data_audit.py --dataset data/bitos_seed/v0.1 \
+  --output /tmp/seed-audit.json --markdown /tmp/seed-audit.md
+make seed-audit-selftest
+make seed-audit
+```
+
+Current Seed package audit: **PASS** (0 errors, 4 warnings: garden share 14.8%
+vs 20%, eval missing business/general_instruct/thai_lao, 177 records pending
+human review, 1 near-duplicate training pair). `--fail-on-warnings` enables a
+strict CI gate.
+
+### SFT/LoRA recipe sweep
+
+`scripts/seed_sft_experiment.py` evaluates deterministic candidate recipes
+(`name:mode:steps:lr:warmup[:rank:alpha:dropout]`) from a checkpoint, ranks them
+by the held-out gate, and saves the best checkpoint:
+
+```bash
+python3 scripts/seed_sft_experiment.py --self-test
+python3 scripts/seed_sft_experiment.py run \
+  --base-model data/seed.safetensors \
+  --work-dir data/seed_experiments --gate-min-records 12
+
+# Custom candidates (repeatable --recipe)
+python3 scripts/seed_sft_experiment.py run \
+  --recipe full_10:full:10:5e-5:3 \
+  --recipe lora_40:lora:40:5e-5:8:8:16:0 \
+  --work-dir data/seed_experiments --gate-min-records 12
+
+make seed-sft-experiment-selftest
+make seed-sft-experiment SFT_EXPERIMENT_ARGS="--gate-min-records 12"
+```
+
+Latest sweep against `data/seed.safetensors` (baseline NLL `9.3786`, ppl
+`11,832.87`): best `lora_20_lr1e-4` at NLL `9.3104`, ppl `11,052.74`, saved at
+`data/seed_experiments/best.safetensors`.
+
+### Dataset release archive & Hub manifest
+
+`scripts/seed_dataset_release.py` creates a byte-deterministic dataset archive
+and provenance manifest with a `hub publish --kind dataset` plan for
+`bitoslabs/bitos-seed-dataset@0.1.0`. Publication is blocked while audit
+warnings remain unless explicitly overridden:
+
+```bash
+python3 scripts/seed_dataset_release.py --self-test
+
+python3 scripts/seed_dataset_release.py build \
+  --dataset data/bitos_seed/v0.1 --output-dir data/seed_dataset_release
+
+python3 scripts/seed_dataset_release.py publish \
+  --manifest data/seed_dataset_release/release-manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-dataset-release-selftest
+make seed-dataset-release
+make seed-dataset-release-publish DATASET_RELEASE_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+`build` records archive/file SHA-256s, the dataset manifest hash, audit summary,
+and deterministic archive contents (fixed mtime/uid/gid). `publish` verifies
+archive hash, byte size, tar member hashes, and dataset manifest hash before
+executing; `--nsec` is passed only via `BITOS_AI_NOSTR_NSEC` and never logged.
+
+### Human / native-speaker review kit
+
+`scripts/seed_review_kit.py` exports the audited dataset into an editable
+spreadsheet/JSONL queue (with audit flags and record hashes) and imports
+reviewed decisions into separate split copies without modifying the canonical
+package:
+
+```bash
+python3 scripts/seed_review_kit.py --self-test
+
+python3 scripts/seed_review_kit.py export \
+  --dataset data/bitos_seed/v0.1 --output-dir data/seed_review
+
+# Reviewers set decision = approve | needs_edit | reject, optional reviewer,
+# notes, edited_user, edited_assistant in review.csv (or review.jsonl).
+
+python3 scripts/seed_review_kit.py import \
+  --dataset data/bitos_seed/v0.1 \
+  --input data/seed_review/review.csv \
+  --output-dir data/seed_review/merged
+
+# Equivalent Make targets
+make seed-review-selftest
+make seed-review-export
+make seed-review-import
+```
+
+`import` validates IDs, `record_sha256` freshness, and decisions; it writes
+reviewed `sft_train.jsonl`/`seed_eval.jsonl` copies with edits/status applied,
+excludes rejected records into `rejected.jsonl`, and emits
+`review_report.json` + `review_decisions.jsonl`.
+
+Held-out evaluation gate (assistant NLL/perplexity on `evaluation/seed_eval.jsonl`,
+non-zero exit on threshold violations; baseline after canonical system-prompt
+and eval-leakage cleanup is NLL `9.3786` / ppl `11,832.87`):
+
+```bash
+./target/release/bitos-ai eval \
+  --model data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --suite ppl --gate \
+  --gate-dataset data/bitos_seed/v0.1/evaluation/seed_eval.jsonl \
+  --gate-max-loss 9.7 --gate-max-ppl 15000 --gate-min-records 12 \
+  --output /tmp/seed-eval-gate.json
+```
+
+### Tier pipeline & benchmark matrix (`mini` / `small` / `base`)
+
+`scripts/seed_tier_pipeline.py` drives the larger tier configs
+(`configs/bitos-seed-{mini,small,base}.toml`) through dataset → tokenizer →
+mmap shard → pretrain/SFT → benchmark, and writes a JSON provenance/telemetry
+report (config params, tokenizer/dataset/model SHA-256, per-backend metrics):
+
+```bash
+# Offline config/pipeline math check
+python3 scripts/seed_tier_pipeline.py --self-test
+
+# Inspect resolved commands for a tier
+python3 scripts/seed_tier_pipeline.py plan --tier mini
+
+# Smoke train + CPU benchmark the Mini tier (custom dims; no --preset)
+python3 scripts/seed_tier_pipeline.py run \
+  --tier mini --binary target/release/bitos-ai \
+  --max-steps 20 --batch-size 1 --backends cpu \
+  --work-dir data/seed_tiers/mini
+
+# Benchmark an existing tier checkpoint (build with metal/edge features first)
+python3 scripts/seed_tier_pipeline.py bench \
+  --tier base --binary target/release/bitos-ai \
+  --model data/seed_tiers/base/model.safetensors \
+  --backends cpu,metal
+
+# Equivalent Make targets (RELEASE=1 for the optimized binary)
+make tier-selftest
+make tier-pipeline RELEASE=1 TIER=mini MAX_STEPS=20 BENCH_BACKENDS=cpu
+make tier-bench RELEASE=1 TIER=mini BENCH_BACKENDS=cpu
+```
+
+The script generates per-backend `[device]` config overrides under
+`<work-dir>/configs/bench-<backend>.toml`, invokes
+`bitos-ai --config ... bench <model> --tokenizer ... --json`, and records the
+host platform plus checkpoint hashes. For edge/Raspberry Pi runs, point
+`--binary` at the edge-profile build (`make build-edge`).
+
+### Checkpoint provenance, gate & publishing (`BITOS_SEED.md`)
+
+`scripts/seed_checkpoint.py` validates `.safetensors`/`.btq` weights,
+tokenizer, and `data/bitos_seed/v0.1` package hashes, runs the held-out gate,
+optionally registers the canonical model ID, and writes a
+`bitos-ai.seed-checkpoint-manifest.v1` manifest with a signed-ready Hub publish
+plan (`bitoslabs/bitos-seed-<tier>`). `.btq` artifacts keep the same model ID
+with derived quantization metadata; `publish` refuses checkpoints without a
+passing held-out gate.
+
+```bash
+python3 scripts/seed_checkpoint.py --self-test
+
+python3 scripts/seed_checkpoint.py manifest \
+  --weights data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --model-id bitos-seed-nano --tier nano --version 0.1.0 \
+  --gate-min-records 12 --gate-max-loss 9.7 --gate-max-ppl 15000 \
+  --output data/checkpoints/bitos-seed-nano-0.1.0.manifest.json
+
+# Add --register to import into the local model store under bitos-seed-nano
+# (set BITOS_AI_HOME to isolate the store used during tests).
+
+# Publisher nsec is read from BITOS_AI_NOSTR_NSEC (never printed/written)
+python3 scripts/seed_checkpoint.py publish \
+  --manifest data/checkpoints/bitos-seed-nano-0.1.0.manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-checkpoint-selftest
+make seed-checkpoint RELEASE=1 \
+  CHECKPOINT_ARGS="--gate-min-records 12 --gate-max-loss 9.7 --gate-max-ppl 15000"
+make seed-checkpoint-publish CHECKPOINT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+### Domain LoRA fine-tunes, merge & evaluation (`MODEL_FAMILY_PLAN` Phase 3)
+
+`scripts/seed_domain_pipeline.py` trains per-domain low-rank adapters
+(`bitos-seed-garden` … `bitos-seed-thai-lao`) against the BitOS Seed Dataset,
+saves both `.btla` adapters and merged checkpoints, runs the held-out gate on
+every merged model, records per-domain metrics, and emits LoRA Swarm publish
+plans. `merge` combines selected adapters with Linear/TIES/DARE and gates the
+merged checkpoint; `publish` re-verifies adapter hashes and refuses failed
+held-out gates.
+
+```bash
+python3 scripts/seed_domain_pipeline.py --self-test
+
+python3 scripts/seed_domain_pipeline.py run \
+  --domains garden,farmer \
+  --base-model data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --lora-rank 8 --max-steps 50 --work-dir data/seed_domains/nano
+
+python3 scripts/seed_domain_pipeline.py merge \
+  --domains garden,farmer --method ties \
+  --base-model data/seed.safetensors --work-dir data/seed_domains/nano
+
+# Dry-run / execute LoRA Swarm publication (publisher nsec from env only)
+python3 scripts/seed_domain_pipeline.py publish \
+  --report data/seed_domains/nano/report.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-domain-selftest
+make seed-domain DOMAIN=garden,farmer DOMAIN_ARGS="--max-steps 50"
+make seed-domain-merge DOMAIN_MERGE_DOMAINS=garden,farmer DOMAIN_MERGE_METHOD=ties
+make seed-domain-publish DOMAIN_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+### Instruct SFT pipeline (`MODEL_FAMILY_PLAN` Phase 3)
+
+`scripts/seed_instruct_pipeline.py` builds `bitos-seed-instruct` from a base
+checkpoint with the two-stage recipe (all-domain SFT then focused identity
+SFT), verifies artifact/dataset hashes, runs the held-out gate on the final
+checkpoint, and writes a `bitos-ai.seed-checkpoint-manifest.v1` manifest plus
+Hub publish plan. Use `--skip-identity` for a single SFT stage or `--skip-train`
+to gate existing outputs.
+
+```bash
+python3 scripts/seed_instruct_pipeline.py --self-test
+
+python3 scripts/seed_instruct_pipeline.py run \
+  --base-model data/checkpoints/bitos-seed-base.safetensors --tier base \
+  --model-id bitos-seed-instruct --version 0.1.0 \
+  --sft-max-steps 314 --identity-max-steps 300 \
+  --gate-min-records 12 \
+  --work-dir data/seed_instruct/bitos-seed-instruct
+
+python3 scripts/seed_checkpoint.py publish \
+  --manifest data/seed_instruct/bitos-seed-instruct/manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-instruct-selftest
+make seed-instruct INSTRUCT_BASE_MODEL=data/seed.safetensors INSTRUCT_TIER=nano
+make seed-instruct-publish INSTRUCT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+### THLA Thai+Lao specialization pipeline (`MODEL_FAMILY_PLAN` Phase 4)
+
+`scripts/seed_thla_pipeline.py` filters the audited dataset to Thai+Lao
+records (currently 112 SFT + 6 held-out eval), runs SFT from a base checkpoint,
+gates the THLA model on the curated eval split, and writes a
+`bitos-ai.seed-checkpoint-manifest.v1` manifest/publish plan for
+`bitos-seed-thla`:
+
+```bash
+python3 scripts/seed_thla_pipeline.py --self-test
+
+python3 scripts/seed_thla_pipeline.py run \
+  --base-model data/checkpoints/bitos-seed-base.safetensors --tier base \
+  --model-id bitos-seed-thla --version 0.1.0 --languages lo,th \
+  --max-steps 314 --gate-min-records 6 \
+  --work-dir data/seed_thla/bitos-seed-thla
+
+python3 scripts/seed_checkpoint.py publish \
+  --manifest data/seed_thla/bitos-seed-thla/manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-thla-selftest
+make seed-thla THLA_BASE_MODEL=data/seed.safetensors THLA_TIER=nano
+make seed-thla-publish THLA_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+### Quantized `.btq` variants release pipeline (`MODEL_FAMILY_PLAN` Phase 3)
+
+`scripts/seed_quantize_pipeline.py` quantizes a `.safetensors` checkpoint into
+one or more `.btq` variants, keeps the canonical model ID unchanged (adding
+quantization metadata/tags), runs the held-out gate on every variant, and
+writes per-variant provenance manifests compatible with
+`seed_checkpoint.py publish`. `--register` is allowed when exactly one method
+is selected because the local store keys artifacts by canonical model ID.
+
+```bash
+python3 scripts/seed_quantize_pipeline.py --self-test
+
+python3 scripts/seed_quantize_pipeline.py run \
+  --weights data/seed.safetensors \
+  --tokenizer data/tokenizer_lao.json \
+  --model-id bitos-seed-nano --tier nano --version 0.1.0 \
+  --methods q8_0,q4_0,q4_k --gate-min-records 12 \
+  --work-dir data/seed_quantized/bitos-seed-nano
+
+# Publish any gated variant through the checkpoint publish flow
+python3 scripts/seed_checkpoint.py publish \
+  --manifest data/seed_quantized/bitos-seed-nano/q4_0/manifest.json \
+  --relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run
+
+# Equivalent Make targets
+make seed-quantize-selftest
+make seed-quantize RELEASE=1 QUANT_ARGS="--gate-min-records 12"
+make seed-quantize-publish QUANT_METHOD=q4_0 QUANT_ARGS="--relays wss://relay.example --blossom http://127.0.0.1:9095 --dry-run"
+```
+
+Seed Nano baseline (12 records / 580 reference tokens): dense NLL `9.3786` /
+ppl `11,832.87`; `q8_0` 13,735,568 bytes (3.76×) NLL `9.3764` / ppl
+`11,806.55`; `q4_0` and `q4_k` 7,280,272 bytes (7.1×) NLL `9.3935` / `9.3845`
+and ppl `12,009.53` / `11,902.40`.
 
 ### Step 6 — Quantize (optional)
 

@@ -7,6 +7,9 @@ const RELAYS_KEY = "bitos.relays";
 const HISTORY_LIMIT = 40;
 
 const DEFAULT_RELAYS: RelayConfig[] = [
+  { url: "wss://nostr-01.yakihonne.com", enabled: true, read: true, write: true },
+  { url: "wss://relay.bitos.space", enabled: true, read: true, write: true },
+  { url: "wss://nostr-01.yakihonne.com", enabled: true, read: true, write: true },
   { url: "wss://relay.damus.io", enabled: true, read: true, write: true },
   { url: "wss://nos.lol", enabled: true, read: true, write: true },
   { url: "wss://relay.nostr.band", enabled: false, read: true, write: false },
@@ -36,18 +39,22 @@ class RelaysStore {
   configs = $state<RelayConfig[]>(loadRelays());
   statuses = $state<Record<string, RelayStatus>>({});
   wotEnabled = $state(false);
-  wotTrusted = $state<string[]>([]);
   clusterNpub = $state<string | null>(null);
   clusterLabel = $state<string | null>(null);
   monitoring = $state(false);
   private timer: ReturnType<typeof setInterval> | null = null;
+  /** Relays currently held open by the shared Nostr pool (not just probe sockets). */
+  private poolConnected = new Set<string>();
+  /** Rolling timestamps backing `eventsPerMin` per relay. */
+  private eventTimes = new Map<string, number[]>();
+  private readonly eventWindowMs = 60_000;
 
   get enabledUrls(): string[] {
     return this.configs.filter((c) => c.enabled).map((c) => c.url);
   }
 
   get connectedCount(): number {
-    return Object.values(this.statuses).filter((s) => s.state === "connected").length;
+    return this.enabledUrls.filter((url) => this.statuses[url]?.state === "connected").length;
   }
 
   get readUrls(): string[] {
@@ -105,13 +112,26 @@ class RelaysStore {
     const nextStatuses = { ...this.statuses };
     delete nextStatuses[url];
     this.statuses = nextStatuses;
+    this.poolConnected.delete(url);
+    this.eventTimes.delete(url);
     this.persist();
   }
 
   toggleRelay(url: string, enabled: boolean): void {
     this.configs = this.configs.map((c) => (c.url === url ? { ...c, enabled } : c));
     this.persist();
-    if (enabled) void this.probeOne(url);
+    if (enabled) {
+      void this.probeOne(url);
+    } else {
+      this.poolConnected.delete(url);
+      const prev = this.statuses[url];
+      if (prev && (prev.state === "connected" || prev.state === "connecting")) {
+        this.statuses = {
+          ...this.statuses,
+          [url]: { ...prev, state: "disconnected" },
+        };
+      }
+    }
   }
 
   setWot(enabled: boolean): void {
@@ -119,27 +139,30 @@ class RelaysStore {
   }
 
   async probeOne(url: string): Promise<void> {
-    this.statuses = {
-      ...this.statuses,
-      [url]: { ...this.statusFor(url), state: "connecting" },
-    };
-    const started = Date.now();
+    const before = this.statusFor(url);
+    if (before.state !== "connected") {
+      this.statuses = {
+        ...this.statuses,
+        [url]: { ...before, state: "connecting" },
+      };
+    }
     const result = await probeRelay(url);
     const prev = this.statusFor(url);
+    const pooled = this.poolConnected.has(url);
+    const connected = result.connected || pooled;
     const history = [...prev.history, result.rttMs ?? 0].slice(-HISTORY_LIMIT);
     this.statuses = {
       ...this.statuses,
       [url]: {
         url,
-        state: result.connected ? "connected" : "error",
-        rttMs: result.rttMs,
+        state: connected ? "connected" : "error",
+        rttMs: result.rttMs ?? prev.rttMs,
         eventsPerMin: prev.eventsPerMin,
-        lastError: result.error,
-        lastConnectedAt: result.connected ? Date.now() : prev.lastConnectedAt,
+        lastError: connected ? null : result.error,
+        lastConnectedAt: connected ? Date.now() : prev.lastConnectedAt,
         history,
       },
     };
-    void started;
   }
 
   async probeAll(): Promise<void> {
@@ -153,6 +176,7 @@ class RelaysStore {
     void this.probeAll();
     this.timer = setInterval(() => {
       void this.probeAll();
+      this.pruneEventRates();
     }, intervalMs);
   }
 
@@ -162,16 +186,70 @@ class RelaysStore {
     this.timer = null;
   }
 
-  recordEvent(url: string): void {
+  /** Mark a relay as connected from the live Nostr pool (not a probe). */
+  markConnected(url: string): void {
+    this.poolConnected.add(url);
     const prev = this.statusFor(url);
-    if (prev.state !== "connected") return;
     this.statuses = {
       ...this.statuses,
       [url]: {
         ...prev,
-        eventsPerMin: Math.min(prev.eventsPerMin + 1, 9999),
+        state: "connected",
+        lastError: null,
+        lastConnectedAt: prev.lastConnectedAt ?? Date.now(),
       },
     };
+  }
+
+  /** Mark a relay as disconnected/errored when the pool loses it. */
+  markDisconnected(url: string, reason?: string): void {
+    this.poolConnected.delete(url);
+    const prev = this.statusFor(url);
+    this.statuses = {
+      ...this.statuses,
+      [url]: {
+        ...prev,
+        state: reason ? "error" : "disconnected",
+        lastError: reason ?? null,
+      },
+    };
+  }
+
+  /** Reconcile pool connection state for relays the pool has opened. */
+  syncPoolStatus(status: Map<string, boolean>): void {
+    for (const [url, connected] of status) {
+      const cfg = this.configs.find((c) => c.url === url);
+      if (!cfg) continue;
+      if (connected && cfg.enabled) this.markConnected(url);
+      else if (this.poolConnected.has(url)) this.markDisconnected(url);
+    }
+  }
+
+  recordEvent(url: string): void {
+    const prev = this.statusFor(url);
+    if (prev.state !== "connected") return;
+    const now = Date.now();
+    const times = (this.eventTimes.get(url) ?? []).filter((t) => now - t < this.eventWindowMs);
+    times.push(now);
+    this.eventTimes.set(url, times);
+    this.statuses = {
+      ...this.statuses,
+      [url]: { ...prev, eventsPerMin: times.length },
+    };
+  }
+
+  /** Drop event timestamps that fell out of the one-minute window. */
+  pruneEventRates(): void {
+    const now = Date.now();
+    for (const [url, times] of this.eventTimes) {
+      const fresh = times.filter((t) => now - t < this.eventWindowMs);
+      if (fresh.length === 0) this.eventTimes.delete(url);
+      else this.eventTimes.set(url, fresh);
+      const prev = this.statuses[url];
+      if (prev && prev.eventsPerMin !== fresh.length) {
+        this.statuses = { ...this.statuses, [url]: { ...prev, eventsPerMin: fresh.length } };
+      }
+    }
   }
 
   joinCluster(npub: string, label?: string): void {

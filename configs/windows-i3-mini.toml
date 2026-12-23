@@ -1,0 +1,54 @@
+# Windows 11 i3-4130 (2 cores / 4 threads, 16 GB RAM) — Mini Lao Chat fast-test preset.
+#
+# Model (~5.08M params with 32K Lao tokenizer; ~20 MB in F32):
+#   d_model=128, n_layers=4, n_heads=4, n_kv_heads=2, ffn_dim=512 (auto), max_seq_len=128
+#   (Do NOT pass --preset on the CLI if you want these custom [model] dims applied.)
+#
+# Usage (PowerShell, from the repo root):
+#   .\target\release\bitos-ai.exe --config configs\windows-i3-mini.toml train `
+#     --stage sft `
+#     --data data\corpus\lao_chat_mini.jsonl `
+#     --tokenizer data\tokenizer_lao.json `
+#     --output data\mini-lao-win.safetensors
+
+[device]
+backend = "cpu"
+threads = 4                 # explicit: i3-4130 has 4 logical processors
+dtype = "f32"
+
+[model]
+preset = "nano"             # fallback label; overridden by custom dims below
+vocab_size = 32000          # matches data/tokenizer_lao.json
+d_model = 128               # mini width for fast smoke tests
+n_layers = 4
+n_heads = 4                 # head_dim = 32 (even, RoPE-compatible)
+n_kv_heads = 2              # 2:1 GQA
+max_seq_len = 128           # shorter context to keep i3-4130 fast
+rope_theta = 10000.0
+tie_embeddings = true
+
+[training]
+stage = "sft"
+batch_size = 2              # gentle micro-batch for 2C/4T CPU
+grad_accum_steps = 1
+learning_rate = 5e-4
+min_lr = 5e-5
+weight_decay = 0.01
+grad_clip = 1.0
+warmup_steps = 5
+max_steps = 50
+save_every_steps = 25
+eval_every_steps = 0        # skip full-validation pass for fast smoke tests
+checkpoint_dir = "data/checkpoints"
+
+[inference]
+temperature = 0.5
+top_k = 40
+top_p = 0.9
+min_p = 0.05
+repetition_penalty = 1.1
+max_new_tokens = 96
+
+[network.nostr]
+enabled = false
+relays = []

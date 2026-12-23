@@ -17,6 +17,16 @@ pub const SERVICE_IOT_SENSOR: &str = "iot-sensor";
 pub const SERVICE_DATA_RELAY: &str = "data-relay";
 /// General compute service identifier.
 pub const SERVICE_GENERAL_COMPUTE: &str = "general-compute";
+/// Native text embeddings service identifier (T-16.1).
+pub const SERVICE_EMBEDDING: &str = "embedding";
+/// Native document transform / chunking swarm service identifier (T-16.2).
+pub const SERVICE_FILE_TRANSFORM: &str = "file-transform";
+/// Pluggable OCR sidecar service identifier (T-16.3).
+pub const SERVICE_OCR: &str = "ocr";
+/// Pluggable audio transcription sidecar service identifier (T-16.4).
+pub const SERVICE_TRANSCRIBE: &str = "transcribe";
+/// Sandboxed web scraping sidecar service identifier (T-16.5).
+pub const SERVICE_SCRAPE: &str = "scrape";
 
 /// Commercial mode advertised by a node or worker.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]

@@ -16,8 +16,9 @@ pub use checkpoint::{CheckpointedStepResult, checkpointed_forward_backward};
 pub use dpo::{DpoConfig, DpoExample, DpoMetrics, DpoTrainer, response_logprob};
 pub use error::{TrainError, TrainResult};
 pub use eval::{
-    CategoryScore, EvalCategory, EvalReport, EvalSuite, EvalTask, HardwareTelemetry,
-    PerplexityMetrics,
+    CategoryScore, EvalCategory, EvalGatePolicy, EvalGateReport, EvalReport, EvalSuite, EvalTask,
+    HardwareTelemetry, HeldOutEvalReport, HeldOutGroupScore, HeldOutItem, HeldOutSampleScore,
+    PerplexityMetrics, evaluate_held_out,
 };
 pub use mixed_precision::{
     CompactTensor, GradScaler, GradScalerConfig, GradScalerState, PrecisionMode, ScaledStepOutcome,

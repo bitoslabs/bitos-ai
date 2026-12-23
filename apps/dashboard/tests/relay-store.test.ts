@@ -47,8 +47,13 @@ afterEach(() => {
 describe("RelaysStore config management", () => {
   it("loads default relays and derives enabled/read/write URLs", async () => {
     const relays = await freshRelays();
-    expect(relays.configs.length).toBe(3);
-    expect(relays.enabledUrls).toEqual(["wss://relay.damus.io", "wss://nos.lol"]);
+    expect(relays.configs.length).toBe(5);
+    expect(relays.enabledUrls).toEqual([
+      "wss://relay.bitos.space",
+      "wss://nostr-01.yakihonne.com",
+      "wss://relay.damus.io",
+      "wss://nos.lol",
+    ]);
     expect(relays.readUrls).toEqual(relays.enabledUrls);
     expect(relays.writeUrls).toEqual(relays.enabledUrls);
     expect(relays.connectedCount).toBe(0);
@@ -67,7 +72,7 @@ describe("RelaysStore config management", () => {
     expect(relays.addRelay("javascript:alert(1)")).toBe(false);
     expect(relays.addRelay("ftp://relay.example")).toBe(false);
     expect(relays.addRelay("wss://relay.damus.io")).toBe(false);
-    expect(relays.configs).toHaveLength(3);
+    expect(relays.configs).toHaveLength(5);
     expect(localStorage.getItem("bitos.relays")).toBeNull();
   });
 
@@ -75,7 +80,7 @@ describe("RelaysStore config management", () => {
     const relays = await freshRelays();
     expect(relays.addRelay("  wss://relay.test  ")).toBe(true);
     expect(relays.addRelay("ws://192.168.1.5:7777")).toBe(true);
-    expect(relays.configs).toHaveLength(5);
+    expect(relays.configs).toHaveLength(7);
     expect(relays.configs.find((c) => c.url === "wss://relay.test")).toEqual({
       url: "wss://relay.test",
       enabled: true,
@@ -100,7 +105,11 @@ describe("RelaysStore config management", () => {
   it("toggles and removes relays while keeping storage in sync", async () => {
     const relays = await freshRelays();
     relays.toggleRelay("wss://relay.damus.io", false);
-    expect(relays.enabledUrls).toEqual(["wss://nos.lol"]);
+    expect(relays.enabledUrls).toEqual([
+      "wss://relay.bitos.space",
+      "wss://nostr-01.yakihonne.com",
+      "wss://nos.lol",
+    ]);
     expect(relays.readUrls).not.toContain("wss://relay.damus.io");
     const storedAfterToggle = JSON.parse(
       localStorage.getItem("bitos.relays") ?? "[]",
@@ -193,5 +202,75 @@ describe("RelaysStore monitoring and cluster", () => {
     relays.leaveCluster();
     expect(relays.clusterNpub).toBeNull();
     expect(relays.clusterLabel).toBeNull();
+  });
+});
+
+describe("RelaysStore live pool integration", () => {
+  it("tracks pool connections and rolling event counts", async () => {
+    const relays = await freshRelays();
+    const url = "wss://relay.damus.io";
+    relays.markConnected(url);
+    expect(relays.statusFor(url).state).toBe("connected");
+    expect(relays.connectedCount).toBe(1);
+
+    relays.recordEvent(url);
+    relays.recordEvent(url);
+    expect(relays.statusFor(url).eventsPerMin).toBe(2);
+    relays.pruneEventRates();
+    expect(relays.statusFor(url).eventsPerMin).toBe(2);
+
+    relays.markDisconnected(url, "socket closed");
+    expect(relays.statusFor(url)).toMatchObject({ state: "error", lastError: "socket closed" });
+    expect(relays.connectedCount).toBe(0);
+    relays.recordEvent(url);
+    expect(relays.statusFor(url).eventsPerMin).toBe(2);
+  });
+
+  it("keeps a pool-connected relay online when a probe fails", async () => {
+    const relays = await freshRelays();
+    relays.markConnected("wss://bad.example");
+    await relays.probeOne("wss://bad.example");
+    expect(relays.statusFor("wss://bad.example")).toMatchObject({
+      state: "connected",
+      lastError: null,
+    });
+  });
+
+  it("reconciles pool status for configured relays only", async () => {
+    const relays = await freshRelays();
+    relays.syncPoolStatus(
+      new Map([
+        ["wss://relay.damus.io", true],
+        ["wss://unknown.example", true],
+      ]),
+    );
+    expect(relays.statusFor("wss://relay.damus.io").state).toBe("connected");
+    expect(relays.statusFor("wss://unknown.example").state).toBe("disconnected");
+
+    relays.syncPoolStatus(new Map([["wss://relay.damus.io", false]]));
+    expect(relays.statusFor("wss://relay.damus.io").state).toBe("disconnected");
+  });
+
+  it("counts only enabled configured relays in connectedCount", async () => {
+    const relays = await freshRelays();
+    const url = "wss://relay.damus.io";
+    relays.markConnected(url);
+    expect(relays.connectedCount).toBe(1);
+
+    relays.toggleRelay(url, false);
+    expect(relays.connectedCount).toBe(0);
+    expect(relays.statusFor(url).state).toBe("disconnected");
+
+    relays.markConnected("wss://not-configured.example");
+    expect(relays.connectedCount).toBe(0);
+  });
+
+  it("clears event counters when a relay is removed", async () => {
+    const relays = await freshRelays();
+    const url = "wss://relay.damus.io";
+    relays.markConnected(url);
+    relays.recordEvent(url);
+    relays.removeRelay(url);
+    expect(relays.statusFor(url)).toMatchObject({ state: "disconnected", eventsPerMin: 0 });
   });
 });

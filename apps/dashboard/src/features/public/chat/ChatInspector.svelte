@@ -68,7 +68,11 @@
         <span class="text-muted">Encryption</span>
         <span class="text-right font-medium text-fg">
           {#if isDvm}
-            <Badge tone={auth.nip07Available ? "ok" : "warn"}>NIP-44 v2</Badge>
+            {#if target?.e2ee}
+              <Badge tone={auth.nip07Available ? "ok" : "warn"}>NIP-44 v2 · E2EE</Badge>
+            {:else}
+              <Badge tone="muted">Plaintext broadcast</Badge>
+            {/if}
           {:else}
             Direct endpoint
           {/if}
@@ -94,15 +98,20 @@
       {#if isDvm}
         <div class="mb-1.5 flex items-center gap-1.5 font-semibold text-fg">
           <Lock class="size-3.5 text-accent" />
-          NIP-44 E2EE
+          NIP-07 signed kind:5050
         </div>
-        Relays only observe ciphertext. {#if auth.nip07Available}
-          Your NIP-07 signer is available to encrypt and sign kind:5050 requests.
+        The request is signed and published to your relays; workers reply with kind:7000/6050
+        addressed to your signer. {#if auth.nip07Available}
+          Your NIP-07 signer is available{#if target?.e2ee}, so this request is NIP-44 encrypted to the targeted worker and its replies are decrypted locally{/if}.
         {:else}
           Connect a NIP-07 extension in Settings/Auth to sign DVM requests and decrypt NIP-44 payloads.
         {/if}
         <p class="mt-1.5 text-[10.5px] text-muted-2">
-          Offline preview streams locally until a live responder answers kind:5050.
+          {#if target?.e2ee}
+            Encrypted requests require a targeted worker; the payload never leaves your device in plaintext.
+          {:else}
+            Broadcast requests are plaintext. Pick a relay-discovered worker that advertises NIP-44 to encrypt.
+          {/if}
         </p>
       {:else}
         <div class="mb-1.5 flex items-center gap-1.5 font-semibold text-fg">

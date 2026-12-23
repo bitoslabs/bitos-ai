@@ -1,7 +1,10 @@
 <script lang="ts">
   import {
+    Copy,
+    Download,
     Eye,
     KeyRound,
+    LockKeyhole,
     LogOut,
     RefreshCw,
     ShieldAlert,
@@ -12,8 +15,10 @@
   import Button from "$components/Button.svelte";
   import SettingsRow from "$components/SettingsRow.svelte";
   import SettingsSection from "$components/SettingsSection.svelte";
+  import { encryptNostrBackup, type EncryptedNostrBackup } from "$services/nostr-auth";
   import { auth } from "$state/auth.svelte";
   import { ui } from "$state/ui.svelte";
+  import ProfileCard from "./ProfileCard.svelte";
   import { summarizeAdminSecurity, type SecurityCheck } from "./settings-helpers";
 
   let watchInput = $state("");
@@ -21,6 +26,14 @@
   let adminStatus = $state<Record<string, unknown> | null>(null);
   let adminError = $state("");
   let loadingStatus = $state(false);
+
+  // NIP-49 encrypted backup tool state (never persisted or logged).
+  let backupNsec = $state("");
+  let backupPassword = $state("");
+  let backupConfirm = $state("");
+  let backupError = $state("");
+  let backupCreating = $state(false);
+  let backupResult = $state<EncryptedNostrBackup | null>(null);
 
   const checks = $derived<SecurityCheck[]>(adminStatus ? summarizeAdminSecurity(adminStatus) : []);
 
@@ -79,6 +92,59 @@
     ui.toast("API key cleared from session", { tone: "info" });
   }
 
+  async function createEncryptedBackup(): Promise<void> {
+    backupError = "";
+    if (!backupNsec.trim()) {
+      backupError = "Paste your nsec1… private key first.";
+      return;
+    }
+    if (backupPassword.length < 8) {
+      backupError = "Passphrase must be at least 8 characters.";
+      return;
+    }
+    if (backupPassword !== backupConfirm) {
+      backupError = "Passphrases do not match.";
+      return;
+    }
+    backupCreating = true;
+    try {
+      await new Promise<void>((resolve) => setTimeout(resolve, 16));
+      backupResult = encryptNostrBackup(backupNsec.trim(), backupPassword);
+      backupNsec = "";
+      backupPassword = "";
+      backupConfirm = "";
+      ui.toast("Encrypted backup created", { tone: "success" });
+    } catch (error) {
+      backupError = error instanceof Error ? error.message : "Failed to encrypt backup.";
+    } finally {
+      backupCreating = false;
+    }
+  }
+
+  function downloadBackup(): void {
+    if (!backupResult) return;
+    const blob = new Blob([`${backupResult.ncryptsec}\n`], { type: "text/plain;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const link = document.createElement("a");
+    link.href = url;
+    link.download = `bitos-nostr-backup-${backupResult.pubkey.slice(0, 8)}.ncryptsec`;
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    URL.revokeObjectURL(url);
+    ui.toast("Encrypted backup downloaded", { tone: "success" });
+  }
+
+  async function copyBackup(): Promise<void> {
+    if (!backupResult) return;
+    try {
+      await navigator.clipboard.writeText(backupResult.ncryptsec);
+      ui.toast("ncryptsec copied", { tone: "success" });
+    } catch {
+      ui.toast("Copy failed", { tone: "error" });
+    }
+  }
+
   $effect(() => {
     void auth.activeEndpointId;
     if (auth.apiKey) {
@@ -91,10 +157,24 @@
 </script>
 
 <div class="space-y-9">
+  {#if auth.mode !== "none"}
+    <ProfileCard />
+  {/if}
+
   <SettingsSection
     title="Identity & permissions"
-    description="Signing identities never leave your browser. Raw nsec keys are never requested or stored."
+    description="Use NIP-07, pair a remote signer via QR or bunker://, or import a local nsec/ncryptsec key in memory only."
   >
+    {#snippet actions()}
+      <Button
+        variant="outline"
+        size="sm"
+        icon={KeyRound}
+        onclick={() => (ui.authDialogOpen = true)}
+      >
+        Remote / QR / Key
+      </Button>
+    {/snippet}
     <SettingsRow
       label="Current identity"
       description="Identity mode, public key and effective permission scope for node actions."
@@ -108,8 +188,11 @@
         {:else}
           <span class="inline-flex items-center gap-1.5 text-xs font-medium text-fg">
             <ShieldCheck class="size-3.5 text-[var(--ok)]" />
-            {auth.mode === "nip07" ? "NIP-07 signer" : "Watch-only identity"}
+            {auth.signerLabel}
           </span>
+          {#if auth.mode === "nsec"}
+            <Badge tone="warn">in-memory</Badge>
+          {/if}
         {/if}
         {#if auth.npub}
           <code class="max-w-[180px] truncate font-mono text-[11px] text-muted" title={auth.npub}>
@@ -175,6 +258,75 @@
         <Button variant="outline" size="sm" onclick={clearKey}>Clear key</Button>
       {/if}
     </SettingsRow>
+  </SettingsSection>
+
+  <SettingsSection
+    title="Encrypted key backup (NIP-49)"
+    description="Encrypt an existing nsec1… key with a passphrase locally in your browser. Inputs are cleared immediately after export."
+  >
+    <SettingsRow label="Private key (nsec)" description="Cleared from memory after encryption.">
+      <input
+        class="input h-9 w-64 font-mono text-xs"
+        type="password"
+        autocomplete="off"
+        placeholder="nsec1…"
+        bind:value={backupNsec}
+        aria-label="Private key nsec for backup"
+      />
+    </SettingsRow>
+
+    <SettingsRow label="Backup passphrase" description="At least 8 characters. Keep it safe — it cannot be reset.">
+      <div class="flex w-full flex-col gap-2 sm:w-64">
+        <input
+          class="input h-9 w-full font-mono text-xs"
+          type="password"
+          autocomplete="new-password"
+          placeholder="Passphrase (min 8 chars)"
+          bind:value={backupPassword}
+          aria-label="Backup passphrase"
+        />
+        <input
+          class="input h-9 w-full font-mono text-xs"
+          type="password"
+          autocomplete="new-password"
+          placeholder="Confirm passphrase"
+          bind:value={backupConfirm}
+          aria-label="Confirm backup passphrase"
+        />
+      </div>
+    </SettingsRow>
+
+    <SettingsRow label="Export backup" description="Produces a portable .ncryptsec file you can re-import anytime.">
+      <Button
+        variant="outline"
+        size="sm"
+        icon={LockKeyhole}
+        loading={backupCreating}
+        disabled={!backupNsec.trim() || backupPassword.length < 8 || backupConfirm.length < 8}
+        onclick={() => void createEncryptedBackup()}
+      >
+        Create .ncryptsec
+      </Button>
+    </SettingsRow>
+
+    {#if backupError}
+      <p class="py-2 text-xs text-[var(--err)]" role="alert">{backupError}</p>
+    {/if}
+
+    {#if backupResult}
+      <div class="mt-3 rounded-[var(--radius-widget)] border border-[var(--ok-border)] bg-[var(--ok-soft)] p-3.5">
+        <div class="flex flex-wrap items-center justify-between gap-2">
+          <span class="text-xs font-semibold text-[var(--ok)]">Encrypted backup ready</span>
+          <div class="flex items-center gap-1.5">
+            <Button variant="outline" size="sm" icon={Copy} onclick={() => void copyBackup()}>Copy</Button>
+            <Button variant="outline" size="sm" icon={Download} onclick={downloadBackup}>Download</Button>
+          </div>
+        </div>
+        <p class="mt-2 break-all rounded-[var(--radius-widget)] bg-panel px-3 py-2 font-mono text-[11px] text-fg">
+          {backupResult.ncryptsec}
+        </p>
+      </div>
+    {/if}
   </SettingsSection>
 
   <SettingsSection

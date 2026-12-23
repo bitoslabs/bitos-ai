@@ -8,9 +8,14 @@
   import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
 
-  let authOpen = $state(false);
   let scrolled = $state(false);
+  let avatarFailed = $state(false);
   const current = $derived(router.current);
+  const avatarUrl = $derived(auth.avatarUrl);
+  $effect(() => {
+    void avatarUrl;
+    avatarFailed = false;
+  });
   const isMac = typeof navigator !== "undefined" && /Mac|iPhone|iPad/.test(navigator.platform || "");
   const shortcut = isMac ? "⌘K" : "Ctrl K";
 
@@ -28,7 +33,7 @@
 <header
   class={cn(
     "bd-glass-header relative sticky top-0 z-30 grid h-16 w-full shrink-0 items-center gap-3 px-4 sm:px-6",
-    "grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1fr)_minmax(13rem,21rem)_minmax(0,1fr)]",
+    "grid-cols-[minmax(0,1fr)_auto] md:grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)]",
     scrolled && "is-scrolled",
   )}
 >
@@ -55,18 +60,18 @@
   </div>
 
   <!-- Center: single glass command search pill -->
-  <div class="hidden justify-center md:flex">
+  <div class="hidden min-w-0 justify-center md:flex">
     <button
       type="button"
-      class="bd-search-pill flex h-9 w-full max-w-sm cursor-pointer items-center gap-2.5 rounded-[var(--radius-control)] px-3 text-[12.5px] text-muted transition active:scale-[0.99] hover:text-fg focus-visible:border-accent focus-visible:outline-none"
+      class="bd-search-pill flex h-9 w-auto max-w-full cursor-pointer items-center gap-2.5 rounded-[var(--radius-control)] px-3 text-[12.5px] whitespace-nowrap text-muted transition active:scale-[0.99] hover:text-fg focus-visible:border-accent focus-visible:outline-none"
       aria-label="Open command palette"
       title="Command palette (⌘K)"
       onclick={() => ui.setCommandOpen(true)}
     >
       <Search class="size-4 shrink-0 text-muted-2" />
-      <span class="truncate">Search views and commands…</span>
+      <span class="min-w-0 truncate">Search views and commands…</span>
       <kbd
-        class="ml-auto rounded-md border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-2"
+        class="ml-1 shrink-0 rounded-md border border-line bg-surface px-1.5 py-0.5 font-mono text-[10px] font-medium text-muted-2"
       >
         {shortcut}
       </kbd>
@@ -127,13 +132,23 @@
       type="button"
       class="inline-flex h-9 items-center gap-2 rounded-full px-2.5 text-xs font-semibold text-muted transition hover:bg-surface-2 hover:text-fg"
       onclick={() => {
-        authOpen = true;
+        ui.authDialogOpen = true;
       }}
       title="Identity & authentication"
       aria-label="Identity & authentication"
     >
-      <UserRound class="size-4" />
-      <span class="max-w-[120px] truncate sm:max-w-[150px]">{auth.identityLabel}</span>
+      {#if avatarUrl && !avatarFailed}
+        <img
+          src={avatarUrl}
+          alt=""
+          class="size-5 rounded-full object-cover ring-1 ring-line"
+          referrerpolicy="no-referrer"
+          onerror={() => (avatarFailed = true)}
+        />
+      {:else}
+        <UserRound class="size-4" />
+      {/if}
+      <span class="max-w-[120px] truncate sm:max-w-[150px]">{auth.displayName}</span>
       <span class="hidden rounded-full bg-surface-2 px-1.5 py-0.5 text-[10px] font-semibold uppercase text-muted-2 lg:inline">
         {auth.permissions.role}
       </span>
@@ -155,4 +170,4 @@
   </div>
 </header>
 
-<AuthDialog bind:open={authOpen} />
+<AuthDialog bind:open={ui.authDialogOpen} />

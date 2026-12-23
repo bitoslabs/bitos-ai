@@ -6,6 +6,8 @@ pub mod error;
 pub mod marketplace;
 pub mod nostr;
 pub mod p2p;
+#[cfg(feature = "nostr")]
+pub mod services;
 pub mod worker;
 
 pub use error::{NetError, NetResult};

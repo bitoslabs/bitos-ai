@@ -1,8 +1,10 @@
-import type { RelayStatus } from "$lib/types";
+import type { RelayConfig, RelayStatus } from "$lib/types";
 import { isValidNpub } from "$lib/utils";
 
 export type RelayDotState = "connected" | "connecting" | "error" | "offline";
 export type RelayTone = "ok" | "info" | "err" | "muted";
+export type RelayFilter = "all" | "enabled" | "connected" | "issues";
+export type RelayRttTone = "ok" | "warn" | "err";
 
 /** Stricter WS validation for the relay manager (wss:// and LAN ws:// only). */
 export function validateRelayInput(raw: string): string | null {
@@ -56,6 +58,175 @@ export function relayStateMeta(state: RelayStatus["state"]): {
     default:
       return { label: "Disconnected", dot: "offline", tone: "muted" };
   }
+}
+
+/** Latency threshold bucket used consistently by RTT bar and sparkline. */
+export function relayRttTone(rttMs: number): RelayRttTone {
+  if (rttMs < 150) return "ok";
+  if (rttMs < 400) return "warn";
+  return "err";
+}
+
+/** Filter predicate for the Relay fleet toolbar pills. */
+export function relayMatchesFilter(
+  config: RelayConfig,
+  status: RelayStatus,
+  filter: RelayFilter,
+): boolean {
+  switch (filter) {
+    case "enabled":
+      return config.enabled;
+    case "connected":
+      return config.enabled && status.state === "connected";
+    case "issues":
+      return (
+        config.enabled &&
+        (status.state === "error" || (status.rttMs !== null && status.rttMs >= 400))
+      );
+    default:
+      return true;
+  }
+}
+
+export interface SparklinePoint {
+  x: number;
+  y: number;
+  value: number;
+  index: number;
+}
+
+export interface SparklineStats {
+  /** Valid (non-zero) RTT sample count. */
+  sampleCount: number;
+  /** Failed probe count (recorded as 0 in rolling history). */
+  failedCount: number;
+  min: number | null;
+  max: number | null;
+  avg: number | null;
+  latest: number | null;
+  /** Continuous polyline segments split on failed probes (0 values). */
+  segments: string[];
+  /** Optional area path for a single continuous series. */
+  areas: string[];
+  /** Last valid sample coordinate for the indicator dot. */
+  lastPoint: SparklinePoint | null;
+  /** X coordinates for failed probe baseline ticks. */
+  failedXs: number[];
+  /** Human-readable tooltip summary. */
+  tooltip: string;
+}
+
+/** Compute compact SVG sparkline geometry from rolling RTT history. */
+export function buildSparklineStats(
+  history: number[],
+  width = 112,
+  height = 30,
+  padX = 3,
+  padY = 4,
+): SparklineStats {
+  const valid = history.filter((v) => v > 0);
+  const failedCount = history.filter((v) => v <= 0).length;
+
+  if (history.length === 0) {
+    return {
+      sampleCount: 0,
+      failedCount: 0,
+      min: null,
+      max: null,
+      avg: null,
+      latest: null,
+      segments: [],
+      areas: [],
+      lastPoint: null,
+      failedXs: [],
+      tooltip: "No probe samples yet",
+    };
+  }
+
+  const innerW = Math.max(1, width - padX * 2);
+  const innerH = Math.max(1, height - padY * 2);
+  const stepX = history.length > 1 ? innerW / (history.length - 1) : 0;
+  const xFor = (i: number) => (history.length > 1 ? padX + i * stepX : width / 2);
+
+  if (valid.length === 0) {
+    const failedXs = history.map((_, i) => xFor(i));
+    return {
+      sampleCount: 0,
+      failedCount,
+      min: null,
+      max: null,
+      avg: null,
+      latest: null,
+      segments: [],
+      areas: [],
+      lastPoint: null,
+      failedXs,
+      tooltip: `${failedCount} failed probe${failedCount === 1 ? "" : "s"}`,
+    };
+  }
+
+  const min = Math.min(...valid);
+  const max = Math.max(...valid);
+  const avg = Math.round(valid.reduce((sum, v) => sum + v, 0) / valid.length);
+  const latest = valid[valid.length - 1];
+  const spread = Math.max(1, max - min);
+  const yFor = (v: number) => {
+    if (max === min) return padY + innerH / 2;
+    return padY + innerH - ((v - min) / spread) * innerH;
+  };
+
+  const segments: string[] = [];
+  const areas: string[] = [];
+  const failedXs: number[] = [];
+  let current: SparklinePoint[] = [];
+  let lastPoint: SparklinePoint | null = null;
+  const baseY = height - padY;
+
+  const flush = () => {
+    if (current.length === 0) return;
+    const line = current.map((p) => `${p.x.toFixed(1)},${p.y.toFixed(1)}`).join(" ");
+    segments.push(line);
+    if (current.length > 1) {
+      const first = current[0];
+      const last = current[current.length - 1];
+      areas.push(
+        `M ${first.x.toFixed(1)},${baseY} L ${line.replace(/ /g, " L ")} L ${last.x.toFixed(1)},${baseY} Z`,
+      );
+    }
+    current = [];
+  };
+
+  for (let i = 0; i < history.length; i += 1) {
+    const value = history[i];
+    if (value > 0) {
+      const pt: SparklinePoint = { x: xFor(i), y: yFor(value), value, index: i };
+      current.push(pt);
+      lastPoint = pt;
+    } else {
+      flush();
+      failedXs.push(xFor(i));
+    }
+  }
+  flush();
+
+  const parts = [`Latest ${latest} ms`, `avg ${avg} ms`, `min ${min} / max ${max} ms`];
+  if (failedCount > 0) {
+    parts.push(`${failedCount} failed`);
+  }
+
+  return {
+    sampleCount: valid.length,
+    failedCount,
+    min,
+    max,
+    avg,
+    latest,
+    segments,
+    areas,
+    lastPoint,
+    failedXs,
+    tooltip: parts.join(" · "),
+  };
 }
 
 /** Sparkline inputs for TimeSeriesChart (RTT history). */

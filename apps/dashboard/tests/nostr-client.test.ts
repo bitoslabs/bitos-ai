@@ -1,5 +1,6 @@
 import type { NostrEventLike } from "$lib/types";
 import {
+  KIND_HUB_MANIFEST,
   KIND_JOB_FEEDBACK,
   KIND_JOB_REQUEST,
   KIND_JOB_REQUEST_PARAM,
@@ -10,6 +11,7 @@ import {
   type RelayProbe,
   isVerifiedEvent,
   parseFeedbackEvent,
+  parseHubManifestEvent,
   parseJobRequestEvent,
   parseResultEvent,
   parseServiceEvent,
@@ -313,6 +315,9 @@ describe("parseFeedbackEvent (kind 7000)", () => {
       status: "running",
       progress: 1,
       message: "halfway",
+      content: "",
+      encrypted: false,
+      ciphertext: "",
       at: event.created_at * 1000,
     });
 
@@ -518,5 +523,147 @@ describe("NostrPoolClient", () => {
     expect(() => stop()).not.toThrow();
     await expect(client.publish([], makeEvent())).resolves.toBeUndefined();
     expect(() => client.close()).not.toThrow();
+  });
+
+  it("reports an empty connection status before any relay is opened", () => {
+    const client = new NostrPoolClient();
+    expect(client.connectionStatus().size).toBe(0);
+    client.close();
+  });
+});
+
+describe("parseServiceEvent BitOS node announcements", () => {
+  it("reads pricing, quant and service_types from real kind:31990 announcements", () => {
+    const event = makeEvent({
+      kind: KIND_SERVICE_ANNOUNCEMENT,
+      tags: [
+        ["d", "bitos-ai-node"],
+        ["status", "online"],
+        ["model", "bitos-seed-nano"],
+        ["quant", "Q8_0"],
+        ["service", "llm-inference"],
+        ["mode", "paid"],
+        ["pricing", "12000:per_1k_tokens"],
+        ["hardware", "apple-m1"],
+      ],
+      content: JSON.stringify({
+        service_types: ["llm-inference"],
+        hardware_class: "apple-m1",
+        pricing: { amount_msats: 12_000, unit: "per_1k_tokens" },
+      }),
+    });
+    const node = parseServiceEvent(event);
+    expect(node.id).toBe("bitos-ai-node");
+    expect(node.service).toBe("llm-inference");
+    expect(node.mode).toBe("paid");
+    expect(node.priceSats).toBe(12);
+    expect(node.unit).toBe("per_1k_tokens");
+    expect(node.quantizations).toEqual(["Q8_0"]);
+    expect(node.models).toEqual(["bitos-seed-nano"]);
+    expect(node.hardware).toBe("apple-m1");
+  });
+
+  it("falls back to content.pricing msats when no pricing tag exists", () => {
+    const node = parseServiceEvent(
+      makeEvent({
+        tags: [["d", "content-priced"]],
+        content: JSON.stringify({
+          service_types: ["image-gen"],
+          pricing: { amount_msats: 95_000, unit: "per_request" },
+          hardware_class: "gpu-cuda",
+        }),
+      }),
+    );
+    expect(node.service).toBe("image-gen");
+    expect(node.priceSats).toBe(95);
+    expect(node.hardware).toBe("gpu");
+  });
+});
+
+describe("parseHubManifestEvent (kind 31995)", () => {
+  const sha = "a".repeat(64);
+  const manifestContent = {
+    id: "bitos/nano-q4",
+    kind: "model",
+    version: "1.2.0",
+    license: "Apache-2.0",
+    provenance: "Trained on open EN/TH/LO corpus",
+    languages: ["en", "th"],
+    tags: ["q4", "edge"],
+    files: [
+      {
+        filename: "model.safetensors",
+        sha256: sha,
+        size_bytes: 1024,
+        mime_type: "application/octet-stream",
+        mirrors: ["https://blossom.example", "https://mirror.example"],
+      },
+      {
+        filename: "tokenizer.json",
+        sha256: "b".repeat(64),
+        size_bytes: 256,
+        mime_type: "application/json",
+        mirrors: ["https://blossom.example"],
+      },
+    ],
+    publisher_pubkey: "d".repeat(64),
+    updated_at: 1_700_000_000,
+  };
+
+  it("maps a valid Hub manifest into a HubItem with aggregated size and mirrors", () => {
+    const item = parseHubManifestEvent(
+      makeEvent({
+        kind: KIND_HUB_MANIFEST,
+        content: JSON.stringify(manifestContent),
+      }),
+    );
+    expect(item).toMatchObject({
+      id: "bitos/nano-q4",
+      type: "model",
+      name: "nano-q4",
+      license: "Apache-2.0",
+      sha256: sha,
+      sizeBytes: 1280,
+      author: "d".repeat(64),
+      updatedAt: 1_700_000_000_000,
+    });
+    expect(item?.mirrors).toEqual(["https://blossom.example", "https://mirror.example"]);
+    expect(item?.tags).toEqual(["q4", "edge", "en", "th"]);
+    expect(item?.description).toContain("v1.2.0");
+    expect(item?.description).toContain("Trained on open EN/TH/LO corpus");
+  });
+
+  it("rejects wrong kinds, unsupported artifact kinds and manifests without valid files", () => {
+    expect(parseHubManifestEvent(makeEvent({ kind: KIND_SERVICE_ANNOUNCEMENT }))).toBeNull();
+    expect(
+      parseHubManifestEvent(
+        makeEvent({
+          kind: KIND_HUB_MANIFEST,
+          content: JSON.stringify({ ...manifestContent, kind: "tokenizer" }),
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseHubManifestEvent(
+        makeEvent({
+          kind: KIND_HUB_MANIFEST,
+          content: JSON.stringify({ ...manifestContent, files: [] }),
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseHubManifestEvent(
+        makeEvent({
+          kind: KIND_HUB_MANIFEST,
+          content: JSON.stringify({
+            ...manifestContent,
+            files: [{ ...manifestContent.files[0], sha256: "not-hex" }],
+          }),
+        }),
+      ),
+    ).toBeNull();
+    expect(
+      parseHubManifestEvent(makeEvent({ kind: KIND_HUB_MANIFEST, content: "not json" })),
+    ).toBeNull();
   });
 });

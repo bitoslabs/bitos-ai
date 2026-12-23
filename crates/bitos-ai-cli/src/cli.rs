@@ -222,6 +222,9 @@ pub struct PsArgs {
 pub struct BenchArgs {
     /// Registered model id / SHA-256 prefix or a model file path.
     pub model: String,
+    /// Optional tokenizer JSON matching the model vocabulary.
+    #[arg(long, env = "BITOS_AI_TOKENIZER")]
+    pub tokenizer: Option<PathBuf>,
     /// Number of prompt tokens to prefill (default 32).
     #[arg(long, default_value_t = 32)]
     pub prompt_tokens: usize,
@@ -577,6 +580,21 @@ pub enum DataAction {
         #[arg(long, env = "BITOS_AI_DATA_OUTPUT")]
         output: PathBuf,
     },
+    /// Clean, convert, and chunk a document batch between supported formats.
+    Transform {
+        #[arg(long, env = "BITOS_AI_DATA_INPUT")]
+        input: PathBuf,
+        #[arg(long, env = "BITOS_AI_DATA_OUTPUT")]
+        output: PathBuf,
+        #[arg(long, default_value = "txt")]
+        from: String,
+        #[arg(long, default_value = "jsonl")]
+        to: String,
+        #[arg(long, default_value_t = 512)]
+        chunk_size: usize,
+        #[arg(long, default_value_t = false)]
+        no_clean: bool,
+    },
 }
 
 #[derive(Debug, Clone, Copy, ValueEnum)]
@@ -809,12 +827,40 @@ pub struct EvalArgs {
     pub tokenizer: Option<PathBuf>,
     #[arg(long, env = "BITOS_AI_EVAL_SUITE", default_value = "all")]
     pub suite: String,
+    /// Run the held-out evaluation gate (assistant NLL/perplexity thresholds).
+    #[arg(long, env = "BITOS_AI_EVAL_GATE", default_value_t = false)]
+    pub gate: bool,
+    /// Held-out chat JSONL dataset for the evaluation gate.
+    #[arg(
+        long,
+        env = "BITOS_AI_EVAL_GATE_DATASET",
+        default_value = "data/bitos_seed/v0.1/evaluation/seed_eval.jsonl"
+    )]
+    pub gate_dataset: PathBuf,
+    /// Maximum allowed held-out assistant perplexity for the gate.
+    #[arg(long, env = "BITOS_AI_EVAL_GATE_MAX_PPL")]
+    pub gate_max_ppl: Option<f64>,
+    /// Maximum allowed held-out mean assistant NLL for the gate.
+    #[arg(long, env = "BITOS_AI_EVAL_GATE_MAX_LOSS")]
+    pub gate_max_loss: Option<f64>,
+    /// Minimum held-out records required for the gate.
+    #[arg(long, env = "BITOS_AI_EVAL_GATE_MIN_RECORDS", default_value_t = 1)]
+    pub gate_min_records: usize,
+    /// Write a JSON evaluation report (suite + optional gate) to this path.
+    #[arg(long, env = "BITOS_AI_EVAL_OUTPUT")]
+    pub output: Option<PathBuf>,
+    /// Emit JSON instead of Markdown on stdout.
+    #[arg(long, env = "BITOS_AI_EVAL_JSON", default_value_t = false)]
+    pub json: bool,
 }
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum QuantMethodArg {
+    #[value(name = "q8_0", alias = "q8-0")]
     Q8_0,
+    #[value(name = "q4_0", alias = "q4-0")]
     Q4_0,
+    #[value(name = "q4_k", alias = "q4k")]
     Q4K,
 }
 
@@ -1409,6 +1455,15 @@ pub struct HubVerifyArgs {
 pub struct WorkerArgs {
     #[arg(long, env = "BITOS_AI_WORKER_ROLE", default_value = "auto")]
     pub role: String,
+    /// Comma-separated marketplace services advertised in `kind: 31990` capability heartbeats
+    /// (e.g. `llm-inference,embedding`).
+    #[arg(
+        long,
+        env = "BITOS_AI_WORKER_SERVICES",
+        value_delimiter = ',',
+        default_value = "llm-inference"
+    )]
+    pub services: Vec<String>,
     /// Layer assignment: `auto`, a count, or a half-open range `start..end` for `--role inference`.
     #[arg(long, env = "BITOS_AI_WORKER_LAYERS", default_value = "auto")]
     pub layers: String,
@@ -3096,5 +3151,59 @@ mod tests {
             panic!("expected doctor subcommand");
         };
         assert_eq!(args.bundle, Some(PathBuf::from("/tmp/diag.tar.gz")));
+    }
+
+    #[test]
+    fn parses_quantize_canonical_methods_and_legacy_aliases() {
+        for (raw, expected) in [
+            ("q8_0", QuantMethodArg::Q8_0),
+            ("q4_0", QuantMethodArg::Q4_0),
+            ("q4_k", QuantMethodArg::Q4K),
+            ("q8-0", QuantMethodArg::Q8_0),
+            ("q4-0", QuantMethodArg::Q4_0),
+            ("q4k", QuantMethodArg::Q4K),
+        ] {
+            let parsed = Cli::try_parse_from([
+                "bitos-ai",
+                "quantize",
+                "--input",
+                "model.safetensors",
+                "--output",
+                "model.btq",
+                "--method",
+                raw,
+            ])
+            .unwrap_or_else(|err| panic!("expected quantize method `{raw}` to parse: {err}"));
+            let Commands::Quantize(args) = parsed.command else {
+                panic!("expected quantize subcommand");
+            };
+            assert_eq!(args.method, expected, "method `{raw}` mapped incorrectly");
+        }
+        let default = Cli::try_parse_from([
+            "bitos-ai",
+            "quantize",
+            "--input",
+            "model.safetensors",
+            "--output",
+            "model.btq",
+        ])
+        .expect("default quantize method");
+        let Commands::Quantize(args) = default.command else {
+            panic!("expected quantize subcommand");
+        };
+        assert_eq!(args.method, QuantMethodArg::Q4_0);
+        assert!(
+            Cli::try_parse_from([
+                "bitos-ai",
+                "quantize",
+                "--input",
+                "model.safetensors",
+                "--output",
+                "model.btq",
+                "--method",
+                "bogus"
+            ])
+            .is_err()
+        );
     }
 }

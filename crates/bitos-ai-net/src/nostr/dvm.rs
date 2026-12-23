@@ -239,7 +239,7 @@ impl DvmRequestSpec {
 }
 
 /// Append generalized request tags shared by plaintext and encrypted builders.
-fn push_request_tags(
+pub(crate) fn push_request_tags(
     tags: &mut Vec<Vec<String>>,
     service: &str,
     model: Option<&str>,

@@ -24,7 +24,7 @@ test.describe("Multi-target AI Chat", () => {
 
     const errors = trackErrors(page);
     await gotoApp(page, "/chat");
-    await expect(page.getByRole("heading", { name: "Multi-target AI Chat" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: "AI Chat" })).toBeVisible();
 
     // Target selector includes the local endpoint, node targets and the NIP-90 DVM.
     const target = page.getByLabel("Chat target");
@@ -53,21 +53,23 @@ test.describe("Multi-target AI Chat", () => {
     expect(errors, errors.join("\n")).toEqual([]);
   });
 
-  test("switching to the DVM target surfaces the E2EE badge and simulated stream", async ({
+  test("switching to the DVM target surfaces the signer requirement and send fails clearly without one", async ({
     page,
   }) => {
     await mockApi(page);
     await gotoApp(page, "/chat");
 
     await page.getByLabel("Chat target").selectOption("dvm");
-    // The Route & Privacy card should advertise NIP-44 E2EE for DVM targets.
-    await expect(page.getByText("NIP-44 E2EE").first()).toBeVisible();
+    await expect(page.getByText("NIP-07 signed").first()).toBeVisible();
+    await page.getByRole("button", { name: "Toggle inspector" }).click();
     await expect(page.getByText("Route & Privacy")).toBeVisible();
 
     await page.getByLabel("Message input").fill("hello dvm");
     await page.getByRole("button", { name: "Send", exact: true }).click();
     const messages = page.getByLabel("Chat messages");
     await expect(messages).toContainText("hello dvm");
-    await expect(messages).toContainText(/NIP-90 DVM preview|kind: 5050/i, { timeout: 15_000 });
+    // No NIP-07 signer in headless Chromium: the real flow must fail loudly,
+    // not fall back to a simulated stream.
+    await expect(messages).toContainText(/NIP-07 signer not available/i, { timeout: 15_000 });
   });
 });
