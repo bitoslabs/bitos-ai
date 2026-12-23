@@ -11,6 +11,7 @@ mod cmd_blossom;
 mod cmd_config;
 mod cmd_data;
 mod cmd_doctor;
+mod cmd_embed;
 mod cmd_hub;
 mod cmd_lora;
 mod cmd_marketplace;
@@ -19,6 +20,7 @@ mod cmd_nostr;
 mod cmd_p2p;
 mod cmd_quantize;
 mod cmd_service;
+mod cmd_sidecar;
 mod cmd_train;
 mod cmd_worker;
 mod config;
@@ -950,9 +952,121 @@ fn print_serve_security_summary(args: &cli::ServeArgs, security: &bitos_ai_api::
     );
 }
 
+/// Build the node-status snapshot reported by `GET /v1/node/status` for `serve`.
+///
+/// `serve` does not start a relay pool or a worker idle-guard loop, so only
+/// identity and configured relay metadata are populated. Configured relays are
+/// reported as `disconnected` because no relay connections are opened here.
+#[cfg(feature = "http")]
+fn build_serve_node_status(config: Option<&config::AppConfig>) -> bitos_ai_api::NodeStatusSnapshot {
+    build_serve_node_status_with(config, |name| std::env::var(name).ok())
+}
+
+#[cfg(feature = "http")]
+fn build_serve_node_status_with(
+    config: Option<&config::AppConfig>,
+    env_lookup: impl FnOnce(&str) -> Option<String>,
+) -> bitos_ai_api::NodeStatusSnapshot {
+    bitos_ai_api::NodeStatusSnapshot {
+        npub: resolve_serve_npub_with(config, env_lookup),
+        // No worker idle-guard runtime is attached to the HTTP server.
+        worker: None,
+        relays: serve_relay_statuses(config),
+    }
+}
+
+/// Resolve the public node `npub` from the configured Nostr secret env var.
+///
+/// Only the public `npub` is retained; the secret key never leaves this
+/// function and parser errors are not surfaced in logs or responses.
+#[cfg(feature = "http")]
+fn resolve_serve_npub_with(
+    config: Option<&config::AppConfig>,
+    env_lookup: impl FnOnce(&str) -> Option<String>,
+) -> Option<String> {
+    let env_name = config
+        .map(|cfg| cfg.network.nostr.nsec_env.trim())
+        .filter(|name| !name.is_empty())
+        .unwrap_or("BITOS_AI_NOSTR_NSEC");
+    let raw = env_lookup(env_name)?;
+    public_npub_from_nsec(&raw, env_name)
+}
+
+#[cfg(feature = "http")]
+fn public_npub_from_nsec(raw: &str, env_name: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    #[cfg(feature = "nostr")]
+    {
+        let Ok(keys) = bitos_ai_net::nostr::NostrKeypair::from_nsec(trimmed) else {
+            // Rule #13: never log the raw value or parser error details.
+            tracing::warn!(
+                env = %env_name,
+                "ignoring invalid Nostr secret key for node status (expected nsec1...)"
+            );
+            return None;
+        };
+        match keys.npub() {
+            Ok(npub) => {
+                let sanitized = bitos_ai_api::sanitize_public_npub(&npub);
+                if sanitized.is_none() {
+                    tracing::warn!(
+                        env = %env_name,
+                        "derived node npub was rejected by the node status sanitizer"
+                    );
+                }
+                sanitized
+            }
+            Err(err) => {
+                tracing::warn!(
+                    env = %env_name,
+                    error = %err,
+                    "failed to encode node npub for node status"
+                );
+                None
+            }
+        }
+    }
+    #[cfg(not(feature = "nostr"))]
+    {
+        let _ = (trimmed, env_name);
+        None
+    }
+}
+
+#[cfg(feature = "http")]
+fn serve_relay_statuses(config: Option<&config::AppConfig>) -> Vec<bitos_ai_api::RelayStatusItem> {
+    use bitos_ai_api::{RelayConnectionStatus, RelayStatusItem};
+
+    let Some(config) = config else {
+        return Vec::new();
+    };
+    let mut items: Vec<RelayStatusItem> = Vec::new();
+    for raw in &config.network.nostr.relays {
+        let url = raw.trim();
+        if !(url.starts_with("ws://") || url.starts_with("wss://")) {
+            continue;
+        }
+        if items.iter().any(|item| item.url == url) {
+            continue;
+        }
+        items.push(RelayStatusItem {
+            url: url.to_owned(),
+            // `serve` does not connect a relay pool; configured relays are idle.
+            status: RelayConnectionStatus::Disconnected,
+            attempt: 0,
+            consecutive_failures: 0,
+            last_error: None,
+        });
+    }
+    items
+}
+
 #[cfg(feature = "http")]
 #[allow(clippy::too_many_lines)]
-fn run_serve(args: &cli::ServeArgs) -> Result<()> {
+fn run_serve(args: &cli::ServeArgs, loaded_config: Option<&config::AppConfig>) -> Result<()> {
     use bitos_ai_api::AppState;
 
     let (svc, info) = build_serve_service(args)?;
@@ -991,6 +1105,7 @@ fn run_serve(args: &cli::ServeArgs) -> Result<()> {
     );
     let mut state = AppState::new(std::sync::Arc::clone(&svc))
         .with_store(bitos_ai_store::Store::resolve())
+        .with_node_status(build_serve_node_status(loaded_config))
         .with_ws_enabled(args.enable_ws)
         .with_readiness(bitos_ai_api::Readiness::Loading)
         .with_max_body_bytes(args.max_body_bytes)
@@ -1095,8 +1210,8 @@ fn is_loopback_bind(bind: &str) -> bool {
 }
 
 #[cfg(not(feature = "http"))]
-fn run_serve(args: &cli::ServeArgs) -> Result<()> {
-    let _ = args;
+fn run_serve(args: &cli::ServeArgs, loaded_config: Option<&config::AppConfig>) -> Result<()> {
+    let _ = (args, loaded_config);
     anyhow::bail!(
         "`bitos-ai serve` requires the `http` Cargo feature (rebuild with `--features http`)"
     )
@@ -1395,7 +1510,7 @@ fn main() -> Result<()> {
                 output,
             } => run_tokenizer_train(input, *vocab_size, output.as_deref())?,
         },
-        Commands::Serve(args) => run_serve(args)?,
+        Commands::Serve(args) => run_serve(args, loaded_config.as_ref())?,
         Commands::Blossom(args) => cmd_blossom::run_blossom(args)?,
         Commands::Data { action } => match action {
             DataAction::Prepare {
@@ -1416,6 +1531,7 @@ fn main() -> Result<()> {
         Commands::Eval(args) => run_eval(args)?,
         Commands::Quantize(args) => cmd_quantize::run_quantize(args)?,
         Commands::Chat(args) => chat::run_chat(args)?,
+        Commands::Embed(args) => cmd_embed::run_embed(args)?,
         Commands::Nostr { action } => match action {
             NostrAction::Dvm {
                 relays,
@@ -1424,6 +1540,7 @@ fn main() -> Result<()> {
                 kind_result,
                 kind_feedback,
                 model,
+                tokenizer,
                 require_nip44,
                 pow_bits,
                 price_msats,
@@ -1438,6 +1555,7 @@ fn main() -> Result<()> {
                 *kind_result,
                 *kind_feedback,
                 model.as_deref(),
+                tokenizer.as_deref(),
                 *require_nip44,
                 *pow_bits,
                 *price_msats,
@@ -2131,5 +2249,92 @@ mod cli_config_tests {
         assert!(version.contains(build_info::TARGET));
         assert!(version.contains("commit "));
         assert!(version.contains("features:"));
+    }
+}
+
+#[cfg(all(test, feature = "http"))]
+mod serve_node_status_tests {
+    use super::*;
+    use crate::config::AppConfig;
+    use bitos_ai_api::{RelayConnectionStatus, sanitize_public_npub};
+
+    #[test]
+    fn serve_node_status_is_honest_without_config_or_credentials() {
+        let snapshot = build_serve_node_status_with(None, |_| None);
+        assert!(snapshot.npub.is_none());
+        assert!(snapshot.worker.is_none());
+        assert_eq!(snapshot.relays.len(), 0);
+    }
+
+    #[cfg(feature = "nostr")]
+    #[test]
+    fn serve_node_status_exposes_only_public_npub_from_configured_env() {
+        use bitos_ai_net::nostr::NostrKeypair;
+
+        let keys = NostrKeypair::generate_seeded(77);
+        let nsec = keys.nsec().unwrap();
+        let expected_npub = keys.npub().unwrap();
+        assert!(sanitize_public_npub(&expected_npub).is_some());
+
+        let mut cfg = AppConfig::default();
+        cfg.network.nostr.nsec_env = "CUSTOM_NOSTR_NSEC".to_owned();
+        cfg.network.nostr.relays = vec![
+            "wss://relay.example".to_owned(),
+            "ws://relay2.example".to_owned(),
+        ];
+
+        let snapshot = build_serve_node_status_with(Some(&cfg), |name| {
+            (name == "CUSTOM_NOSTR_NSEC").then(|| nsec.clone())
+        });
+
+        assert_eq!(snapshot.npub.as_deref(), Some(expected_npub.as_str()));
+        assert!(snapshot.worker.is_none());
+        assert_eq!(snapshot.relays.len(), 2);
+        assert!(
+            snapshot
+                .relays
+                .iter()
+                .all(|relay| relay.status == RelayConnectionStatus::Disconnected)
+        );
+        let rendered = format!("{snapshot:?}");
+        assert!(!rendered.contains(&nsec), "snapshot leaked nsec secret");
+        assert!(!rendered.contains("nsec1"), "snapshot leaked nsec marker");
+    }
+
+    #[test]
+    fn serve_node_status_ignores_invalid_and_empty_secrets() {
+        let invalid = "nsec1definitely-not-a-valid-secret";
+        for raw in [Some(invalid), Some("   "), None] {
+            let snapshot = build_serve_node_status_with(None, |_| raw.map(str::to_owned));
+            assert!(snapshot.npub.is_none());
+            let rendered = format!("{snapshot:?}");
+            assert!(!rendered.contains(invalid), "snapshot leaked raw secret");
+            assert!(!rendered.contains("nsec1"), "snapshot leaked nsec marker");
+        }
+    }
+
+    #[test]
+    fn serve_node_status_reports_configured_relays_as_disconnected_and_deduped() {
+        let mut cfg = AppConfig::default();
+        cfg.network.nostr.relays = vec![
+            " wss://relay.example ".to_owned(),
+            "https://not-a-relay.example".to_owned(),
+            "wss://relay.example".to_owned(),
+            "  ".to_owned(),
+            "ws://relay2.example".to_owned(),
+        ];
+
+        let snapshot = build_serve_node_status_with(Some(&cfg), |_| None);
+        let urls: Vec<&str> = snapshot
+            .relays
+            .iter()
+            .map(|relay| relay.url.as_str())
+            .collect();
+        assert_eq!(urls, vec!["wss://relay.example", "ws://relay2.example"]);
+        assert!(snapshot.relays.iter().all(|relay| relay.status
+            == RelayConnectionStatus::Disconnected
+            && relay.attempt == 0
+            && relay.consecutive_failures == 0
+            && relay.last_error.is_none()));
     }
 }

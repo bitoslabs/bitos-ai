@@ -32,6 +32,7 @@
 
 #![cfg_attr(not(test), deny(clippy::unwrap_used, clippy::expect_used))]
 
+pub mod embeddings;
 pub mod error;
 pub mod http;
 pub mod local;
@@ -42,14 +43,18 @@ pub mod types;
 pub mod ws;
 
 pub use bitos_ai_net::nostr::{InMemoryRelayBus, NostrKeypair, RelayPool, RelayTransport};
+pub use embeddings::{
+    EmbeddingInput, EmbeddingObject, EmbeddingOptions, EmbeddingResponse, EmbeddingUsage,
+};
 pub use error::{SdkError, SdkResult};
 pub use http::ServerClient;
 pub use local::LocalClient;
 pub use marketplace::{
     EscrowEntry, EscrowState, JobAssignment, JobRequirements, MarketplaceDeposit,
     MarketplaceJobReceipt, MarketplaceJobRequest, MarketplaceJobs, MarketplaceTick, PaymentRail,
-    PricingUnit, SERVICE_DATA_RELAY, SERVICE_GENERAL_COMPUTE, SERVICE_IMAGE_GEN,
-    SERVICE_IOT_SENSOR, SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing, SettlementRecord,
+    PricingUnit, SERVICE_DATA_RELAY, SERVICE_EMBEDDING, SERVICE_FILE_TRANSFORM,
+    SERVICE_GENERAL_COMPUTE, SERVICE_IMAGE_GEN, SERVICE_IOT_SENSOR, SERVICE_LLM_INFERENCE,
+    SERVICE_OCR, SERVICE_SCRAPE, SERVICE_TRANSCRIBE, ServiceMode, ServicePricing, SettlementRecord,
     SplitParticipant, SplitSettlement, SplitShare, TokenEstimate, WorkerProfile, WorkerStatus,
 };
 pub use nostr::{DEFAULT_NOSTR_MAX_POLLS, DEFAULT_NOSTR_POLL_DELAY_MS, NostrClient};

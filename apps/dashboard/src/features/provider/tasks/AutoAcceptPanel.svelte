@@ -9,6 +9,7 @@
   import { ui } from "$state/ui.svelte";
   import {
     exportAutoAcceptJson,
+    serviceLabel,
     serviceOptions,
     type TaskMode,
   } from "./claimable-helpers";
@@ -98,7 +99,7 @@
               checked={jobs.autoAccept.services.includes(service)}
               onchange={() => toggleService(service)}
             />
-            <span class="truncate font-mono" title={service}>{service}</span>
+            <span class="truncate text-[11px] text-toned" title={service}>{serviceLabel(service)}</span>
           </label>
         {/each}
       </div>

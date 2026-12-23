@@ -247,12 +247,12 @@ def blossom_put(
 ) -> str:
     """PUT a content-addressed Blossom blob and return its verified SHA-256."""
     digest = sha256_hex(data)
-    url = f"{base_url.rstrip('/')}/{digest}"
+    url = f"{base_url.rstrip('/')}/upload"
     request = urllib.request.Request(
         url,
         data=data,
         method="PUT",
-        headers={"Content-Type": mime_type},
+        headers={"Content-Type": mime_type, "X-SHA-256": digest},
     )
     with urllib.request.urlopen(request, timeout=timeout) as response:
         body = response.read()

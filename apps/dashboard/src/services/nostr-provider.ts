@@ -130,8 +130,9 @@ export function buildServiceAnnouncementTemplate(
   input: ServiceAnnouncementInput,
 ): UnsignedNostrEvent {
   const d = input.id?.trim() || slugifyNodeId(input.name);
-  const priceMsats = input.mode === "paid" ? Math.max(0, Math.round((input.priceSats ?? 0) * 1000)) : 0;
-  const unit = input.mode === "free" ? "free" : (input.unit?.trim() || "per-1k-tokens");
+  const priceMsats =
+    input.mode === "paid" ? Math.max(0, Math.round((input.priceSats ?? 0) * 1000)) : 0;
+  const unit = input.mode === "free" ? "free" : input.unit?.trim() || "per-1k-tokens";
   const status = input.status ?? "online";
   const models = (input.models ?? []).map((m) => m.trim()).filter(Boolean);
   const quantizations = (input.quantizations ?? []).map((q) => q.trim()).filter(Boolean);

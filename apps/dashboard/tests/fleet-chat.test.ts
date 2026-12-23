@@ -72,7 +72,6 @@ describe("fleet telemetry honesty", () => {
           cpu_model: "Apple M1",
           cores: 8,
           ram_mb: 16384,
-          // @ts-expect-error optional future field
           cpu_percent: 37,
         },
         models: {

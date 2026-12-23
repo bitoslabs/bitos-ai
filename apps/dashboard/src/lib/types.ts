@@ -39,6 +39,11 @@ export type ServiceType =
   | "iot-sensor"
   | "data-relay"
   | "general-compute"
+  | "embedding"
+  | "file-transform"
+  | "ocr"
+  | "transcribe"
+  | "scrape"
   | string;
 
 export type NodeMode = "paid" | "free" | "pool" | "unknown";
@@ -211,6 +216,11 @@ export interface NodeHardwareSummary {
   cpu_model: string;
   cores: number;
   ram_mb: number;
+  /** Optional live host load/usage fields when the node reports them. */
+  cpu_percent?: number | null;
+  used_ram_mb?: number | null;
+  vram_used_mb?: number | null;
+  temp_celsius?: number | null;
 }
 
 export interface NodeLoadedModel {
@@ -376,6 +386,16 @@ export interface NostrEventLike {
   sig: string;
 }
 
+/** Verified artifact reference parsed from a `kind:6000` result event. */
+export interface JobArtifact {
+  /** Lowercase hex Blossom SHA-256 digest (`x` tag). */
+  sha256: string;
+  /** Advertised MIME type (`m` tag), e.g. `application/json` or `image/png`. */
+  mimeType: string;
+  /** Optional absolute/path Blossom URL if the result carried one. */
+  url: string | null;
+}
+
 export interface JobRecord {
   id: string;
   /** Signed NIP-90 event id when the request was published to Nostr relays. */
@@ -409,6 +429,16 @@ export interface JobRecord {
   e2ee?: boolean;
   /** Targeted provider secp256k1 pubkey (hex) for E2EE/targeted requests. */
   providerPubkey?: string | null;
+  /** Normalized wire `param` tags (service-specific settings). */
+  params?: Record<string, string>;
+  /** Blossom input blob SHA-256 attached as the `x` tag. */
+  inputSha256?: string | null;
+  /** Verified output artifact reference parsed from `kind:6000`. */
+  artifact?: JobArtifact | null;
+  /** Flat alias for the result output SHA-256. */
+  outputSha256?: string | null;
+  /** Flat alias for the result output MIME type. */
+  outputMime?: string | null;
 }
 
 export interface HubItem {

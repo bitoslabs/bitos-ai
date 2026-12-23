@@ -16,9 +16,9 @@ use clap::parser::ValueSource;
 use serde::{Deserialize, Serialize};
 
 use crate::cli::{
-    ActivationCodecArg, AgentArgs, ChatArgs, Cli, Commands, DataAction, DtypeArg, HubAction,
-    LoraAction, ModelDimsArg, NostrAction, P2pAction, PresetArg, ServeArgs, TrainArgs,
-    TrainStageArg, WorkerArgs,
+    ActivationCodecArg, AgentArgs, ChatArgs, Cli, Commands, DataAction, DtypeArg, EmbedArgs,
+    HubAction, LoraAction, ModelDimsArg, NostrAction, P2pAction, PresetArg, ServeArgs, TrainArgs,
+    TrainStageArg, WorkerAction, WorkerArgs,
 };
 
 const MAX_RATE_LIMIT_RPM: u32 = 1_000_000;
@@ -389,6 +389,7 @@ impl AppConfig {
                     },
             } => self.apply_nostr_sync(relays, wot_seed, matches),
             Commands::Chat(args) => self.apply_chat(args, matches),
+            Commands::Embed(args) => self.apply_embed(args, matches),
             Commands::Serve(args) => self.apply_serve(args, matches),
             Commands::Nostr {
                 action:
@@ -594,6 +595,12 @@ impl AppConfig {
                 args.draft_model = Some(PathBuf::from(draft));
             }
         }
+        self.fill_default_model(&mut args.model, sub);
+        Ok(())
+    }
+
+    fn apply_embed(&self, args: &mut EmbedArgs, matches: &ArgMatches) -> Result<()> {
+        let sub = subcommand(matches, "embed")?;
         self.fill_default_model(&mut args.model, sub);
         Ok(())
     }
@@ -893,6 +900,30 @@ impl AppConfig {
         }
         if !is_explicit(sub, "reconnect_max_ms") {
             args.reconnect_max_ms = Some(self.network.nostr.reconnect_max_ms);
+        }
+        if let Some(WorkerAction::Sidecar(sidecar)) = args.action.as_mut() {
+            let side = subcommand(sub, "sidecar")?;
+            if !is_explicit(side, "relays") && sidecar.relays.is_empty() {
+                sidecar.relays = self
+                    .network
+                    .nostr
+                    .relays
+                    .iter()
+                    .map(|relay| relay.trim())
+                    .filter(|relay| !relay.is_empty())
+                    .map(ToOwned::to_owned)
+                    .collect();
+            }
+            if !is_explicit(side, "blossom") && sidecar.blossom.is_none() {
+                sidecar.blossom = self.default_blossom();
+            }
+            if !is_explicit(side, "nsec_env") && !self.network.nostr.nsec_env.trim().is_empty() {
+                self.network
+                    .nostr
+                    .nsec_env
+                    .trim()
+                    .clone_into(&mut sidecar.nsec_env);
+            }
         }
         Ok(())
     }
@@ -2675,5 +2706,87 @@ mod tests {
             let (mut cli, matches) = parse_cli(&args);
             cfg.apply_defaults(&mut cli, &matches).unwrap();
         }
+    }
+
+    #[test]
+    fn apply_defaults_fills_embed_default_model_and_keeps_explicit_flags() {
+        let mut cfg = custom_config();
+        cfg.model.default_model = "embed-default".to_owned();
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "embed", "--input", "hello"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Embed(args) = &cli.command else {
+            panic!("expected embed subcommand");
+        };
+        assert_eq!(args.model, Some(PathBuf::from("embed-default")));
+        assert_eq!(args.pooling, crate::cli::EmbedPoolingArg::Mean);
+        assert!(args.normalize);
+
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "embed",
+            "--input",
+            "hello",
+            "--model",
+            "explicit-model",
+            "--pooling",
+            "last_token",
+            "--no-normalize",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Embed(args) = &cli.command else {
+            panic!("expected embed subcommand");
+        };
+        assert_eq!(args.model, Some(PathBuf::from("explicit-model")));
+        assert_eq!(args.pooling, crate::cli::EmbedPoolingArg::LastToken);
+        assert!(!args.effective_normalize());
+    }
+
+    #[test]
+    fn apply_defaults_fills_sidecar_network_defaults_and_respects_explicit_flags() {
+        let mut cfg = custom_config();
+        cfg.network.nostr.blossom_servers = vec!["https://blossom.example".to_owned()];
+        cfg.network.nostr.nsec_env = "CONFIG_NOSTR_NSEC".to_owned();
+
+        let (mut cli, matches) = parse_cli(&["bitos-ai", "worker", "sidecar", "ocr"]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Worker(args) = &cli.command else {
+            panic!("expected worker subcommand");
+        };
+        let Some(WorkerAction::Sidecar(sidecar)) = &args.action else {
+            panic!("expected sidecar action");
+        };
+        assert_eq!(
+            sidecar.relays,
+            vec![
+                "wss://relay.example".to_owned(),
+                "wss://relay2.example".to_owned()
+            ]
+        );
+        assert_eq!(sidecar.blossom.as_deref(), Some("https://blossom.example"));
+        assert_eq!(sidecar.nsec_env, "CONFIG_NOSTR_NSEC");
+
+        let (mut cli, matches) = parse_cli(&[
+            "bitos-ai",
+            "worker",
+            "sidecar",
+            "scrape",
+            "--relay",
+            "ws://127.0.0.1:8080",
+            "--blossom",
+            "http://127.0.0.1:3000",
+            "--nsec-env",
+            "CLI_NSEC",
+        ]);
+        cfg.apply_defaults(&mut cli, &matches).unwrap();
+        let Commands::Worker(args) = &cli.command else {
+            panic!("expected worker subcommand");
+        };
+        let Some(WorkerAction::Sidecar(sidecar)) = &args.action else {
+            panic!("expected sidecar action");
+        };
+        assert_eq!(sidecar.relays, vec!["ws://127.0.0.1:8080".to_owned()]);
+        assert_eq!(sidecar.blossom.as_deref(), Some("http://127.0.0.1:3000"));
+        assert_eq!(sidecar.nsec_env, "CLI_NSEC");
     }
 }

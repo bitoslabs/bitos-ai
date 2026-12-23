@@ -62,7 +62,7 @@ bitos-ai/
 
 ---
 
-## 3. Delivery Milestones (`M0`–`M12`)
+## 3. Delivery Milestones (`M0`–`M13`)
 
 Following **ADR-008**, Local AI Runtime and Distributed Inference are delivered *before* Distributed Training and Marketplace/Agent layers:
 
@@ -81,3 +81,6 @@ Following **ADR-008**, Local AI Runtime and Distributed Inference are delivered 
 | **M10: Decentralized General Compute, IoT & Split-Sats Marketplace** | 4-role open compute/IoT marketplace (Provider, Consumer, Contributor/Free, Pool/Swarm), generalized Nostr `31990`/`5000`/`6000` schema, chunked split/aggregate jobs, automated multi-recipient Split Sats (LNbits / NWC NIP-47), and ESP32/edge gateway bridge | EPIC-14 |
 | **M11: Ecosystem Web Dashboard, Relay/Task Hub & Payment Portal** | Two-tier UI (Embedded Node UI + `apps/dashboard` SPA/PWA), Join Relay manager, End-User Marketplace & Task Board, Provider Fleet Monitor, NWC/LNbits/Cashu Wallet & Split-Sats Ledger, and full-hub Docker stack | EPIC-15 |
 | **M12: Multimodal & General Service Worker Plugins** | Native `embedding` (`/v1/embeddings`) and `file-transform` services, plus Blossom-backed pluggable sidecar workers for `ocr`, `transcribe`, sandboxed `scrape`, and optional GPU `image-gen` over Nostr `31990/5000/6000` | EPIC-16 |
+| **M13: Multimodal Service Integration, SDK & Dashboard Parity** | Full Dashboard UI support (service filters, per-service param forms, Blossom upload/preview), Rust/TS/Python SDK `embeddings()` & `SERVICE_*` parity, CLI options (`embed`, worker sidecar flags), `/v1/node/status` embedding capability, and real backend runbooks | EPIC-17 |
+
+> **Status (2026-12-23):** Milestones `M0`–`M13` are implemented. `M13` was closed by `EPIC-17` (`T-17.1`–`T-17.6`) and Dashboard Phase 9 (`D-09.1`–`D-09.3`). One dashboard follow-up remains partial: `D-08.2` (the Playwright suite is mock-first; its real-serve path is opt-in via `E2E_LIVE=1` against an externally started `bitos-ai serve`).

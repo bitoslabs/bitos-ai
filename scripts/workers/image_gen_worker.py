@@ -43,8 +43,8 @@ Job result (`kind: 6000`)
   ``{"sha256": ..., "format": "png|webp", "width": ..., "height": ...,
   "seed": ..., "prompt": ...}``
 * The encoded image bytes themselves are stored out-of-band on Blossom
-  (`PUT <base>/<sha256>` with `Content-Type: image/...`, fetched via
-  `GET <base>/<sha256>`). Callers MUST recompute SHA-256 after download and
+  (`PUT <base>/upload` with `Content-Type: image/...` and `X-SHA-256`, fetched
+  via `GET <base>/<sha256>`). Callers MUST recompute SHA-256 after download and
   reject mismatches.
 
 Signing and standalone mode
@@ -369,7 +369,7 @@ class BlossomClient:
             raise WorkerError("refusing to upload empty blob to Blossom")
         sha = sha256_hex(data)
         request = urllib.request.Request(
-            self.url_for(sha),
+            f"{self.base_url}/upload",
             data=data,
             method="PUT",
             headers={

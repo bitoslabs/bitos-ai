@@ -41,6 +41,32 @@ export interface CompletionReply {
   finishReason: string;
 }
 
+export type EmbeddingInput = string | string[];
+
+export interface EmbeddingOptions {
+  model?: string;
+  pooling?: "mean" | "last_token";
+  normalize?: boolean;
+}
+
+export interface EmbeddingObject {
+  object: string;
+  index: number;
+  embedding: number[];
+}
+
+export interface EmbeddingUsage {
+  prompt_tokens: number;
+  total_tokens: number;
+}
+
+export interface EmbeddingResponse {
+  object: string;
+  data: EmbeddingObject[];
+  model: string;
+  usage: EmbeddingUsage;
+}
+
 export interface ServerHealth {
   status: string;
   service: string;
@@ -1376,6 +1402,113 @@ export class BitosClient {
       promptTokens,
       completionTokens,
       finishReason,
+    };
+  }
+
+  async embeddings(
+    input: EmbeddingInput,
+    options: EmbeddingOptions = {},
+  ): Promise<EmbeddingResponse> {
+    const opts = options ?? {};
+    let normalizedInput: string | string[];
+    if (typeof input === "string") {
+      if (input.length === 0) {
+        throw new SdkError("input at index 0 must not be empty");
+      }
+      normalizedInput = input;
+    } else if (Array.isArray(input)) {
+      if (input.length === 0) {
+        throw new SdkError("input must not be empty");
+      }
+      const texts: string[] = [];
+      for (let index = 0; index < input.length; index += 1) {
+        const text = input[index];
+        if (typeof text !== "string") {
+          throw new SdkError(`invalid embedding input at index ${index}`);
+        }
+        if (text.length === 0) {
+          throw new SdkError(`input at index ${index} must not be empty`);
+        }
+        texts.push(text);
+      }
+      normalizedInput = texts;
+    } else {
+      throw new SdkError("input must be a string or an array of strings");
+    }
+
+    const body: Record<string, unknown> = { input: normalizedInput };
+    const model = opts.model ?? this.model;
+    if (model !== null && model !== undefined) {
+      body.model = model;
+    }
+    if (opts.pooling !== undefined) {
+      body.pooling = opts.pooling;
+    }
+    if (opts.normalize !== undefined) {
+      body.normalize = opts.normalize;
+    }
+
+    const response = await this.request("/v1/embeddings", {
+      method: "POST",
+      headers: this.buildHeaders({
+        "Content-Type": "application/json",
+        Accept: "application/json",
+      }),
+      body: JSON.stringify(body),
+    });
+    const data = await this.readJson(response, "embeddings");
+    if (
+      typeof data.object !== "string" ||
+      typeof data.model !== "string" ||
+      !Array.isArray(data.data)
+    ) {
+      throw new SdkError("Malformed embeddings response");
+    }
+    const items: EmbeddingObject[] = [];
+    for (const rawItem of data.data) {
+      if (
+        !isRecord(rawItem) ||
+        typeof rawItem.object !== "string" ||
+        typeof rawItem.index !== "number" ||
+        !Number.isInteger(rawItem.index) ||
+        !Array.isArray(rawItem.embedding)
+      ) {
+        throw new SdkError("Malformed embeddings response");
+      }
+      const embedding: number[] = [];
+      for (const value of rawItem.embedding) {
+        if (typeof value !== "number" || !Number.isFinite(value)) {
+          throw new SdkError("Malformed embeddings response");
+        }
+        embedding.push(value);
+      }
+      items.push({
+        object: rawItem.object,
+        index: rawItem.index,
+        embedding,
+      });
+    }
+    let usage: EmbeddingUsage = { prompt_tokens: 0, total_tokens: 0 };
+    if (data.usage !== undefined && data.usage !== null) {
+      if (!isRecord(data.usage)) {
+        throw new SdkError("Malformed embeddings response");
+      }
+      usage = {
+        prompt_tokens:
+          typeof data.usage.prompt_tokens === "number"
+            ? data.usage.prompt_tokens
+            : 0,
+        total_tokens:
+          typeof data.usage.total_tokens === "number"
+            ? data.usage.total_tokens
+            : 0,
+      };
+    }
+    return {
+      object: data.object,
+      data: items,
+      model: data.model,
+      usage,
     };
   }
 

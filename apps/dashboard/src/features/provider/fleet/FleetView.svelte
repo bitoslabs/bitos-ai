@@ -2,10 +2,12 @@
   import { onMount } from "svelte";
   import {
     Activity,
+    AlertTriangle,
     CircleCheck,
     CirclePause,
     LayoutGrid,
     List,
+    LogOut,
     type LucideIcon,
     MemoryStick,
     Moon,
@@ -16,37 +18,44 @@
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
+  import ClusterScopeBanner from "$components/ClusterScopeBanner.svelte";
   import DataTable from "$components/DataTable.svelte";
   import EmptyState from "$components/EmptyState.svelte";
   import PageHeader from "$components/PageHeader.svelte";
   import StatusDot from "$components/StatusDot.svelte";
+  import { filterNodesForCluster } from "$lib/cluster-scope";
   import { cn, formatAgo, formatBps, formatNumber } from "$lib/utils";
   import { auth } from "$state/auth.svelte";
   import { nodes } from "$state/nodes.svelte";
+  import { relays } from "$state/relays.svelte";
   import { ui } from "$state/ui.svelte";
   import NodeCard from "./NodeCard.svelte";
   import {
     buildFleetRows,
-    buildLiveSnapshot,
     fleetKpis,
     formatMemMb,
     hardwareLabel,
-    offlineSnapshot,
     statusBadgeTone,
     statusDotState,
     statusLabel,
     type FleetRow,
     type LiveSnapshot,
   } from "./fleet-helpers";
+  import { FleetLive, type FleetEventState } from "./fleet-live";
 
   let view = $state<"cards" | "table">("cards");
   let now = $state(Date.now());
   let snapshot = $state<LiveSnapshot | null>(null);
-  let nodeStatusLoading = $state(false);
+  let nodeStatusLoading = $state(true);
+  let nodeStatusError = $state<string | null>(null);
+  let workersError = $state<string | null>(null);
+  let eventsState = $state<FleetEventState>("connecting");
   let refreshing = $state(false);
+  let liveController: FleetLive | null = null;
 
   const localName = $derived(auth.activeEndpoint?.label ?? "Local node");
-  const rows = $derived(buildFleetRows(nodes.all, snapshot, localName));
+  const allRows = $derived(buildFleetRows(nodes.all, snapshot, localName));
+  const rows = $derived(filterNodesForCluster(allRows, relays.clusterNpub));
   const kpis = $derived(fleetKpis(rows));
 
   type KpiTone = "ok" | "warn" | "accent" | "muted";
@@ -160,47 +169,82 @@
     },
   ];
 
-  async function loadNodeStatus(): Promise<void> {
-    nodeStatusLoading = true;
-    try {
-      const raw = await auth.api.nodeStatus();
-      snapshot = buildLiveSnapshot(raw, Date.now());
-    } catch (error) {
-      snapshot = offlineSnapshot(Date.now(), error instanceof Error ? error.message : null);
-    } finally {
-      nodeStatusLoading = false;
-    }
-  }
-
   async function refresh(): Promise<void> {
     if (refreshing) return;
     refreshing = true;
-    await Promise.all([loadNodeStatus(), nodes.refreshFromApi()]);
-    now = Date.now();
-    refreshing = false;
-    if (nodes.lastError) {
-      ui.toast("Fleet refresh incomplete", {
-        tone: "warning",
-        description: nodes.demoMode
-          ? "Live marketplace API unreachable — showing cached/demo listings."
-          : "Live marketplace API unreachable — showing last known listings.",
-        dedupeKey: "fleet-refresh",
-      });
-    } else {
-      ui.toast("Fleet refreshed", {
-        tone: "success",
-        description: `${rows.length} nodes · ${snapshot?.reachable ? "live node status" : "node status offline"}`,
-        dedupeKey: "fleet-refresh",
-      });
+    try {
+      if (liveController) {
+        await liveController.refreshAll();
+      } else {
+        await nodes.refreshFromApi();
+      }
+      now = Date.now();
+      const statusFailed = Boolean(nodeStatusError) || snapshot?.reachable === false;
+      const workersFailed = Boolean(workersError || nodes.lastError);
+      if (statusFailed || workersFailed) {
+        ui.toast("Fleet refresh incomplete", {
+          tone: "warning",
+          description: statusFailed
+            ? "Node status unreachable — keeping the last live snapshot."
+            : nodes.demoMode
+              ? "Live marketplace API unreachable — showing cached/demo listings."
+              : "Live marketplace API unreachable — showing last known listings.",
+          dedupeKey: "fleet-refresh",
+        });
+      } else {
+        ui.toast("Fleet refreshed", {
+          tone: "success",
+          description: `${rows.length} nodes · live node status`,
+          dedupeKey: "fleet-refresh",
+        });
+      }
+    } finally {
+      refreshing = false;
     }
   }
 
+  function resetClusterScope(): void {
+    relays.leaveCluster();
+    ui.toast("Reset to global view", {
+      tone: "info",
+      description: "Cluster scope cleared for the Fleet Monitor and Claimable Task Board.",
+      dedupeKey: "cluster-left",
+    });
+  }
+
   onMount(() => {
-    void loadNodeStatus();
+    const controller = new FleetLive({
+      fetchNodeStatus: () => auth.api.nodeStatus(),
+      refreshWorkers: async () => {
+        await nodes.refreshFromApi();
+        if (nodes.lastError) throw new Error(nodes.lastError);
+      },
+      onSnapshot: (next) => {
+        snapshot = next;
+        nodeStatusLoading = false;
+      },
+      onSnapshotError: (message) => {
+        nodeStatusError = message;
+      },
+      onWorkersError: (message) => {
+        workersError = message;
+      },
+      onEventsStatus: (state) => {
+        eventsState = state;
+      },
+      subscribeEvents: (onEvent, onStatus) =>
+        auth.api.subscribeMarketplaceEvents(onEvent, onStatus),
+    });
+    liveController = controller;
+    controller.start();
     const timer = setInterval(() => {
       now = Date.now();
-    }, 15_000);
-    return () => clearInterval(timer);
+    }, 1_000);
+    return () => {
+      liveController = null;
+      controller.stop();
+      clearInterval(timer);
+    };
   });
 </script>
 
@@ -208,7 +252,7 @@
   <PageHeader
     eyebrow="Provider · Fleet Monitor"
     title="Fleet Monitor"
-    description="Monitor owned nodes, compute scores, idle-guard thresholds, thermal pauses, and reliability. Load and temperature are shown only when a live node-status snapshot reports them."
+    description="Live fleet monitor — polls node status every 5s, streams relay/worker events, and tracks compute scores, idle-guard thresholds, thermal pauses, and reliability. Load and temperature show “No data” unless the node reports them."
     icon={Server}
   >
     {#snippet actions()}
@@ -218,7 +262,9 @@
         <Badge tone="ok">Live fleet</Badge>
       {/if}
       {#if snapshot?.reachable}
-        <Badge tone="ok">Node status live</Badge>
+        <Badge tone={nodeStatusError ? "warn" : "ok"}>
+          {nodeStatusError ? "Node status stale" : "Node status live"}
+        </Badge>
       {:else}
         <Badge tone="muted">Node status offline</Badge>
       {/if}
@@ -228,6 +274,17 @@
     {/snippet}
   </PageHeader>
 
+  {#if relays.clusterNpub}
+    <ClusterScopeBanner
+      clusterLabel={relays.clusterLabel}
+      clusterNpub={relays.clusterNpub}
+      shown={rows.length}
+      total={allRows.length}
+      itemLabel="node"
+      onreset={resetClusterScope}
+    />
+  {/if}
+
   <div class="flex flex-wrap items-center justify-between gap-x-4 gap-y-1 text-[11px] text-muted-2">
     <div class="flex flex-wrap items-center gap-x-4 gap-y-1">
       <span>Last sync: {nodes.lastSyncAt ? formatAgo(nodes.lastSyncAt, now) : "never"}</span>
@@ -236,9 +293,19 @@
         {nodeStatusLoading
           ? "checking…"
           : snapshot?.reachable
-            ? `live ${snapshot.version ? `v${snapshot.version}` : ""}`.trim()
+            ? `${nodeStatusError ? "stale" : "live"} ${snapshot.version ? `v${snapshot.version}` : ""}`.trim()
             : "unreachable"}
       </span>
+      <span>
+        Relays:
+        {snapshot?.relays
+          ? `${snapshot.relays.connected}/${snapshot.relays.total} connected`
+          : "—"}
+      </span>
+      <span>Events: {eventsState}</span>
+      {#if snapshot?.fetchedAt}
+        <span>Snapshot: {formatAgo(snapshot.fetchedAt, now)}</span>
+      {/if}
       {#if auth.activeEndpoint}
         <span class="font-mono">{auth.activeEndpoint.baseUrl.replace(/^https?:\/\//, "")}</span>
       {/if}
@@ -273,6 +340,45 @@
     </div>
   </div>
 
+  {#if nodeStatusError || workersError || nodes.lastError}
+    <div
+      class="flex flex-wrap items-start justify-between gap-2 rounded-[var(--radius-widget)] border border-[var(--warn-border)] bg-warn-soft px-3.5 py-2.5 text-[11px] text-[var(--warn)]"
+      role="alert"
+    >
+      <div class="flex min-w-0 items-start gap-2">
+        <AlertTriangle class="mt-0.5 size-3.5 shrink-0" />
+        <div class="min-w-0 space-y-0.5">
+          {#if nodeStatusError}
+            <p>
+              Node status refresh failed ({nodeStatusError}) — keeping the last live snapshot{snapshot?.fetchedAt
+                ? ` from ${formatAgo(snapshot.fetchedAt, now)}`
+                : ""}.
+            </p>
+          {/if}
+          {#if workersError || nodes.lastError}
+            <p>
+              Worker reliability refresh failed ({workersError ?? nodes.lastError}) — keeping previously
+              loaded nodes.
+            </p>
+          {/if}
+        </div>
+      </div>
+      <Button variant="outline" size="sm" icon={RefreshCw} loading={refreshing} onclick={refresh}>
+        Retry
+      </Button>
+    </div>
+  {/if}
+
+  {#if snapshot?.reachable && snapshot.hardware && (snapshot.hardware.cpuPercent === null || snapshot.hardware.tempC === null)}
+    <p class="text-[11px] leading-relaxed text-muted-2">
+      This node endpoint does not report {snapshot.hardware.cpuPercent === null ? "CPU load" : ""}{snapshot.hardware.cpuPercent ===
+        null && snapshot.hardware.tempC === null
+        ? " or "
+        : ""}{snapshot.hardware.tempC === null ? "temperature" : ""} yet — those fields stay “No data”
+      while RAM capacity, loaded models, relays, reliability and idle-guard thresholds update live.
+    </p>
+  {/if}
+
   <div class="grid grid-cols-2 gap-3 md:grid-cols-3 2xl:grid-cols-6">
     {#each kpiCards as card (card.label)}
       <div class="app-card min-w-0 p-4">
@@ -303,13 +409,21 @@
   {#if view === "cards"}
     {#if rows.length === 0}
       <EmptyState
-        title="No nodes in fleet"
-        description="Register a worker or connect a relay to discover nodes. Demo nodes appear when no live source is reachable."
+        title={relays.clusterNpub ? "No nodes match this cluster" : "No nodes in fleet"}
+        description={relays.clusterNpub
+          ? "No discovered node identity matches the joined cluster npub. Reset to global to see the full network."
+          : "Register a worker or connect a relay to discover nodes. Demo nodes appear when no live source is reachable."}
         icon={Server}
       >
-        <Button variant="outline" size="sm" icon={RefreshCw} loading={refreshing} onclick={refresh}>
-          Refresh fleet
-        </Button>
+        {#if relays.clusterNpub}
+          <Button variant="outline" size="sm" icon={LogOut} onclick={resetClusterScope}>
+            Reset to global
+          </Button>
+        {:else}
+          <Button variant="outline" size="sm" icon={RefreshCw} loading={refreshing} onclick={refresh}>
+            Refresh fleet
+          </Button>
+        {/if}
       </EmptyState>
     {:else}
       <div class="grid gap-4 sm:grid-cols-2 2xl:grid-cols-3">
@@ -328,8 +442,10 @@
         searchPlaceholder="Search nodes, models, hardware…"
         searchText={(row) =>
           `${row.name} ${row.status} ${row.hardware} ${row.service} ${row.telemetry.activeModel} ${row.region ?? ""}`}
-        emptyTitle="No nodes in fleet"
-        emptyDescription="Register a worker or connect a relay to discover nodes."
+        emptyTitle={relays.clusterNpub ? "No nodes match this cluster" : "No nodes in fleet"}
+        emptyDescription={relays.clusterNpub
+          ? "No discovered node identity matches the joined cluster npub. Reset to global from the banner above."
+          : "Register a worker or connect a relay to discover nodes."}
         rowClass={(row) =>
           row.pauseReason === "thermal"
             ? "bg-[var(--err-soft)]"

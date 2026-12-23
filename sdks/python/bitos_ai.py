@@ -12,6 +12,7 @@ No third-party dependencies are required; Python 3.9+.
 import base64
 import hashlib
 import json
+import math
 import os
 import socket
 import ssl
@@ -56,6 +57,27 @@ class CompletionReply:
     prompt_tokens: int
     completion_tokens: int
     finish_reason: str
+
+
+@dataclass
+class EmbeddingObject:
+    object: str
+    index: int
+    embedding: List[float]
+
+
+@dataclass
+class EmbeddingUsage:
+    prompt_tokens: int
+    total_tokens: int
+
+
+@dataclass
+class EmbeddingResponse:
+    object: str
+    data: List[EmbeddingObject]
+    model: str
+    usage: EmbeddingUsage
 
 
 @dataclass
@@ -392,6 +414,64 @@ def _parse_completion_reply(data: Any) -> CompletionReply:
         prompt_tokens=prompt_tokens,
         completion_tokens=completion_tokens,
         finish_reason=finish_reason,
+    )
+
+
+def _parse_embeddings_response(data: Any) -> EmbeddingResponse:
+    if not isinstance(data, dict):
+        raise SdkError("malformed embeddings response: expected JSON object")
+    object_type = _require_str(data, "object", "embeddings response")
+    model = _require_str(data, "model", "embeddings response")
+    raw_items = data.get("data")
+    if not isinstance(raw_items, list):
+        raise SdkError("malformed embeddings response: missing data")
+    items: List[EmbeddingObject] = []
+    for entry in raw_items:
+        if not isinstance(entry, dict):
+            raise SdkError("malformed embeddings response: invalid data entry")
+        item_object = _require_str(entry, "object", "embedding object")
+        index = _require_int(entry, "index", "embedding object")
+        raw_embedding = entry.get("embedding")
+        if not isinstance(raw_embedding, list):
+            raise SdkError("malformed embeddings response: missing embedding")
+        embedding: List[float] = []
+        for value in raw_embedding:
+            if isinstance(value, bool) or not isinstance(value, (int, float)):
+                raise SdkError(
+                    "malformed embeddings response: invalid embedding value"
+                )
+            number = float(value)
+            if not math.isfinite(number):
+                raise SdkError(
+                    "malformed embeddings response: invalid embedding value"
+                )
+            embedding.append(number)
+        items.append(
+            EmbeddingObject(
+                object=item_object,
+                index=index,
+                embedding=embedding,
+            )
+        )
+    raw_usage = data.get("usage")
+    if raw_usage is None:
+        usage = EmbeddingUsage(prompt_tokens=0, total_tokens=0)
+    else:
+        if not isinstance(raw_usage, dict):
+            raise SdkError("malformed embeddings response: invalid usage")
+        usage = EmbeddingUsage(
+            prompt_tokens=_require_int(
+                raw_usage, "prompt_tokens", "embeddings usage"
+            ),
+            total_tokens=_require_int(
+                raw_usage, "total_tokens", "embeddings usage"
+            ),
+        )
+    return EmbeddingResponse(
+        object=object_type,
+        data=items,
+        model=model,
+        usage=usage,
     )
 
 
@@ -780,6 +860,45 @@ class BitosClient:
         )
         data = self._request_json("POST", "/v1/completions", payload)
         return _parse_completion_reply(data)
+
+    def embeddings(
+        self,
+        input: Union[str, List[str]],
+        *,
+        model: Optional[str] = None,
+        pooling: Optional[str] = None,
+        normalize: Optional[bool] = None,
+    ) -> EmbeddingResponse:
+        if isinstance(input, str):
+            if input == "":
+                raise SdkError("input at index 0 must not be empty")
+            normalized_input: Any = input
+        elif isinstance(input, (list, tuple)):
+            texts = list(input)
+            if not texts:
+                raise SdkError("input must not be empty")
+            for index, text in enumerate(texts):
+                if not isinstance(text, str):
+                    raise SdkError(
+                        "invalid embedding input at index %d" % index
+                    )
+                if text == "":
+                    raise SdkError(
+                        "input at index %d must not be empty" % index
+                    )
+            normalized_input = texts
+        else:
+            raise SdkError("input must be a string or a list of strings")
+        payload: Dict[str, Any] = {"input": normalized_input}
+        effective_model = model if model is not None else self.model
+        if effective_model is not None:
+            payload["model"] = effective_model
+        if pooling is not None:
+            payload["pooling"] = pooling
+        if normalize is not None:
+            payload["normalize"] = normalize
+        data = self._request_json("POST", "/v1/embeddings", payload)
+        return _parse_embeddings_response(data)
 
     def stream_chat(
         self,

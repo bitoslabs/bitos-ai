@@ -951,6 +951,69 @@ docker run -d --name open-webui -p 3000:8080 \
 - The WebSocket endpoint is `ws://127.0.0.1:8080/ws/chat` when the `ws` feature
   is enabled (`--enable-ws true`, default).
 
+### 5.6 AI Agent CLI (`bitos-ai agent`)
+
+`bitos-ai agent` runs the multi-step Plan → Act → Observe runtime with sandboxed
+built-in tools (`file`, `shell`, `web`) and optional `nostr` tool, plus short-term
+and persistent memory.
+
+```bash
+# Local model with file + shell tools (shell programs are allowlisted)
+./target/debug/bitos-ai agent --mode local \
+  --model data/seed.safetensors --tokenizer data/tokenizer.json \
+  --tools file,shell --workspace /tmp/agent-ws \
+  --allowed-commands "cat,ls,echo" \
+  --task "Write note.txt, read it back, then summarize it." --verbose
+
+# Remote OpenAI-compatible endpoint / Nostr DVM provider, structured CI output
+./target/debug/bitos-ai agent --mode remote --endpoint http://127.0.0.1:8080 \
+  --tools file --task "..." --json
+./target/debug/bitos-ai agent --mode nostr --npub <npub> --relays wss://relay.example \
+  --model data/seed.safetensors --tools file --task "..."
+```
+
+Key flags: `--tools <list>` (default `file`; comma-separated built-ins and/or
+`.json` MCP tool specs), `--workspace <dir>` (sandbox root; default current
+directory), `--memory <file>` (default `<workspace>/.bitos-agent-memory.json`),
+`--max-steps 8`, `--max-tokens 256`, `--top-k`, `--min-p`,
+`--repetition-penalty`, `--allowed-commands` (default
+`echo,ls,cat,pwd,head,tail,wc`), `--allowed-hosts` (default
+`localhost,127.0.0.1`), `--verbose` (prints per-step assistant text, parsed
+tool calls, and observations with secrets redacted), and `--json` (structured
+JSON run summary for CI/E2E harnesses).
+
+**Tool-call format.** The runtime parses XML-tagged JSON tool calls:
+
+```xml
+<tool_call>{"name": "<tool_name>", "arguments": { ... }}</tool_call>
+```
+
+Multiple `<tool_call>` blocks may appear in one assistant reply (a bare JSON
+object with `name`/`arguments`, optionally fenced with ` ```json `, is also
+accepted as a fallback). Models must be trained or prompted for this format;
+plain text or generic JSON tool syntax that does not match this shape is treated
+as a final answer. Each schema is also appended to the system prompt under
+`Available tools`.
+
+**Built-in tool parameters** (all enforced by the deny-by-default sandbox):
+
+| Tool | Parameters |
+| :--- | :--- |
+| `file` | `action` (required: `read`, `write`, `append`, `list`, `exists`, `delete`), `path` (required string), `content` (string; required for `write`/`append`) |
+| `shell` | `program` (required string; must match `--allowed-commands`), `args` (optional array of strings); runs directly without shell interpolation |
+| `web` | `url` (required `http://`/`https://` URL without userinfo/fragment), `method` (optional: `GET`); host must match `--allowed-hosts` |
+| `nostr` | `action` (required: `publish`, `query`), `content` (required non-empty for `publish`), `tags` (optional array of strings; `key:value` allowed), `limit` (optional `1..=50`, default `10` for `query`) |
+
+**Nostr modes.** For `agent --mode nostr`, NIP-44 encryption is used
+automatically when `--npub` targets a provider (or when `--require-nip44` is
+set). `--poll-interval-ms` (default `100`) and `--timeout-ms` (default `20000`)
+control DVM response polling. If `BITOS_AI_NOSTR_NSEC` is unset, an ephemeral
+keypair is generated with a warning instead of a shared static key.
+
+**Nostr DVM provider tokenizer.** `bitos-ai nostr dvm --tokenizer <PATH>` (env
+`BITOS_AI_TOKENIZER`) supplies the matching tokenizer JSON for a model that has
+no `tokenizer.json` sidecar.
+
 ---
 
 ## 6. Full CLI Command Coverage (Makefile)
@@ -1033,6 +1096,280 @@ Or manually:
 printf '/help\n/model\n/exit\n' | ./target/debug/bitos-ai chat --mode local
 ```
 
+---
+
+## 8.1 Live backend verification & hardware runbook (T-17.6)
+
+Full per-service checklist and expected outputs:
+[`scripts/workers/README.md`](../scripts/workers/README.md#live-backend-verification--hardware-runbook-t-176).
+The sidecars are external Python 3.9+ stdlib reference workers; none of these
+checks add OCR/audio/GPU dependencies to Rust crates or the Raspberry Pi edge
+build (`--no-default-features --features "cpu,simd,q8,q4,lan-mdns,nostr,idle-guard"`).
+
+### Prerequisites and local servers
+
+```bash
+cargo build -p bitos-ai-cli        # or: make build (default features include http)
+# Terminal A: BUD-01 Blossom server (default bind/port)
+./target/debug/bitos-ai blossom --bind 127.0.0.1:9095 --data-dir data/blossom
+# Equivalent: make blossom [BLOSSOM_BIND=127.0.0.1:9095] [BLOSSOM_DIR=data/blossom]
+
+# Terminal B
+export BITOS_BLOSSOM_URL=http://127.0.0.1:9095
+# Optional, only for signing/publishing to a relay. Prefer env over --nsec;
+# never echo, log, or pass the nsec in shared shell history.
+# export BITOS_AI_NOSTR_NSEC=...   # e.g. loaded from a secret manager
+# export BITOS_AI_NOSTR_RELAYS=ws://192.168.2.9:8080
+```
+
+Requirements: Python 3.9+ (`python3`), a reachable local Nostr relay such as
+`ws://192.168.2.9:8080`, a running `bitos-ai blossom`, and (for live per-service
+requests) the optional external backends listed below. External binaries are
+**not** installed by these smoke checks.
+
+### One-command smoke (stdlib only)
+
+```bash
+scripts/workers/smoke_live.sh \
+  --blossom http://127.0.0.1:9095 \
+  --relay ws://192.168.2.9:8080
+
+# Blossom + offline self-tests only:
+scripts/workers/smoke_live.sh --blossom http://127.0.0.1:9095 --skip-relay
+```
+
+It runs `--self-test` for all four workers, checks `GET /health` plus a
+`PUT /upload` -> `GET /{sha256}` round-trip (verifying SHA-256 on upload
+descriptor and download), and performs a WebSocket handshake against the relay.
+It never reads an `nsec`; missing `python3`, URLs, relay, or a failed self-test
+exits non-zero with an `error:` line. Expected success ends with:
+
+```text
+blossom health OK: service=bitos-ai-blossom status=ok
+blossom round-trip OK: sha256=<64-hex> bytes=<n>
+relay reachable: ws://192.168.2.9:8080
+live smoke OK
+```
+
+Individual offline contract checks:
+
+```bash
+python3 scripts/workers/ocr_worker.py --self-test
+python3 scripts/workers/transcribe_worker.py --self-test
+python3 scripts/workers/scrape_worker.py --self-test
+python3 scripts/workers/image_gen_worker.py --self-test
+```
+
+### Blossom upload/fetch round-trip
+
+`bitos-ai blossom` serves `GET /health`, `PUT /upload` (optional `X-SHA-256`
+must match the body SHA-256, otherwise `400`; default 64 MiB cap, override with
+`--max-upload-bytes`), `GET/HEAD/DELETE /{sha256}`; `--read-only` rejects writes.
+Manual check (Linux: use `sha256sum`):
+
+```bash
+curl -fsS http://127.0.0.1:9095/health
+printf 'bitos-blossom-smoke\n' > /tmp/bitos-blossom-smoke
+SHA=$(shasum -a 256 /tmp/bitos-blossom-smoke | awk '{print $1}')
+curl -fsS -X PUT --data-binary @/tmp/bitos-blossom-smoke \
+  -H 'Content-Type: text/plain' -H "X-SHA-256: $SHA" \
+  http://127.0.0.1:9095/upload
+curl -fsS "http://127.0.0.1:9095/$SHA" | shasum -a 256   # must equal $SHA
+```
+
+Helper to upload a sample blob (used by the per-service commands below):
+
+```bash
+upload_blob() {
+  python3 - "$1" "$BITOS_BLOSSOM_URL" <<'PY'
+import hashlib, json, sys, urllib.request
+payload = open(sys.argv[1], "rb").read()
+base = sys.argv[2].rstrip("/")
+digest = hashlib.sha256(payload).hexdigest()
+req = urllib.request.Request(
+    f"{base}/upload", data=payload, method="PUT",
+    headers={"Content-Type": "application/octet-stream", "X-SHA-256": digest},
+)
+with urllib.request.urlopen(req, timeout=10) as response:
+    descriptor = json.loads(response.read())
+assert descriptor["sha256"] == digest
+print(digest)
+PY
+}
+```
+
+### OCR — `ocr_worker.py` (Tesseract / PaddleOCR)
+
+- Tesseract prerequisites: install `tesseract` with `lao`, `tha`, `eng`
+  language data (macOS `brew install tesseract tesseract-lang`; Debian/Ubuntu
+  `sudo apt-get install tesseract-ocr tesseract-ocr-lao tesseract-ocr-tha
+  tesseract-ocr-eng`). Verify `tesseract --list-langs`.
+- PaddleOCR is optional and heavy: `python3 -m pip install paddleocr paddlepaddle`
+  only on hosts serving OCR, then use `--backend paddleocr`.
+- Request `lang` values are `lo`, `th`, `en` (not `eng`); `format` is
+  `markdown|json|text`. `--backend` is `stub|tesseract|paddleocr` (default
+  `tesseract`).
+
+```bash
+python3 scripts/workers/ocr_worker.py --self-test
+
+# Generate/choose a PNG with text, upload it, and build a kind: 5000 request.
+IMG_SHA=$(upload_blob sample.png)
+cat > /tmp/bitos-ocr-request.json <<EOF
+{"id":"ocr-live-1","pubkey":"client-pubkey","kind":5000,"tags":[
+  ["service","ocr"],["x","${IMG_SHA}"],
+  ["param","lang","en"],["param","format","json"]
+]}
+EOF
+
+# Live Blossom + stub (no OCR binary), then real Tesseract and PaddleOCR.
+python3 scripts/workers/ocr_worker.py --backend stub \
+  --blossom-url "$BITOS_BLOSSOM_URL" --request-file /tmp/bitos-ocr-request.json --pretty
+python3 scripts/workers/ocr_worker.py --backend tesseract \
+  --blossom-url "$BITOS_BLOSSOM_URL" --request-file /tmp/bitos-ocr-request.json --pretty
+python3 scripts/workers/ocr_worker.py --backend paddleocr \
+  --blossom-url "$BITOS_BLOSSOM_URL" --request-file /tmp/bitos-ocr-request.json --pretty
+
+# Serve over the relay (requires BITOS_AI_NOSTR_NSEC in env)
+python3 scripts/workers/ocr_worker.py --serve \
+  --relay ws://192.168.2.9:8080 --backend tesseract \
+  --blossom-url "$BITOS_BLOSSOM_URL"
+```
+
+Expect a `kind: 6000` event with `service=ocr`, `m=application/json`, content =
+OCR result JSON, and `x` = SHA-256 of that JSON artifact; fetch
+`$BITOS_BLOSSOM_URL/<x>` and confirm the bytes hash to `x`. Tesseract is invoked
+as `tesseract <tmp.png> stdout -l <lao+tha+eng>` plus the same command with
+`tsv`; a missing binary/language pack reports a clear error suggesting
+`--backend stub`.
+
+### Transcribe — `transcribe_worker.py` (whisper.cpp)
+
+- Prerequisites: `whisper.cpp` binary (`whisper-cli` or `whisper.cpp` on
+  `PATH`, or pass `--whisper-bin /path/to/whisper-cli`) and a GGML model
+  (`--model /path/to/ggml-base.bin` or `WHISPER_MODEL`). The worker invokes
+  `-m <model> -f <audio.wav> -l <lang> -oj -of <prefix>`; upload a WAV blob
+  (no audio transcoding is performed).
+
+```bash
+python3 scripts/workers/transcribe_worker.py --self-test
+AUDIO_SHA=$(upload_blob sample.wav)
+
+python3 scripts/workers/transcribe_worker.py \
+  --blossom-url "$BITOS_BLOSSOM_URL" \
+  --audio-sha256 "$AUDIO_SHA" \
+  --lang th --format srt --unit per_sec --amount-msats 2000 \
+  --whisper-bin /path/to/whisper-cli --model /path/to/ggml-base.bin
+
+python3 scripts/workers/transcribe_worker.py --serve \
+  --relay ws://192.168.2.9:8080 \
+  --blossom-url "$BITOS_BLOSSOM_URL" \
+  --whisper-bin /path/to/whisper-cli --model /path/to/ggml-base.bin \
+  --unit per_sec --amount-msats 2000
+```
+
+Expected single-shot output: JSON with `processing` and `partial` `kind: 7000`
+templates plus a `result` `kind: 6000` event. Its `x` tag references the JSON
+transcript artifact (fetch and SHA-256 verify); cost is
+`ceil(amount_msats * duration_ms / 1000)` for `per_sec`, flat for
+`per_request`, `0` for `free`. A request `unit` param must match `--unit`.
+`--blossom-url` defaults to `http://localhost:3000`, so pass the `:9095` URL
+explicitly when testing `bitos-ai blossom`.
+
+### Scrape — `scrape_worker.py` (live HTTP allowlist + SSRF guard)
+
+No external binary. `--allow-host` accepts exact hosts or `*.domain` patterns
+(repeatable); when set, the target host must match. `--deny-host` rejects
+matching hosts. The allowlist never disables the SSRF guard: loopback/private/
+link-local/metadata (`169.254.169.254`) and other reserved ranges are always
+blocked before fetching, redirects are revalidated/capped, and `ssrf_guard`
+params only accept `strict`/`true`/`1` (or empty). Use a public host such as
+`example.org` for a live fetch.
+
+```bash
+python3 scripts/workers/scrape_worker.py --self-test
+
+python3 scripts/workers/scrape_worker.py \
+  --url https://example.org/ --format markdown --allow-host example.org \
+  --timeout 10 --max-bytes 2000000 --max-redirects 3
+
+# Must fail (allowlist cannot unblock loopback/private addresses):
+python3 scripts/workers/scrape_worker.py \
+  --url http://127.0.0.1:8080/ --allow-host 127.0.0.1
+
+python3 scripts/workers/scrape_worker.py --serve \
+  --relay ws://192.168.2.9:8080 --allow-host example.org
+```
+
+Single-shot output JSON is `{url, format, sha256, bytes, content}`; `--format`
+accepts `markdown`, `md`, or `json`. In results, `x` is the content SHA-256 and
+`m` is `text/markdown` or `application/json`. Keep OS/container egress
+isolation as defense in depth.
+
+### Image generation — `image_gen_worker.py` (sd.cpp / ComfyUI / Flux)
+
+`--backend` is `sd-cpp` (default executable `sd`, args `-p <prompt> [-n
+<negative>] -W <w> -H <h> -s <seed> -o <out> [--steps <n>]`), `comfyui`
+(default `comfyui-bridge`), or `flux` (default `flux-bridge`). The ComfyUI and
+Flux bridges receive `--prompt --width --height --seed --format --output`
+plus optional `--negative-prompt` / `--steps`. `--command` overrides the
+executable (split with `shlex.split`), e.g. `--command "/path/to/sd"` or
+`--command "python3 bridge.py"`. Verify the backend exists first (`command -v
+sd`); missing executables fail with `backend command not found`. Use `--blossom`
+(not `--blossom-url`) or `BITOS_BLOSSOM_URL` for this worker.
+
+```bash
+python3 scripts/workers/image_gen_worker.py --self-test
+
+python3 scripts/workers/image_gen_worker.py --backend sd-cpp \
+  --command /path/to/sd --blossom "$BITOS_BLOSSOM_URL" \
+  --prompt "a red fox in snow" --negative-prompt "blurry" \
+  --size 1024x1024 --seed 42 --format png --steps 20 --timeout 300
+
+python3 scripts/workers/image_gen_worker.py --backend comfyui \
+  --command "python3 /path/to/comfyui_bridge.py" --blossom "$BITOS_BLOSSOM_URL" \
+  --prompt "a red fox in snow" --size 512x768 --format webp --steps 20
+
+python3 scripts/workers/image_gen_worker.py --backend flux \
+  --command "python3 /path/to/flux_bridge.py" --blossom "$BITOS_BLOSSOM_URL" \
+  --prompt "a red fox in snow" --size 512x768 --format png
+
+python3 scripts/workers/image_gen_worker.py --print-capability
+
+python3 scripts/workers/image_gen_worker.py --serve \
+  --relay ws://192.168.2.9:8080 --backend sd-cpp --command /path/to/sd \
+  --blossom "$BITOS_BLOSSOM_URL"
+```
+
+`--request-json <file|->` accepts a `kind: 5000` event with non-empty `id`,
+`["service","image-gen"]`, `["i","<prompt>","text"]`, and optional
+`["param",...]` tags `negative_prompt`, `size` (`WIDTHxHEIGHT`), `seed`,
+`format` (`png|webp`), `steps`. Output JSON includes `sha256`, `format`,
+`width`, `height`, `seed`, and `blossom` (plus `result_event` for
+`--request-json`). Fetch `GET $BITOS_BLOSSOM_URL/<sha256>` and recompute
+SHA-256 before use.
+
+### Security and edge-build constraints
+
+- **Never pass or log `nsec`:** prefer `BITOS_AI_NOSTR_NSEC` (or
+  `BITOS_NOSTR_NSEC`) from a secret manager; avoid `--nsec` in argv/history.
+  The smoke script never reads a key, and `nostr_common.py` never prints key
+  material.
+- **Keep payloads Blossom-referenced:** OCR images/artifacts, transcribe
+  audio/transcripts, and image-gen images travel via Blossom with SHA-256
+  verification in both directions; scrape results are bounded text/JSON with
+  their hash in `x`. Do not embed large blobs in Nostr events or log decrypted
+  private prompts.
+- **No heavy deps in core/edge:** sidecars and external backends remain outside
+  the Cargo workspace; verify the lightweight edge build still compiles with
+  `cargo check -p bitos-ai-cli --no-default-features --features "cpu,simd,q8,q4,lan-mdns,nostr,idle-guard"`.
+
+Limitations: `--self-test` and `smoke_live.sh` need only Python 3.9+, a
+running `bitos-ai blossom` (built with `http`), and a reachable relay. External
+binaries (Tesseract/PaddleOCR, `whisper-cli` + GGML model, `sd` or ComfyUI/Flux
+bridges) and outbound internet for the live scrape fetch are environment
+prerequisites, not bundled or installed by these checks; missing prerequisites
+fail clearly at the relevant command.
 
 ---
 

@@ -1,6 +1,6 @@
 # Full System Epics & Developer Task Backlog — BitOS Intelligence
 
-Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-16`). Every task has a unique ID, priority (`P0`/`P1`/`P2`), target crate, and concrete **Definition of Done (DoD)**.
+Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-17`). Every task has a unique ID, priority (`P0`/`P1`/`P2`), target crate, and concrete **Definition of Done (DoD)**.
 
 - **Priority:** `P0` = Core MVP | `P1` = Production / real-world usage | `P2` = Advanced / scale-out / ecosystem
 - **Status:** `[ ]` Todo | `[/]` In Progress | `[x]` Done
@@ -27,6 +27,7 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-16`)
 | **EPIC-14** | Decentralized General Compute, IoT & Split-Sats Marketplace | `bitos-ai-net`, `bitos-ai-api`, `bitos-ai-cli`, `sdks` | M10 |
 | **EPIC-15** | Ecosystem Web Dashboard, Relay/Task Hub & Payment Portal | `bitos-ai-api`, `apps/dashboard`, `sdks/typescript`, `deploy` | M11 |
 | **EPIC-16** | Multimodal & General Service Worker Plugins | `bitos-ai-infer`, `bitos-ai-api`, `bitos-ai-data`, `bitos-ai-net`, `scripts/workers` | M12 |
+| **EPIC-17** | Multimodal Service Integration, SDK & Dashboard Parity | `apps/dashboard`, `bitos-ai-sdk`, `sdks`, `bitos-ai-cli`, `bitos-ai-api`, `scripts/workers` | M13 |
 
 ---
 
@@ -420,3 +421,31 @@ Complete **Engineering Backlog** for `bitoslabs/bitos-ai` (`EPIC-01`..`EPIC-16`)
 - [x] **T-16.6 [P2]** **Optional GPU `image-gen` Worker Adapter** (`bitos-ai-net`, `scripts/workers/`):
   - Define contract for `service: image-gen` (prompt/negative_prompt/size/seed → Blossom PNG/WebP SHA-256 output, `per_request` sats pricing) targeting GPU providers (`sd.cpp` / ComfyUI / Flux bridge).
   - *DoD:* GPU worker template advertises `hardware_class: gpu-cuda` + `service: image-gen` and returns a verified Blossom artifact hash in `kind: 6000`.
+
+---
+
+## EPIC-17: Multimodal Service Integration, SDK & Dashboard Parity
+
+**Goal:** Close the remaining outer-layer integration gaps left after **EPIC-16** so `embedding`, `file-transform`, `ocr`, `transcribe`, `scrape`, and `image-gen` are first-class across the Dashboard UI, Rust/TypeScript/Python SDKs, CLI, and live backend adapters.
+
+- [x] **T-17.1 [P1]** **Dashboard Service Type Parity** (`apps/dashboard/src/`):
+  - Add `embedding`, `file-transform`, `ocr`, `transcribe`, and `scrape` alongside `image-gen` in `apps/dashboard/src/lib/types.ts` (`ServiceType`), `apps/dashboard/src/features/public/marketplace/marketplace-helpers.ts` (`SERVICE_OPTIONS`, labels/badges), `apps/dashboard/src/features/public/tasks/tasks-helpers.ts` (`JOB_SERVICE_OPTIONS`), `apps/dashboard/src/features/provider/tasks/claimable-helpers.ts`, `apps/dashboard/src/services/nostr-client.ts` (service normalization aliases), and `apps/dashboard/src/state/jobs.svelte.ts`.
+  - *DoD:* Marketplace filters, Task Board, Claimable Tasks, and `kind: 31990` parsing handle all 6 EPIC-16 service types; unit tests pass (`npm run test` + `npm run check`).
+- [x] **T-17.2 [P1]** **Service-Specific Task Composer & Blossom Input/Output UI** (`apps/dashboard/src/features/public/tasks/`):
+  - Render dynamic parameter forms per service (`ocr`: `lang` `lo,th,en` + `format`; `transcribe`: `lang` + `format` `srt|txt|json` + `unit`; `scrape`: URL + `format`; `file-transform`: `from`/`to`/`chunk_size`/`clean`; `embedding`: `model`/`pooling`/`normalize`; `image-gen`: `negative_prompt`/`size`/`seed`/`format`/`steps`).
+  - Support uploading input images/audio/documents to a configured Blossom server (`PUT /upload`), attaching verified `x` SHA-256 tags to `kind: 5000`, and previewing/downloading verified `kind: 6000` artifacts (text, Markdown, SRT, JSON, PNG/WebP).
+  - *DoD:* Component/Vitest tests verify parameter serialization, SHA-256 tag attachment, and safe rendering of untrusted `kind: 6000` content.
+- [x] **T-17.3 [P1]** **Rust, TypeScript & Python SDK Parity** (`crates/bitos-ai-sdk`, `sdks/typescript`, `sdks/python`):
+  - Re-export `SERVICE_EMBEDDING`, `SERVICE_FILE_TRANSFORM`, `SERVICE_OCR`, `SERVICE_TRANSCRIBE`, and `SERVICE_SCRAPE` in `crates/bitos-ai-sdk/src/lib.rs` and `marketplace.rs`.
+  - Add typed `embeddings()` client methods calling `POST /v1/embeddings` (single string or batch, optional `pooling`/`normalize`/`model`) in Rust (`ServerClient`), TypeScript (`BitosClient`), and Python (`BitosClient`).
+  - *DoD:* Unit/mock-server tests pass in all three SDKs with OpenAI-compatible response parsing and error handling.
+- [x] **T-17.4 [P1]** **CLI Service Discovery, Embeddings & Sidecar Runner Options** (`crates/bitos-ai-cli`):
+  - Add `bitos-ai worker --service <list>` / capability advertisement flags and optional `bitos-ai worker sidecar <ocr|transcribe|scrape|image-gen>` wrapper options (or documented `Makefile` targets) to launch/supervise `scripts/workers/*.py` with `--relay`, `--nsec-env`, and `--blossom` without leaking secrets in process args or logs.
+  - Add `bitos-ai embed` (or SDK example) targeting local model or `--endpoint <url>/v1/embeddings` with `--pooling`, `--normalize`, and `--json`.
+  - *DoD:* `bitos-ai --help` documents the new options, config defaults follow existing precedence rules, and CLI tests verify flag validation and secret redaction.
+- [x] **T-17.5 [P2]** **Server Capability Advertisement for Native `/v1/embeddings`** (`crates/bitos-ai-api`, `crates/bitos-ai-net`):
+  - Expose whether the loaded model supports embeddings in `GET /v1/node/status` and optionally advertise `service: embedding` in `kind: 31990` when `bitos-ai serve` / `nostr dvm` runs with an embedding-capable model.
+  - *DoD:* API test verifies `capabilities` includes `embedding` only when supported by the active service; `kind: 31990` matches `crates/bitos-ai-net/src/services/embedding.rs`.
+- [x] **T-17.6 [P2]** **Real Sidecar Backend Verification & Hardware Runbook** (`scripts/workers/`, `docs/RUN_AND_TEST.md`):
+  - Add live integration tests/checklists for optional real backends: Tesseract/PaddleOCR (`ocr_worker.py`), `whisper.cpp` (`transcribe_worker.py`), live HTTP allowlist (`scrape_worker.py`), and `sd.cpp`/ComfyUI (`image_gen_worker.py`), plus Blossom upload/fetch round-trip with a running `bitos-ai blossom` server.
+  - *DoD:* Documented smoke commands pass against a local relay + `bitos-ai blossom` without adding heavy dependencies to `bitos-ai-core` or Raspberry Pi edge builds.

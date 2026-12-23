@@ -62,7 +62,8 @@ pub use incentives::{
 pub use keys::NostrKeypair;
 #[cfg(feature = "nostr")]
 pub use nip44::{
-    NIP44_VERSION, Nip44Cipher, calc_padded_len, derive_conversation_key, x25519, x25519_pubkey,
+    NIP44_VERSION, Nip44Cipher, calc_padded_len, derive_conversation_key, validate_nip44_pubkey,
+    x25519, x25519_pubkey,
 };
 #[cfg(feature = "nostr")]
 pub use relay_pool::{

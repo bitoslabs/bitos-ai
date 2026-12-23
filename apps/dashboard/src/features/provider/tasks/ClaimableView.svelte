@@ -8,6 +8,7 @@
     Gift,
     Inbox,
     Layers,
+    LogOut,
     type LucideIcon,
     Lock,
     RotateCcw,
@@ -16,10 +17,12 @@
   import Badge from "$components/Badge.svelte";
   import Button from "$components/Button.svelte";
   import Card from "$components/Card.svelte";
+  import ClusterScopeBanner from "$components/ClusterScopeBanner.svelte";
   import EmptyState from "$components/EmptyState.svelte";
   import PageHeader from "$components/PageHeader.svelte";
   import StatusDot from "$components/StatusDot.svelte";
   import Toggle from "$components/Toggle.svelte";
+  import { filterJobsForCluster } from "$lib/cluster-scope";
   import { router } from "$lib/router.svelte";
   import {
     cn,
@@ -33,6 +36,7 @@
   } from "$lib/utils";
   import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
+  import { nodes } from "$state/nodes.svelte";
   import { relays } from "$state/relays.svelte";
   import { reputation } from "$state/reputation.svelte";
   import { ui } from "$state/ui.svelte";
@@ -45,6 +49,7 @@
     eventsStatusInfo,
     filterTasks,
     modeLabel,
+    serviceLabel,
     type ModeFilter,
     type RequesterReputation,
     type TaskMode,
@@ -74,7 +79,11 @@
     selectedJobId ? (jobs.jobs.find((j) => j.id === selectedJobId) ?? null) : null,
   );
 
-  const allTasks = $derived(buildTaskViews(jobs.jobs, jobs.autoAccept, lookupReputation));
+  const scopedJobs = $derived(
+    filterJobsForCluster(jobs.jobs, relays.clusterNpub, nodes.all),
+  );
+  const allTasks = $derived(buildTaskViews(scopedJobs, jobs.autoAccept, lookupReputation));
+  const totalOpenTasks = $derived(jobs.jobs.filter((job) => job.status === "submitted").length);
   const matchCount = $derived(allTasks.filter((task) => task.matchesRule).length);
   const minBidSats = $derived.by(() => {
     const parsed = Number(minBidInput);
@@ -169,6 +178,15 @@
     }
   }
 
+  function resetClusterScope(): void {
+    relays.leaveCluster();
+    ui.toast("Reset to global view", {
+      tone: "info",
+      description: "Cluster scope cleared for the Claimable Task Board and Fleet Monitor.",
+      dedupeKey: "cluster-left",
+    });
+  }
+
   async function copyJobId(id: string): Promise<void> {
     const ok = await copyText(id);
     ui.toast(ok ? "Job ID copied" : "Copy failed", {
@@ -244,6 +262,17 @@
       {/if}
     {/snippet}
   </PageHeader>
+
+  {#if relays.clusterNpub}
+    <ClusterScopeBanner
+      clusterLabel={relays.clusterLabel}
+      clusterNpub={relays.clusterNpub}
+      shown={allTasks.length}
+      total={totalOpenTasks}
+      itemLabel="open task"
+      onreset={resetClusterScope}
+    />
+  {/if}
 
   <div class="grid grid-cols-2 gap-3 xl:grid-cols-4">
     {#each kpiTiles as tile (tile.label)}
@@ -329,7 +358,7 @@
           >
             <option value="all">All services</option>
             {#each serviceList as item (item)}
-              <option value={item}>{item}</option>
+              <option value={item}>{serviceLabel(item)}</option>
             {/each}
           </select>
         </label>
@@ -366,7 +395,17 @@
 
   <div class="grid gap-5 xl:grid-cols-[minmax(0,1fr)_340px]">
     <div class="min-w-0">
-      {#if allTasks.length === 0}
+      {#if allTasks.length === 0 && relays.clusterNpub}
+        <EmptyState
+          title="No open tasks match this cluster"
+          description="No open kind:5000 / kind:5050 request matches the joined cluster identity or pool members. Reset to global to see every open task."
+          icon={Inbox}
+        >
+          <Button variant="outline" size="sm" icon={LogOut} onclick={resetClusterScope}>
+            Reset to global
+          </Button>
+        </EmptyState>
+      {:else if allTasks.length === 0}
         <EmptyState
           title="No open tasks right now"
           description="Submitted kind:5000 / kind:5050 requests matching your capabilities will appear here live as SSE or relay events arrive."
@@ -395,7 +434,7 @@
             <article class="app-card min-w-0 p-4" aria-label={`Task ${task.job.id}`}>
               <div class="flex flex-wrap items-start justify-between gap-2">
                 <div class="flex flex-wrap items-center gap-1.5">
-                  <Badge tone="accent">{task.job.service}</Badge>
+                  <Badge tone="accent">{serviceLabel(task.job.service)}</Badge>
                   <Badge tone={modeTone(task.mode)}>{modeLabel(task.mode)}</Badge>
                   {#if task.job.e2ee}
                     <Badge tone="info"><Lock class="size-3" /> E2EE</Badge>

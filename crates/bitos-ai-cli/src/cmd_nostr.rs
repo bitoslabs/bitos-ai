@@ -10,13 +10,16 @@ use bitos_ai_data::{
     NostrCorpusCollector, NostrNoteRecord, ShardWriter, WebOfTrustGraph, WotConfig,
 };
 use bitos_ai_infer::{GenerationEngine, SamplingConfig};
+use bitos_ai_net::marketplace::{PricingUnit, SERVICE_EMBEDDING, ServiceMode, ServicePricing};
+use bitos_ai_net::nostr::keys::to_hex;
 use bitos_ai_net::nostr::{
     DvmKinds, DvmProvider, DvmTextRequest, GateDecision, GatePolicy, KIND_CASHU_NUTZAP,
     KIND_DVM_JOB_FEEDBACK, KIND_DVM_TEXT_GEN_REQUEST, KIND_DVM_TEXT_GEN_RESULT, KIND_ZAP_RECEIPT,
-    NostrEvent, NostrFilter, NostrKeypair, ProviderGate, ReconnectPolicy, RelayPool,
-    RelayTransport, WebSocketRelayTransport,
+    Nip44Cipher, NostrEvent, NostrFilter, NostrKeypair, ProviderGate, ReconnectPolicy, RelayPool,
+    RelayTransport, WebSocketRelayTransport, validate_nip44_pubkey, x25519_pubkey,
 };
-use bitos_ai_tokenizer::{ByteLevelTokenizer, SpecialTokenLookup, SpecialTokens};
+use bitos_ai_net::services::embedding;
+use bitos_ai_tokenizer::{ByteLevelTokenizer, SpecialTokenLookup, SpecialTokens, Tokenizer};
 
 /// Parse a comma-separated relay URL list, trimming whitespace and dropping empty entries.
 fn parse_relays(relays: &str) -> Result<Vec<String>> {
@@ -196,6 +199,48 @@ fn resolve_provider_keys(nsec: Option<&str>) -> Result<NostrKeypair> {
     Ok(NostrKeypair::generate_seeded(77))
 }
 
+fn hardware_class() -> &'static str {
+    if cfg!(target_os = "macos") && cfg!(target_arch = "aarch64") {
+        "apple-m1"
+    } else if cfg!(target_arch = "aarch64") {
+        "rpi5-8gb"
+    } else {
+        "cpu-x86"
+    }
+}
+
+fn build_embedding_advertisement(
+    keys: &NostrKeypair,
+    model: &str,
+    price_msats: u64,
+) -> Result<NostrEvent> {
+    let (mode, pricing) = if price_msats == 0 {
+        (ServiceMode::Free, ServicePricing::free())
+    } else {
+        (
+            ServiceMode::Paid,
+            ServicePricing {
+                amount_msats: price_msats,
+                unit: PricingUnit::PerRequest,
+            },
+        )
+    };
+    embedding::advertise_event(keys, model, mode, pricing, hardware_class())
+        .context("failed to build embedding capability advertisement")
+}
+
+fn publish_embedding_advertisement<T: RelayTransport>(
+    pool: &RelayPool<T>,
+    keys: &NostrKeypair,
+    model: &str,
+    price_msats: u64,
+) -> Result<NostrEvent> {
+    let advertisement = build_embedding_advertisement(keys, model, price_msats)?;
+    pool.publish(advertisement.clone())
+        .context("failed to publish embedding capability advertisement")?;
+    Ok(advertisement)
+}
+
 fn build_provider_gate(
     pow_bits: u8,
     price_msats: u64,
@@ -250,6 +295,26 @@ fn wait_before_next_poll(poll_interval_ms: u64, continuous: bool) {
     }
 }
 
+/// Verify the provider's NIP-44 key derivation (secp256k1 x-only ECDH) with a
+/// self roundtrip and return the advertised `x25519` peer pubkey hex.
+fn verify_provider_nip44_derivation(keys: &NostrKeypair) -> Result<String> {
+    let encryption_pubkey = x25519_pubkey(keys);
+    validate_nip44_pubkey(&encryption_pubkey)
+        .context("provider NIP-44 public key is not a valid secp256k1 x-only point")?;
+    let cipher = Nip44Cipher::between(keys, &encryption_pubkey);
+    let probe = "bitos-dvm-nip44-self-check";
+    let sealed = cipher
+        .encrypt(probe)
+        .context("provider NIP-44 self-check encryption failed")?;
+    let opened = cipher
+        .decrypt(&sealed)
+        .context("provider NIP-44 self-check decryption failed")?;
+    if opened != probe {
+        bail!("provider NIP-44 self-check roundtrip mismatch");
+    }
+    Ok(to_hex(&encryption_pubkey))
+}
+
 /// Run a NIP-90 Nostr DVM AI provider node backed by the local demo model.
 #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
 pub fn run_nostr_dvm(
@@ -259,6 +324,7 @@ pub fn run_nostr_dvm(
     kind_result: Option<u16>,
     kind_feedback: Option<u16>,
     model: Option<&Path>,
+    tokenizer: Option<&Path>,
     require_nip44: bool,
     pow_bits: u8,
     price_msats: u64,
@@ -275,6 +341,7 @@ pub fn run_nostr_dvm(
         .npub()
         .context("failed to encode provider npub")?;
     let pubkey_hex = provider_keys.pubkey_hex();
+    let x25519_pubkey_hex = verify_provider_nip44_derivation(&provider_keys)?;
     let model_label = model.map_or_else(
         || "bitos-nano-dvm".to_owned(),
         |path| path.display().to_string(),
@@ -283,6 +350,12 @@ pub fn run_nostr_dvm(
     println!("Nostr DVM provider starting");
     println!("  npub: {npub}");
     println!("  pubkey: {pubkey_hex}");
+    println!("  x25519_pubkey: {x25519_pubkey_hex}");
+    if !x25519_pubkey_hex.eq_ignore_ascii_case(&pubkey_hex) {
+        println!(
+            "  warning: x25519_pubkey differs from Nostr pubkey; clients must encrypt to x25519_pubkey"
+        );
+    }
     println!("  relays: {}", relay_urls.join(","));
     println!(
         "  kinds: request={}, result={}, feedback={}",
@@ -307,11 +380,25 @@ pub fn run_nostr_dvm(
         .with_reconnect_policy(reconnect_policy);
     let pool = RelayPool::new(relay_urls, transport.clone())
         .context("failed to initialize Nostr relay pool")?;
+
+    let loaded = crate::model_io::load_local_model(model, tokenizer, "bitos-nano-dvm")?;
+    let model_name = loaded.model_name.clone();
+    if max_jobs.is_none() {
+        match publish_embedding_advertisement(&pool, &provider_keys, &model_name, price_msats) {
+            Ok(advertisement) => println!(
+                "  advertised: kind={} service={} event_id={}",
+                advertisement.kind, SERVICE_EMBEDDING, advertisement.id
+            ),
+            Err(err) => {
+                println!(
+                    "  warning: failed to publish embedding capability advertisement: {err:#}"
+                );
+            }
+        }
+    }
     let provider = DvmProvider::new(provider_keys.clone(), pool)
         .with_kinds(kinds)
         .with_require_nip44(require_nip44);
-
-    let loaded = crate::model_io::load_local_model(model, None, "bitos-nano-dvm")?;
     let inference = loaded.inference_model();
     let engine = GenerationEngine::new(inference.as_ref(), &loaded.tokenizer);
     let mut gate = build_provider_gate(pow_bits, price_msats, &pubkey_hex);
@@ -364,6 +451,20 @@ pub fn run_nostr_dvm(
                 continue;
             }
 
+            if request.encrypted
+                && let Err(reason) = request.validate_nip44_peer()
+            {
+                println!(
+                    "Rejected DVM request {}: NIP-44 peer key mismatch: {reason}",
+                    request.event_id
+                );
+                handled += 1;
+                if reached_job_limit(handled, max_jobs) {
+                    return Ok(());
+                }
+                continue;
+            }
+
             if let Some(gate) = gate.as_mut() {
                 let decision = evaluate_request_gate(
                     gate,
@@ -382,18 +483,41 @@ pub fn run_nostr_dvm(
                 }
             }
 
-            let output = provider
-                .process_request(&request, |req| {
-                    let max_tokens = req.max_tokens.unwrap_or(64).clamp(1, 256);
-                    let sampling = SamplingConfig {
-                        temperature: 0.0,
-                        max_new_tokens: max_tokens,
-                        ..SamplingConfig::default()
-                    };
-                    let generated = engine.generate(&req.prompt, &sampling)?;
-                    Ok(generated.text)
-                })
-                .with_context(|| format!("failed to process DVM request {}", request.event_id))?;
+            let output = match provider.process_request(&request, |req| {
+                let max_tokens = req.max_tokens.unwrap_or(64).clamp(1, 256);
+                let max_seq_len = inference.config().max_seq_len.max(1);
+                let reserve = max_tokens.min(max_seq_len.saturating_sub(1));
+                let prompt_budget = max_seq_len.saturating_sub(reserve).max(1);
+                let encoded = loaded.tokenizer.encode(&req.prompt).map_err(|err| {
+                    bitos_ai_net::NetError::Nostr(format!("failed to tokenize DVM prompt: {err}"))
+                })?;
+                let prompt_ids = if encoded.len() > prompt_budget {
+                    &encoded[encoded.len() - prompt_budget..]
+                } else {
+                    encoded.as_slice()
+                };
+                let sampling = SamplingConfig {
+                    temperature: 0.0,
+                    max_new_tokens: max_tokens,
+                    ..SamplingConfig::default()
+                };
+                let generated = engine.generate_from_ids(prompt_ids, &sampling)?;
+                Ok(generated.text)
+            }) {
+                Ok(output) => output,
+                Err(err) => {
+                    println!(
+                        "Rejected DVM request {}: processing failed (NIP-44 key derivation/decryption or inference error; x25519={}; if key mismatch, rebuild client and provider from the same revision): {err}",
+                        request.event_id,
+                        request.client_x25519_pubkey.as_deref().unwrap_or("none")
+                    );
+                    handled += 1;
+                    if reached_job_limit(handled, max_jobs) {
+                        return Ok(());
+                    }
+                    continue;
+                }
+            };
 
             let requested_model = request.model.as_deref().unwrap_or(&model_label);
             println!(
@@ -422,11 +546,13 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use bitos_ai_data::MmapShard;
+    use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_net::nostr::keys::to_hex;
     use bitos_ai_net::nostr::{
         KIND_DVM_JOB_FEEDBACK, KIND_DVM_TEXT_GEN_RESULT, Nip44Cipher, leading_zero_bits,
         x25519_pubkey,
     };
+    use bitos_ai_tokenizer::{BpeTokenizer, Tokenizer};
     use tungstenite::Message;
 
     use super::*;
@@ -737,6 +863,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             0,
             0,
@@ -812,6 +939,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             1,
             0,
@@ -853,6 +981,7 @@ mod tests {
         run_nostr_dvm(
             &relay.url(),
             Some(&provider_nsec),
+            None,
             None,
             None,
             None,
@@ -901,6 +1030,7 @@ mod tests {
         run_nostr_dvm(
             &relay.url(),
             Some(&provider_nsec),
+            None,
             None,
             None,
             None,
@@ -962,11 +1092,73 @@ mod tests {
     }
 
     #[test]
+    fn provider_nip44_derivation_self_check_matches_nostr_pubkey() {
+        let keys = NostrKeypair::generate_seeded(831);
+        let derived = verify_provider_nip44_derivation(&keys).unwrap();
+        assert_eq!(derived, keys.pubkey_hex());
+    }
+
+    #[test]
+    fn nostr_dvm_rejects_encrypted_request_with_mismatched_x25519_tag() {
+        let provider_keys = NostrKeypair::generate_seeded(832);
+        let client_keys = NostrKeypair::generate_seeded(833);
+        let stale_keys = NostrKeypair::generate_seeded(834);
+        let provider_nsec = provider_keys.nsec().unwrap();
+        let provider_x25519_hex = to_hex(&x25519_pubkey(&provider_keys));
+        let raw_event = DvmTextRequest::build_encrypted_event(
+            &client_keys,
+            &provider_x25519_hex,
+            "SECRET PROMPT",
+            Some("bitos-nano"),
+            Some(4),
+            Some(&provider_keys.pubkey_hex()),
+        )
+        .unwrap();
+        let kind = raw_event.kind;
+        let content = raw_event.content.clone();
+        let mut tags = raw_event.tags;
+        for tag in &mut tags {
+            if tag.first().map(String::as_str) == Some("x25519") {
+                tag[1] = stale_keys.pubkey_hex();
+            }
+        }
+        let request = NostrEvent::new_signed(&client_keys, kind, tags, &content).unwrap();
+        let relay = MockWsRelay::start(vec![request]);
+        run_nostr_dvm(
+            &relay.url(),
+            Some(&provider_nsec),
+            None,
+            None,
+            None,
+            None,
+            None,
+            true,
+            0,
+            0,
+            Some(1),
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let events = relay.events();
+        assert_eq!(events.len(), 1);
+        assert!(
+            events
+                .iter()
+                .all(|event| event.kind != KIND_DVM_JOB_FEEDBACK
+                    && event.kind != KIND_DVM_TEXT_GEN_RESULT)
+        );
+    }
+
+    #[test]
     fn nostr_dvm_errors_on_invalid_nsec_without_leaking_secret_and_invalid_relays() {
         let raw_nsec = "nsec1invalid";
         let err = run_nostr_dvm(
             "ws://127.0.0.1:1",
             Some(raw_nsec),
+            None,
             None,
             None,
             None,
@@ -986,6 +1178,7 @@ mod tests {
         assert!(
             run_nostr_dvm(
                 " , ",
+                None,
                 None,
                 None,
                 None,
@@ -1025,6 +1218,7 @@ mod tests {
                 request,
                 result,
                 feedback,
+                None,
                 None,
                 false,
                 0,
@@ -1079,6 +1273,7 @@ mod tests {
             Some(CUSTOM_REQUEST),
             Some(CUSTOM_RESULT),
             Some(CUSTOM_FEEDBACK),
+            None,
             None,
             false,
             0,
@@ -1135,6 +1330,51 @@ mod tests {
     }
 
     #[test]
+    fn embedding_advertisement_matches_service_contract() {
+        let keys = NostrKeypair::generate_seeded(901);
+        let free = build_embedding_advertisement(&keys, "bitos-nano-dvm", 0).unwrap();
+        assert_eq!(free.kind, 31990);
+        assert!(
+            free.tags
+                .iter()
+                .any(|tag| tag.as_slice() == ["service", SERVICE_EMBEDDING])
+        );
+        let capability = bitos_ai_net::nostr::NodeCapability::from_event(&free).unwrap();
+        assert_eq!(capability.service_types, vec![SERVICE_EMBEDDING.to_owned()]);
+        assert_eq!(capability.models, vec!["bitos-nano-dvm".to_owned()]);
+        assert_eq!(capability.mode, ServiceMode::Free);
+        assert_eq!(capability.pricing, ServicePricing::free());
+        assert!(embedding::matches_embedding_service(&capability));
+
+        let paid = build_embedding_advertisement(&keys, "bitos-nano-dvm", 2_500).unwrap();
+        let capability = bitos_ai_net::nostr::NodeCapability::from_event(&paid).unwrap();
+        assert_eq!(capability.mode, ServiceMode::Paid);
+        assert_eq!(
+            capability.pricing,
+            ServicePricing {
+                amount_msats: 2_500,
+                unit: PricingUnit::PerRequest,
+            }
+        );
+    }
+
+    #[test]
+    fn embedding_advertisement_publishes_to_relay() {
+        let keys = NostrKeypair::generate_seeded(902);
+        let relay = MockWsRelay::start(Vec::new());
+        let transport = WebSocketRelayTransport::new(vec![relay.url()]).unwrap();
+        let pool = RelayPool::new(vec![relay.url()], transport).unwrap();
+        let event = publish_embedding_advertisement(&pool, &keys, "bitos-nano-dvm", 0).unwrap();
+        let published = relay
+            .events()
+            .into_iter()
+            .find(|candidate| candidate.id == event.id)
+            .expect("embedding capability advertisement must reach the relay");
+        let capability = bitos_ai_net::nostr::NodeCapability::from_event(&published).unwrap();
+        assert!(embedding::matches_embedding_service(&capability));
+    }
+
+    #[test]
     fn reconnect_policy_resolves_defaults_and_custom_values() {
         let default = resolve_reconnect_policy(None, None).unwrap();
         assert_eq!(default.initial_delay_ms, 500);
@@ -1174,6 +1414,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             0,
             0,
@@ -1196,6 +1437,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             0,
             0,
@@ -1209,5 +1451,145 @@ mod tests {
         assert!(rendered.contains("--reconnect-initial-ms=100"));
         assert!(rendered.contains("--reconnect-max-ms=50"));
         assert!(!rendered.contains(raw_nsec));
+    }
+
+    #[test]
+    fn nostr_dvm_accepts_explicit_tokenizer_path() {
+        let dir = temp_dir("dvm-tokenizer");
+        let config = ModelConfig {
+            vocab_size: 256,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 32,
+            rope_theta: 50_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let model = TransformerLM::new(config.clone(), 7).unwrap();
+        let model_path = dir.join("model.safetensors");
+        let mut metadata = std::collections::BTreeMap::new();
+        config.insert_safetensors_metadata(&mut metadata).unwrap();
+        model.save_safetensors(&model_path, &metadata).unwrap();
+
+        let bpe = BpeTokenizer::from_merges(Vec::new(), Vec::new()).unwrap();
+        assert_eq!(bpe.vocab_size(), config.vocab_size);
+        let tokenizer_path = dir.join("custom-tokenizer.json");
+        bpe.save_json(&tokenizer_path).unwrap();
+
+        let provider_keys = NostrKeypair::generate_seeded(841);
+        let provider_secret = provider_keys.nsec().unwrap();
+
+        // Without the explicit tokenizer, the loader has no matching tokenizer
+        // file and rejects the 256-vocab model.
+        let err = run_nostr_dvm(
+            "ws://127.0.0.1:1",
+            Some(&provider_secret),
+            None,
+            None,
+            None,
+            Some(&model_path),
+            None,
+            false,
+            0,
+            0,
+            Some(0),
+            0,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("vocab_size"),
+            "unexpected error: {rendered}"
+        );
+
+        // Passing the explicit tokenizer path loads the matching model and exits
+        // immediately because `max_jobs = Some(0)`.
+        run_nostr_dvm(
+            "ws://127.0.0.1:1",
+            Some(&provider_secret),
+            None,
+            None,
+            None,
+            Some(&model_path),
+            Some(&tokenizer_path),
+            false,
+            0,
+            0,
+            Some(0),
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn nostr_dvm_truncates_long_prompts_to_model_context() {
+        let dir = temp_dir("dvm-truncate");
+        let config = ModelConfig {
+            vocab_size: 256,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 16,
+            rope_theta: 50_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let model = TransformerLM::new(config.clone(), 9).unwrap();
+        let model_path = dir.join("model.safetensors");
+        let mut metadata = std::collections::BTreeMap::new();
+        config.insert_safetensors_metadata(&mut metadata).unwrap();
+        model.save_safetensors(&model_path, &metadata).unwrap();
+        let bpe = BpeTokenizer::from_merges(Vec::new(), Vec::new()).unwrap();
+        let tokenizer_path = dir.join("tokenizer.json");
+        bpe.save_json(&tokenizer_path).unwrap();
+
+        let provider_keys = NostrKeypair::generate_seeded(851);
+        let client_keys = NostrKeypair::generate_seeded(852);
+        let provider_nsec = provider_keys.nsec().unwrap();
+        let request = DvmTextRequest::build_event(
+            &client_keys,
+            &"long prompt ".repeat(80),
+            Some("bitos-nano"),
+            Some(4),
+            Some(&provider_keys.pubkey_hex()),
+        )
+        .unwrap();
+        let relay = MockWsRelay::start(vec![request]);
+        run_nostr_dvm(
+            &relay.url(),
+            Some(&provider_nsec),
+            None,
+            None,
+            None,
+            Some(&model_path),
+            Some(&tokenizer_path),
+            false,
+            0,
+            0,
+            Some(1),
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let events = relay.events();
+        assert!(
+            events
+                .iter()
+                .any(|event| event.kind == KIND_DVM_TEXT_GEN_RESULT)
+        );
+        let _ = fs::remove_dir_all(&dir);
     }
 }
