@@ -31,6 +31,7 @@
   import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
   import { ui } from "$state/ui.svelte";
+  import ArtifactPreview from "./ArtifactPreview.svelte";
   import {
     chunkStatusTone,
     feedbackSteps,
@@ -493,6 +494,14 @@
         </ol>
       </div>
 
+      {#if job.artifact}
+        <ArtifactPreview
+          artifact={job.artifact}
+          service={job.service}
+          filenamePrefix={job.id}
+        />
+      {/if}
+
       <div class="space-y-2">
         <div class="flex flex-wrap items-center justify-between gap-2">
           <h3 class="text-xs font-semibold text-fg">Output</h3>
@@ -502,6 +511,10 @@
         </div>
         {#if job.output}
           <CodeBlock code={job.output} language="output" filename={`${job.id}.txt`} maxHeight="220px" copyable={true} />
+        {:else if job.artifact}
+          <p class="text-[10.5px] text-muted-2">
+            Output is delivered as a verified Blossom artifact above.
+          </p>
         {:else}
           <p class="rounded-[var(--radius-widget-sm)] border border-dashed border-line px-3 py-4 text-center text-[11px] text-muted-2">
             {job.status === "failed" || job.status === "refunded" || job.status === "cancelled"

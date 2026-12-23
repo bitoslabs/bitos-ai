@@ -8,9 +8,32 @@ export const SERVICE_CATALOG = [
   "llm-inference",
   "general-compute",
   "image-gen",
+  "embedding",
+  "file-transform",
+  "ocr",
+  "transcribe",
+  "scrape",
   "iot-sensor",
   "data-relay",
 ] as const;
+
+/** Human-readable labels shared by the Claimable Tasks filters and badges. */
+export const SERVICE_LABELS: Record<string, string> = {
+  "llm-inference": "LLM Inference",
+  "general-compute": "General Compute",
+  "image-gen": "Image Gen",
+  embedding: "Embeddings",
+  "file-transform": "File Transform",
+  ocr: "OCR",
+  transcribe: "Transcribe",
+  scrape: "Web Scrape",
+  "iot-sensor": "IoT Sensor",
+  "data-relay": "Data Relay",
+};
+
+export function serviceLabel(service: string): string {
+  return SERVICE_LABELS[service] ?? service.replace(/-/g, " ");
+}
 
 export const CLAIM_WINDOW_MS = 15 * 60_000;
 export const WOT_TRUST_BPS = 8000;

@@ -3,7 +3,8 @@
 //! The response is strictly read-only and never contains secrets: no API keys,
 //! no NIP-19 `nsec` private keys, and no wallet connection URIs.
 
-use std::sync::{Arc, OnceLock, PoisonError, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, PoisonError, RwLock};
+use std::time::Instant;
 
 use axum::Json;
 use axum::extract::State;
@@ -27,6 +28,15 @@ pub struct HardwareSummary {
     pub cores: usize,
     /// Total system RAM in MiB (0 when unavailable).
     pub ram_mb: u64,
+    /// Sampled host CPU usage percentage (`0..=100`), absent until a baseline exists.
+    #[serde(default)]
+    pub cpu_percent: Option<u8>,
+    /// Sampled used system RAM in MiB when available.
+    #[serde(default)]
+    pub used_ram_mb: Option<u64>,
+    /// Hottest available thermal sensor in Celsius when the OS exposes one.
+    #[serde(default)]
+    pub temp_celsius: Option<u8>,
 }
 
 /// Snapshot of one resident model in the multi-model runtime.
@@ -250,6 +260,9 @@ pub struct NodeStatusSnapshot {
     pub relays: Vec<RelayStatusItem>,
 }
 
+/// Capability label advertised when the active service supports embeddings.
+pub const CAPABILITY_EMBEDDING: &str = "embedding";
+
 /// Typed response for `GET /v1/node/status`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NodeStatusResponse {
@@ -263,6 +276,9 @@ pub struct NodeStatusResponse {
     pub worker: WorkerIdleGuardStatus,
     pub relays: RelaysStatus,
     pub npub: Option<String>,
+    /// Active service capabilities (for example `embedding` when `/v1/embeddings` is backed).
+    #[serde(default)]
+    pub capabilities: Vec<String>,
 }
 
 /// Cloneable handle for updating optional node status subsystems at runtime.
@@ -319,36 +335,85 @@ pub fn sanitize_public_npub(raw: &str) -> Option<String> {
     Some(trimmed.to_owned())
 }
 
-fn hardware_summary() -> HardwareSummary {
-    static HARDWARE: OnceLock<HardwareSummary> = OnceLock::new();
-    HARDWARE
-        .get_or_init(|| {
-            let mut system = sysinfo::System::new_all();
-            system.refresh_cpu_all();
-            system.refresh_memory();
-            let cores = system
-                .physical_core_count()
-                .filter(|count| *count > 0)
-                .or_else(|| {
-                    std::thread::available_parallelism()
-                        .ok()
-                        .map(std::num::NonZeroUsize::get)
-                })
-                .unwrap_or(0);
-            let cpu_model = system
-                .cpus()
-                .first()
-                .map(|cpu| cpu.brand().trim().to_owned())
-                .filter(|brand| !brand.is_empty())
-                .unwrap_or_else(|| "unknown".to_owned());
-            HardwareSummary {
-                cpu_arch: std::env::consts::ARCH.to_owned(),
-                cpu_model,
-                cores,
-                ram_mb: system.total_memory() / (1024 * 1024),
-            }
+struct HardwareSampler {
+    system: sysinfo::System,
+    components: sysinfo::Components,
+    last_cpu_refresh: Instant,
+    cpu_percent: Option<u8>,
+}
+
+fn hardware_sampler() -> &'static Mutex<HardwareSampler> {
+    static SAMPLER: OnceLock<Mutex<HardwareSampler>> = OnceLock::new();
+    SAMPLER.get_or_init(|| {
+        let system = sysinfo::System::new_all();
+        let components = sysinfo::Components::new_with_refreshed_list();
+        Mutex::new(HardwareSampler {
+            system,
+            components,
+            last_cpu_refresh: Instant::now(),
+            cpu_percent: None,
         })
-        .clone()
+    })
+}
+
+/// Sample host hardware summary. Static fields (arch/model/cores/total RAM) are read from
+/// OS sysinfo; CPU usage needs two samples spaced by `MINIMUM_CPU_UPDATE_INTERVAL`, so the
+/// first call returns `cpu_percent: None` rather than blocking the async handler with a sleep.
+fn hardware_summary() -> HardwareSummary {
+    let mut sampler = hardware_sampler()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    sampler.system.refresh_memory();
+    let now = Instant::now();
+    if now.duration_since(sampler.last_cpu_refresh) >= sysinfo::MINIMUM_CPU_UPDATE_INTERVAL {
+        sampler.system.refresh_cpu_usage();
+        sampler.last_cpu_refresh = now;
+        let usage = sampler.system.global_cpu_usage();
+        if usage.is_finite() {
+            sampler.cpu_percent = Some(usage.clamp(0.0, 100.0).round() as u8);
+        }
+    }
+    if !sampler.components.is_empty() {
+        sampler.components.refresh(false);
+    }
+    let temp_celsius = sampler
+        .components
+        .iter()
+        .filter_map(sysinfo::Component::temperature)
+        .filter(|temp| temp.is_finite() && *temp > 0.0 && *temp < 150.0)
+        .fold(None::<f32>, |max, temp| match max {
+            Some(current) if current >= temp => Some(current),
+            _ => Some(temp),
+        })
+        .map(|temp| temp.round().clamp(0.0, 150.0) as u8);
+    let cores = sampler
+        .system
+        .physical_core_count()
+        .filter(|count| *count > 0)
+        .or_else(|| {
+            std::thread::available_parallelism()
+                .ok()
+                .map(std::num::NonZeroUsize::get)
+        })
+        .unwrap_or(0);
+    let cpu_model = sampler
+        .system
+        .cpus()
+        .first()
+        .map(|cpu| cpu.brand().trim().to_owned())
+        .filter(|brand| !brand.is_empty())
+        .unwrap_or_else(|| "unknown".to_owned());
+    let total_memory = sampler.system.total_memory();
+    let used_memory = sampler.system.used_memory();
+    HardwareSummary {
+        cpu_arch: std::env::consts::ARCH.to_owned(),
+        cpu_model,
+        cores,
+        ram_mb: total_memory / (1024 * 1024),
+        cpu_percent: sampler.cpu_percent,
+        used_ram_mb: Some(used_memory / (1024 * 1024)),
+        temp_celsius,
+    }
 }
 
 fn models_and_lru(state: &AppState) -> (NodeModelsStatus, LruState) {
@@ -407,6 +472,24 @@ fn models_and_lru(state: &AppState) -> (NodeModelsStatus, LruState) {
     (models, lru)
 }
 
+fn active_service_supports_embeddings(state: &AppState) -> bool {
+    if let Some(runtime) = &state.runtime {
+        return runtime.default_supports_embeddings();
+    }
+    state
+        .inference
+        .as_deref()
+        .is_some_and(crate::service::InferenceService::supports_embeddings)
+}
+
+fn active_capabilities(state: &AppState) -> Vec<String> {
+    let mut capabilities = Vec::new();
+    if active_service_supports_embeddings(state) {
+        capabilities.push(CAPABILITY_EMBEDDING.to_owned());
+    }
+    capabilities
+}
+
 /// Build the full node status response from shared application state.
 #[must_use]
 pub(crate) fn build_node_status(state: &AppState) -> NodeStatusResponse {
@@ -430,6 +513,7 @@ pub(crate) fn build_node_status(state: &AppState) -> NodeStatusResponse {
         worker: snapshot.worker.unwrap_or_default(),
         relays,
         npub,
+        capabilities: active_capabilities(state),
     }
 }
 
@@ -450,10 +534,70 @@ mod tests {
     use http_body_util::BodyExt;
     use tower::ServiceExt;
 
+    use bitos_ai_infer::{GenerationOutput, SamplingConfig, TokenStream};
+
     use super::*;
+    use crate::error::{ApiError, ApiResult};
+    use crate::metrics::Metrics;
     use crate::routes::{build_router, build_router_with_security};
+    use crate::runtime::{ModelLoader, ModelRuntime};
     use crate::security::SecurityConfig;
-    use crate::service::{InferenceService, LocalInferenceService};
+    use crate::service::{InferenceService, LocalInferenceService, ServiceChatMessage};
+
+    struct CapabilityService {
+        id: &'static str,
+        embeddings: bool,
+    }
+
+    impl InferenceService for CapabilityService {
+        fn model_id(&self) -> &str {
+            self.id
+        }
+
+        fn supports_embeddings(&self) -> bool {
+            self.embeddings
+        }
+
+        fn complete(&self, _prompt: &str, _config: &SamplingConfig) -> ApiResult<GenerationOutput> {
+            Err(ApiError::BadRequest("stub".into()))
+        }
+
+        fn chat_complete(
+            &self,
+            _messages: &[ServiceChatMessage],
+            _config: &SamplingConfig,
+        ) -> ApiResult<GenerationOutput> {
+            Err(ApiError::BadRequest("stub".into()))
+        }
+
+        fn chat_stream(
+            &self,
+            _messages: &[ServiceChatMessage],
+            _config: &SamplingConfig,
+        ) -> ApiResult<TokenStream> {
+            Err(ApiError::BadRequest("stub".into()))
+        }
+
+        fn complete_stream(
+            &self,
+            _prompt: &str,
+            _config: &SamplingConfig,
+        ) -> ApiResult<TokenStream> {
+            Err(ApiError::BadRequest("stub".into()))
+        }
+    }
+
+    struct UnusedLoader;
+
+    impl ModelLoader for UnusedLoader {
+        fn load_model(
+            &self,
+            model_id: &str,
+            _lora_adapter: Option<&std::path::Path>,
+        ) -> ApiResult<Arc<dyn InferenceService>> {
+            Err(ApiError::ModelNotFound(model_id.to_owned()))
+        }
+    }
 
     fn test_state() -> AppState {
         let tok = Arc::new(ByteLevelTokenizer::new());
@@ -480,6 +624,18 @@ mod tests {
         String::from_utf8(bytes.to_vec()).unwrap()
     }
 
+    #[test]
+    fn hardware_summary_exposes_optional_live_usage_fields() {
+        let first = hardware_summary();
+        assert!(first.used_ram_mb.is_some());
+        assert!(first.cores > 0);
+        assert!(first.cpu_percent.is_none_or(|cpu| cpu <= 100));
+        std::thread::sleep(sysinfo::MINIMUM_CPU_UPDATE_INTERVAL);
+        let second = hardware_summary();
+        assert!(second.cpu_percent.is_some_and(|cpu| cpu <= 100));
+        assert!(second.temp_celsius.is_none_or(|temp| temp <= 150));
+    }
+
     #[tokio::test]
     async fn node_status_returns_typed_defaults_without_optional_subsystems() {
         let app: Router = build_router(test_state());
@@ -503,6 +659,57 @@ mod tests {
         assert_eq!(status.relays.total, 0);
         assert_eq!(status.relays.connected, 0);
         assert_eq!(status.npub, None);
+        assert_eq!(status.capabilities, vec![CAPABILITY_EMBEDDING.to_owned()]);
+    }
+
+    #[tokio::test]
+    async fn node_status_capabilities_track_embedding_support() {
+        for (embeddings, expected) in [
+            (true, vec![CAPABILITY_EMBEDDING.to_owned()]),
+            (false, vec![]),
+        ] {
+            let svc: Arc<dyn InferenceService> = Arc::new(CapabilityService {
+                id: "capability-test",
+                embeddings,
+            });
+            let app = build_router(AppState::new(svc));
+            let response = app
+                .oneshot(Request::get("/v1/node/status").body(Body::empty()).unwrap())
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let status: NodeStatusResponse =
+                serde_json::from_str(&read_body(response).await).unwrap();
+            assert_eq!(status.capabilities, expected);
+        }
+    }
+
+    #[tokio::test]
+    async fn node_status_capabilities_follow_the_resident_runtime_default() {
+        let startup_svc: Arc<dyn InferenceService> = Arc::new(CapabilityService {
+            id: "startup",
+            embeddings: true,
+        });
+        let runtime_default: Arc<dyn InferenceService> = Arc::new(CapabilityService {
+            id: "runtime-default",
+            embeddings: false,
+        });
+        let runtime = Arc::new(ModelRuntime::new(
+            "runtime-default",
+            runtime_default,
+            Arc::new(UnusedLoader),
+            1,
+            None,
+            Metrics::new(),
+        ));
+        let app = build_router(AppState::new(startup_svc).with_model_runtime(runtime));
+        let response = app
+            .oneshot(Request::get("/v1/node/status").body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let status: NodeStatusResponse = serde_json::from_str(&read_body(response).await).unwrap();
+        assert_eq!(status.capabilities, Vec::<String>::new());
     }
 
     #[tokio::test]

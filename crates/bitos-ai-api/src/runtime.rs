@@ -172,6 +172,16 @@ impl ModelRuntime {
             .and_then(|entry| entry.service.context_length())
     }
 
+    /// Whether the resident default model service supports embeddings.
+    #[must_use]
+    pub fn default_supports_embeddings(&self) -> bool {
+        let inner = self.lock_inner();
+        inner
+            .entries
+            .get(&self.default_model_id)
+            .is_some_and(|entry| entry.service.supports_embeddings())
+    }
+
     fn lock_inner(&self) -> std::sync::MutexGuard<'_, RuntimeInner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }

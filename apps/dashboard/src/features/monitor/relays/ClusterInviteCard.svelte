@@ -24,7 +24,7 @@
     joining = true;
     try {
       const { invite } = result;
-      relays.joinCluster(invite.cluster_npub, invite.label ?? undefined);
+      relays.joinCluster(invite.cluster_npub, invite.label ?? undefined, invite.relays);
       let added = 0;
       for (const url of invite.relays) {
         if (relays.addRelay(url)) added += 1;

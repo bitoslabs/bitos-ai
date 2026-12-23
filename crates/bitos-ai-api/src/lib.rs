@@ -54,10 +54,10 @@ pub use marketplace::{
 pub use metrics::{ActiveRequestGuard, Metrics};
 #[cfg(feature = "http")]
 pub use node::{
-    DASHBOARD_DEV_ORIGIN, HardwareSummary, LruState, NodeLoadedModelStatus, NodeModelsStatus,
-    NodeStatusHandle, NodeStatusResponse, NodeStatusSnapshot, RelayConnectionStatus,
-    RelayStatusItem, RelaysStatus, WorkerGuardConfigSnapshot, WorkerIdleGuardState,
-    WorkerIdleGuardStatus, WorkerRuntimeStatsSnapshot, sanitize_public_npub,
+    CAPABILITY_EMBEDDING, DASHBOARD_DEV_ORIGIN, HardwareSummary, LruState, NodeLoadedModelStatus,
+    NodeModelsStatus, NodeStatusHandle, NodeStatusResponse, NodeStatusSnapshot,
+    RelayConnectionStatus, RelayStatusItem, RelaysStatus, WorkerGuardConfigSnapshot,
+    WorkerIdleGuardState, WorkerIdleGuardStatus, WorkerRuntimeStatsSnapshot, sanitize_public_npub,
 };
 #[cfg(feature = "http")]
 pub use payments::{PaymentsLedgerResponse, PaymentsLedgerSummary};

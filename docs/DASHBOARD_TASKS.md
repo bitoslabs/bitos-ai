@@ -23,6 +23,7 @@ Dedicated, developer-ready task breakdown extracted from [`docs/EPICS_AND_TASKS.
 | **Phase 6** | Owner / Admin & System Monitor Views | `D-06.1`–`D-06.3` | Node Ops (`T-15.5`) |
 | **Phase 7** | Wallet, Escrow & Split-Sats Payment Portal | `D-07.1`–`D-07.3` | Settlement (`T-15.6`) |
 | **Phase 8** | Testing, Security, PWA & Docker Hub Packaging | `D-08.1`–`D-08.4` | Production (`T-15.7`) |
+| **Phase 9** | Multimodal & General Service Support (`EPIC-16` Parity) | `D-09.1`–`D-09.3` | Follow-up (`T-17.1`, `T-17.2`) |
 
 ---
 
@@ -32,6 +33,7 @@ Dedicated, developer-ready task breakdown extracted from [`docs/EPICS_AND_TASKS.
   - Add `GET /v1/node/status` (hardware summary, loaded models, LRU state, worker idle-guard state, connected relay status, public `npub` — zero secrets).
   - Add `GET /v1/payments/ledger` (escrow entries, settlement records, split payout breakdown; redacted, admin/owner gated).
   - *DoD:* Both endpoints return typed JSON; unit/integration tests verify `401` without auth when configured and confirm no `nsec`/API key/NWC URI appears in responses.
+  - *Status:* `serve` now attaches a populated node-status snapshot (public `npub` from `nsec_env`, configured relays, live models/LRU, hardware telemetry); `serve` itself does not start a relay pool or worker loop, so those fields report honest unavailable/disconnected states.
 - [x] **D-00.2 [P1]** **Marketplace Live SSE Stream** (`bitos-ai-api`):
   - Add `GET /v1/marketplace/events` emitting typed SSE events (`worker_updated`, `job_updated`, `chunk_progress`, `settlement_recorded`, `relay_status`).
   - *DoD:* SSE reconnects cleanly with keep-alive heartbeats and does not hold coordinator mutex across `.await`.
@@ -111,6 +113,7 @@ Dedicated, developer-ready task breakdown extracted from [`docs/EPICS_AND_TASKS.
 - [x] **D-03.3 [P2]** **Cluster / Pool Invite Join Flow** (`src/features/monitor/relays/`):
   - Allow pasting a cluster `npub` or invite JSON/ticket to auto-add recommended relays and filter nodes/tasks belonging to that pool.
   - *DoD:* Joining a cluster scopes the Task Board and Fleet Monitor to the selected pool with one-click reset to global view.
+  - *Status:* Implemented in `cluster-scope.ts` + shared `ClusterScopeBanner` using `cluster_npub`/pool metadata/tag matches; reset clears scope and invite relays.
 
 ---
 
@@ -142,6 +145,7 @@ Dedicated, developer-ready task breakdown extracted from [`docs/EPICS_AND_TASKS.
   - Card/table view of owned nodes (Mac mini M1, Mac M1, Windows i3, Raspberry Pi 5, ESP32 sensors).
   - Display status (`available` / `idle_only` / `busy` / `paused` / `offline`), compute benchmark score, CPU/RAM/VRAM/Temp vs. idle-guard thresholds, active model/layer slice, and `reliability_bps` reputation.
   - *DoD:* Real-time status updates via SSE/Nostr without flickering; highlights thermal/load pauses clearly.
+  - *Status:* Fleet polls `/v1/node/status` (5s) + workers (15s) and listens to marketplace SSE `worker_updated`/`relay_status`; API `HardwareSummary` adds CPU/RAM/temperature when `sysinfo` can sample them (VRAM remains advertised capacity).
 - [x] **D-05.2 [P1]** **Open Claimable Task Board** (`src/features/provider/tasks/`):
   - Live board of incoming `kind: 5000`/`5050` requests and open Swarm chunks matching the provider's advertised capabilities.
   - Filter by `paid`/`free`/`pool`, min bid (sats), service type, and WoT trust level; show auto-accept rule preview (read-only/config export until backend worker claim endpoint exists).
@@ -188,9 +192,10 @@ Dedicated, developer-ready task breakdown extracted from [`docs/EPICS_AND_TASKS.
 - [x] **D-08.1 [P1]** **Unit & Component Tests (Vitest)**:
   - Cover Nostr event parsing (`31990`, `5000`, `6000`, `7000`), marketplace filters, SSE reconnect, Prometheus text parser, split-sats rounding checks, and secret-redaction checks.
   - *DoD:* `npm run test` passes deterministically offline.
-- [x] **D-08.2 [P1]** **End-to-End Tests (Playwright)**:
+- [/] **D-08.2 [P1]** **End-to-End Tests (Playwright)**:
   - Test against a real `bitos-ai serve` instance (loopback ephemeral port) + mocked Nostr relay: login/watch mode, Marketplace filtering, Chat streaming, Monitor probes, Owner auth gating, and Wallet ledger view.
   - *DoD:* `npm run test:e2e` passes in headless Chromium with zero console errors or uncaught rejections.
+  - *Status:* Mock-first Playwright suite is complete (auth, marketplace, chat, metrics, owner gating, wallet, shell); real-serve path is opt-in via `E2E_LIVE=1` against an externally started `bitos-ai serve` (not auto-spawned yet).
 - [x] **D-08.3 [P1]** **Security & CSP Verification**:
   - Ensure strict Content Security Policy compatibility (no `eval`, safe markdown sanitization against XSS, no raw `nsec`/NWC secret persistence in `localStorage`).
   - *DoD:* Automated test verifies XSS payloads in Nostr event `content`/chat messages are escaped and `localStorage` contains zero secret fields.
@@ -198,6 +203,26 @@ Dedicated, developer-ready task breakdown extracted from [`docs/EPICS_AND_TASKS.
   - Add `manifest.webmanifest`, app icons, and offline shell caching (never cache `/v1/*` API responses or auth headers).
   - Create `deploy/docker/Dockerfile.dashboard` (multi-stage build → minimal non-root static nginx/Caddy) and `deploy/docker/docker-compose.hub.yml` (Nostr Relay + Blossom + `bitos-ai serve` + Dashboard).
   - *DoD:* `docker compose -f deploy/docker/docker-compose.hub.yml up` brings up the complete local marketplace hub with passing healthchecks.
+
+---
+
+## Phase 9 — Multimodal & General Service Support (`EPIC-16` / `T-17.1`–`T-17.2`)
+
+- [x] **D-09.1 [P1]** **Expose All 6 EPIC-16 Service Types** (`src/lib/types.ts`, `marketplace-helpers.ts`, `tasks-helpers.ts`, `claimable-helpers.ts`, `nostr-client.ts`, `jobs.svelte.ts`):
+  - Add `embedding`, `file-transform`, `ocr`, `transcribe`, and `scrape` alongside `image-gen` in `ServiceType`, Marketplace filter dropdowns, Task Board options, Claimable Tasks filter, and `kind: 31990` normalization aliases.
+  - *DoD:* All 6 services appear with human-readable labels and filter deterministically in Marketplace and Tasks views.
+- [x] **D-09.2 [P1]** **Service-Specific Parameter Forms in Task Composer** (`src/features/public/tasks/`):
+  - Add typed form controls matching `scripts/workers/README.md`:
+    - `ocr`: `lang` (`lo,th,en`), `format` (`markdown|json`)
+    - `transcribe`: `lang`, `format` (`srt|txt|json`), `unit` (`per_sec|per_request`)
+    - `scrape`: target URL, `format` (`markdown|json`), `ssrf_guard` (`strict`)
+    - `file-transform`: `from`, `to`, `chunk_size`, `clean`, optional `split: true`
+    - `embedding`: `model`, `pooling` (`mean|last_token`), `normalize`
+    - `image-gen`: `negative_prompt`, `size` (`WxH`), `seed`, `format` (`png|webp`), `steps`
+  - *DoD:* Submitted `kind: 5000` events emit exact `["param", key, value]` tags matching `crates/bitos-ai-net/src/services/*.rs`.
+- [x] **D-09.3 [P2]** **Blossom Upload & Verified Artifact Preview** (`src/services/`, `src/features/public/tasks/`):
+  - Upload user images/audio/documents to a configured Blossom server (`PUT /upload`), compute/verify SHA-256 client-side, attach `["x", <sha256>]` to `kind: 5000`, and preview/download verified `kind: 6000` outputs (Markdown/JSON/SRT/PNG/WebP).
+  - *DoD:* Hash mismatch fails closed with a visible warning; untrusted text/HTML stays sanitized against XSS.
 
 ---
 

@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use crate::error::{NetError, NetResult};
 use crate::nostr::event::{NostrEvent, NostrFilter};
 use crate::nostr::keys::{NostrKeypair, from_hex_32, to_hex};
-use crate::nostr::nip44::{Nip44Cipher, x25519_pubkey};
+use crate::nostr::nip44::{Nip44Cipher, validate_nip44_pubkey, x25519_pubkey};
 use crate::nostr::relay_pool::{RelayPool, RelayTransport};
 
 /// NIP-90 Text Generation Job Request kind.
@@ -546,6 +546,32 @@ impl DvmTextRequest {
         tags.push(vec!["x25519".to_owned(), client_x25519_hex]);
 
         NostrEvent::new_signed(client_keys, kind, tags, "")
+    }
+
+    /// Validate the `x25519` peer tag of an encrypted request.
+    ///
+    /// BitOS carries the sender's x-only secp256k1 Nostr pubkey in the
+    /// legacy-named `x25519` wire tag (standard NIP-44 uses secp256k1 ECDH,
+    /// not Curve25519). A tag that differs from the event sender pubkey or
+    /// is not a valid secp256k1 point indicates a stale key convention.
+    pub fn validate_nip44_peer(&self) -> NetResult<()> {
+        if !self.encrypted {
+            return Ok(());
+        }
+        let peer = self.client_x25519_pubkey.as_deref().ok_or_else(|| {
+            NetError::Nostr(format!(
+                "encrypted DVM request {} missing `x25519` tag",
+                self.event_id
+            ))
+        })?;
+        if !peer.eq_ignore_ascii_case(&self.client_pubkey) {
+            return Err(NetError::Nostr(format!(
+                "`x25519` tag {peer} does not match sender pubkey {} (stale Curve25519 key convention? rebuild client and provider from the same revision)",
+                self.client_pubkey
+            )));
+        }
+        let peer_bytes = from_hex_32(peer)?;
+        validate_nip44_pubkey(&peer_bytes)
     }
 
     /// Parse a `DvmTextRequest` from a received `kind: 5050` [`NostrEvent`].
@@ -1219,6 +1245,7 @@ impl<T: RelayTransport> DvmProvider<T> {
         }
 
         if req.encrypted {
+            req.validate_nip44_peer()?;
             let client_x25519_hex = req.client_x25519_pubkey.as_deref().ok_or_else(|| {
                 NetError::Nostr(format!(
                     "encrypted DVM request {} missing `x25519` tag",
@@ -1226,8 +1253,14 @@ impl<T: RelayTransport> DvmProvider<T> {
                 ))
             })?;
             let client_x25519 = from_hex_32(client_x25519_hex)?;
+            validate_nip44_pubkey(&client_x25519)?;
             let cipher = Nip44Cipher::between(&self.keys, &client_x25519);
-            let plaintext_prompt = cipher.decrypt(&req.prompt)?;
+            let plaintext_prompt = cipher.decrypt(&req.prompt).map_err(|err| {
+                NetError::Nostr(format!(
+                    "NIP-44 request {} decryption failed (key convention mismatch between client and provider? rebuild both from the same revision): {err}",
+                    req.event_id
+                ))
+            })?;
             let decrypted_req = DvmTextRequest {
                 prompt: plaintext_prompt,
                 ..req.clone()
@@ -1330,6 +1363,8 @@ mod tests {
         let provider_keys = NostrKeypair::generate_seeded(702);
         let provider_x25519_hex = to_hex(&x25519_pubkey(&provider_keys));
         let client_x25519_hex = to_hex(&x25519_pubkey(&client_keys));
+        assert_eq!(client_x25519_hex, client_keys.pubkey_hex());
+        assert_eq!(provider_x25519_hex, provider_keys.pubkey_hex());
 
         let client = DvmClient::new(client_keys.clone(), relay_pool(&relays, &bus));
         let provider = DvmProvider::new(provider_keys.clone(), relay_pool(&relays, &bus))
@@ -1423,6 +1458,51 @@ mod tests {
             results[0].sender_x25519_pubkey.as_deref(),
             Some(provider_x25519_hex.as_str())
         );
+    }
+
+    #[test]
+    fn encrypted_request_rejects_x25519_tag_that_differs_from_sender_pubkey() {
+        let bus = InMemoryRelayBus::new();
+        let relays = vec!["wss://relay.bitos.local".to_owned()];
+        let client_keys = NostrKeypair::generate_seeded(711);
+        let provider_keys = NostrKeypair::generate_seeded(712);
+        let stale_client_keys = NostrKeypair::generate_seeded(713);
+        let provider_x25519_hex = to_hex(&x25519_pubkey(&provider_keys));
+        let stale_tag = stale_client_keys.pubkey_hex();
+
+        let raw_event = DvmTextRequest::build_encrypted_event(
+            &client_keys,
+            &provider_x25519_hex,
+            "SECRET PROMPT",
+            Some("bitos-nano"),
+            Some(8),
+            Some(&provider_keys.pubkey_hex()),
+        )
+        .unwrap();
+        let mut tags = raw_event.tags;
+        for tag in &mut tags {
+            if tag.first().map(String::as_str) == Some("x25519") {
+                tag[1] = stale_tag.clone();
+            }
+        }
+        let stale_event =
+            NostrEvent::new_signed(&client_keys, raw_event.kind, tags, &raw_event.content).unwrap();
+        let request =
+            DvmTextRequest::from_event_with_kind(&stale_event, KIND_DVM_TEXT_GEN_REQUEST).unwrap();
+
+        let peer_err = request.validate_nip44_peer().unwrap_err().to_string();
+        assert!(
+            peer_err.contains("does not match sender pubkey"),
+            "{peer_err}"
+        );
+
+        let provider = DvmProvider::new(provider_keys, relay_pool(&relays, &bus));
+        let err = provider
+            .process_request(&request, |_| Ok("never".to_owned()))
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("does not match sender pubkey"), "{err}");
+        assert_eq!(all_events(&bus).len(), 0);
     }
 
     #[test]

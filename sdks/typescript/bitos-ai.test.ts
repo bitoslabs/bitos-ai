@@ -276,6 +276,172 @@ test("BitosClient.complete sends options in snake_case and parses completions", 
   }
 });
 
+test("BitosClient.embeddings sends single input with options and parses response", async () => {
+  let captured: any = null;
+  const server = await startServer(async (req, res) => {
+    const raw = await readBody(req);
+    captured = {
+      method: req.method,
+      url: req.url,
+      authorization: req.headers.authorization,
+      contentType: req.headers["content-type"],
+      accept: req.headers.accept,
+      body: JSON.parse(raw),
+    };
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        object: "list",
+        data: [{ object: "embedding", index: 0, embedding: [0.25, -0.5, 1] }],
+        model: "embed-model",
+        usage: { prompt_tokens: 3, total_tokens: 3 },
+      }),
+    );
+  });
+
+  try {
+    const client = new BitosClient(server.url, "secret-key", "default-model");
+    const reply = await client.embeddings("hello", {
+      model: "embed-model",
+      pooling: "mean",
+      normalize: false,
+    });
+
+    assert.deepEqual(reply, {
+      object: "list",
+      data: [{ object: "embedding", index: 0, embedding: [0.25, -0.5, 1] }],
+      model: "embed-model",
+      usage: { prompt_tokens: 3, total_tokens: 3 },
+    });
+    assert.equal(captured.method, "POST");
+    assert.equal(captured.url, "/v1/embeddings");
+    assert.equal(captured.authorization, "Bearer secret-key");
+    assert.equal(captured.contentType, "application/json");
+    assert.equal(captured.accept, "application/json");
+    assert.deepEqual(captured.body, {
+      input: "hello",
+      model: "embed-model",
+      pooling: "mean",
+      normalize: false,
+    });
+  } finally {
+    await server.close();
+  }
+});
+
+test("BitosClient.embeddings sends batch input, defaults model, and tolerates missing usage", async () => {
+  const bodies: any[] = [];
+  const server = await startServer(async (req, res) => {
+    const raw = await readBody(req);
+    bodies.push(JSON.parse(raw));
+    res.statusCode = 200;
+    res.setHeader("Content-Type", "application/json");
+    res.end(
+      JSON.stringify({
+        object: "list",
+        data: [
+          { object: "embedding", index: 0, embedding: [1.5] },
+          { object: "embedding", index: 1, embedding: [-2.5] },
+        ],
+        model: "default-embed",
+      }),
+    );
+  });
+
+  try {
+    const client = new BitosClient(server.url, "secret-key", "default-embed");
+    const reply = await client.embeddings(["first", "second"]);
+    assert.deepEqual(reply, {
+      object: "list",
+      data: [
+        { object: "embedding", index: 0, embedding: [1.5] },
+        { object: "embedding", index: 1, embedding: [-2.5] },
+      ],
+      model: "default-embed",
+      usage: { prompt_tokens: 0, total_tokens: 0 },
+    });
+    assert.deepEqual(bodies[0], {
+      input: ["first", "second"],
+      model: "default-embed",
+    });
+    assert.equal("pooling" in bodies[0], false);
+    assert.equal("normalize" in bodies[0], false);
+
+    const modelLess = new BitosClient(server.url, "secret-key");
+    await modelLess.embeddings(["third"]);
+    assert.deepEqual(bodies[1], { input: ["third"] });
+    assert.equal("model" in bodies[1], false);
+    assert.equal("pooling" in bodies[1], false);
+    assert.equal("normalize" in bodies[1], false);
+  } finally {
+    await server.close();
+  }
+});
+
+test("BitosClient.embeddings surfaces HTTP errors and rejects invalid or malformed responses", async () => {
+  let mode: "error" | "malformed" = "error";
+  let requestCount = 0;
+  const server = await startServer(async (req, res) => {
+    await readBody(req);
+    requestCount += 1;
+    res.setHeader("Content-Type", "application/json");
+    if (mode === "error") {
+      res.statusCode = 400;
+      res.end(
+        JSON.stringify({
+          error: {
+            message: "input at index 0 must not be empty",
+            type: "invalid_request_error",
+          },
+        }),
+      );
+      return;
+    }
+    res.statusCode = 200;
+    res.end(
+      JSON.stringify({
+        object: "list",
+        data: [{ object: "embedding", index: 0, embedding: ["bad"] }],
+        model: "m",
+      }),
+    );
+  });
+
+  try {
+    const client = new BitosClient(server.url, "secret-key");
+    await assert.rejects(
+      () => client.embeddings("hello"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.equal(error.status, 400);
+        assert.match(error.message, /input at index 0 must not be empty/);
+        return true;
+      },
+    );
+    assert.equal(requestCount, 1);
+
+    mode = "malformed";
+    await assert.rejects(
+      () => client.embeddings("hello"),
+      (error: any) => {
+        assert.ok(error instanceof SdkError);
+        assert.match(error.message, /Malformed embeddings response/);
+        return true;
+      },
+    );
+    assert.equal(requestCount, 2);
+
+    const beforeInvalid = requestCount;
+    await assert.rejects(() => client.embeddings(""), SdkError);
+    await assert.rejects(() => client.embeddings([]), SdkError);
+    await assert.rejects(() => client.embeddings(["ok", ""]), SdkError);
+    assert.equal(requestCount, beforeInvalid);
+  } finally {
+    await server.close();
+  }
+});
+
 test("BitosClient.models and health parse responses and honor base path prefixes", async () => {
   const requests: any[] = [];
   const server = await startServer(async (req, res) => {

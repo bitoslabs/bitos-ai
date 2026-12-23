@@ -14,6 +14,9 @@ from bitos_ai import (
     ChatMessage,
     ChatReply,
     CompletionReply,
+    EmbeddingObject,
+    EmbeddingResponse,
+    EmbeddingUsage,
     InMemoryRelay,
     NostrDvmClient,
     NostrEvent,
@@ -366,6 +369,160 @@ class HttpClientTests(unittest.TestCase):
         self.assertEqual(body["model"], "comp-model")
         for key in ("temperature", "top_p", "seed", "stop"):
             self.assertNotIn(key, body)
+
+    def test_embeddings_single_batch_and_optional_params(self) -> None:
+        def embeddings_route(h: BaseHTTPRequestHandler, body: Any) -> None:
+            inputs = body["input"]
+            if isinstance(inputs, str):
+                inputs = [inputs]
+            _send_json(
+                h,
+                200,
+                {
+                    "object": "list",
+                    "data": [
+                        {
+                            "object": "embedding",
+                            "index": index,
+                            "embedding": [float(index + 1), -0.5],
+                        }
+                        for index in range(len(inputs))
+                    ],
+                    "model": body.get("model", "bitos-embed"),
+                    "usage": {
+                        "prompt_tokens": len(inputs),
+                        "total_tokens": len(inputs),
+                    },
+                },
+            )
+
+        self.server.routes["/v1/embeddings"] = embeddings_route
+
+        reply = self.client.embeddings(
+            "hello",
+            model="embed-model",
+            pooling="mean",
+            normalize=False,
+        )
+        self.assertIsInstance(reply, EmbeddingResponse)
+        self.assertEqual(reply.object, "list")
+        self.assertEqual(reply.model, "embed-model")
+        self.assertEqual(
+            reply.data,
+            [
+                EmbeddingObject(
+                    object="embedding",
+                    index=0,
+                    embedding=[1.0, -0.5],
+                )
+            ],
+        )
+        self.assertEqual(
+            reply.usage, EmbeddingUsage(prompt_tokens=1, total_tokens=1)
+        )
+        record = self.server.records[-1]
+        self.assertEqual(record["method"], "POST")
+        self.assertEqual(record["path"], "/v1/embeddings")
+        self.assertEqual(
+            record["headers"].get("authorization"), "Bearer test-key"
+        )
+        self.assertEqual(
+            record["headers"].get("content-type"), "application/json"
+        )
+        self.assertEqual(
+            record["headers"].get("accept"), "application/json"
+        )
+        self.assertEqual(
+            record["body"],
+            {
+                "input": "hello",
+                "model": "embed-model",
+                "pooling": "mean",
+                "normalize": False,
+            },
+        )
+
+        batch = self.client.embeddings(["first", "second"])
+        self.assertEqual([item.index for item in batch.data], [0, 1])
+        self.assertEqual(
+            batch.data[1].embedding,
+            [2.0, -0.5],
+        )
+        record = self.server.records[-1]
+        self.assertEqual(
+            record["body"],
+            {"input": ["first", "second"], "model": "default-model"},
+        )
+        self.assertNotIn("pooling", record["body"])
+        self.assertNotIn("normalize", record["body"])
+
+        model_less = BitosClient(self.server.base_url)
+        model_less.embeddings(["third"])
+        record = self.server.records[-1]
+        self.assertEqual(record["body"], {"input": ["third"]})
+        self.assertNotIn("pooling", record["body"])
+        self.assertNotIn("normalize", record["body"])
+
+        # Missing usage defaults to zero counts.
+        self.server.routes["/v1/embeddings"] = lambda h, b: _send_json(
+            h,
+            200,
+            {
+                "object": "list",
+                "data": [
+                    {"object": "embedding", "index": 0, "embedding": [0.0]}
+                ],
+                "model": "m",
+            },
+        )
+        reply_without_usage = model_less.embeddings("hello")
+        self.assertEqual(
+            reply_without_usage.usage,
+            EmbeddingUsage(prompt_tokens=0, total_tokens=0),
+        )
+
+    def test_embeddings_http_errors_validation_and_malformed(self) -> None:
+        self.server.routes["/v1/embeddings"] = lambda h, b: _send_json(
+            h,
+            400,
+            {
+                "error": {
+                    "message": "input at index 0 must not be empty",
+                    "type": "invalid_request_error",
+                }
+            },
+        )
+        with self.assertRaises(SdkError) as ctx:
+            self.client.embeddings("hello")
+        self.assertEqual(ctx.exception.status, 400)
+        self.assertIn("input at index 0 must not be empty", ctx.exception.message)
+        self.assertEqual(self.server.records[-1]["path"], "/v1/embeddings")
+
+        before = len(self.server.records)
+        for bad_input in ("", [], ["ok", ""], [123], 123):
+            with self.assertRaises(SdkError):
+                self.client.embeddings(bad_input)  # type: ignore[arg-type]
+        self.assertEqual(len(self.server.records), before)
+
+        self.server.routes["/v1/embeddings"] = lambda h, b: _send_json(
+            h,
+            200,
+            {
+                "object": "list",
+                "data": [
+                    {"object": "embedding", "index": 0, "embedding": ["bad"]}
+                ],
+                "model": "m",
+            },
+        )
+        with self.assertRaises(SdkError):
+            self.client.embeddings("hello")
+
+        self.server.routes["/v1/embeddings"] = lambda h, b: _send_raw(
+            h, 200, "application/json", b"not valid json"
+        )
+        with self.assertRaises(SdkError):
+            self.client.embeddings("hello")
 
     def test_http_errors_and_input_validation(self) -> None:
         self.server.routes["/v1/chat/completions"] = lambda h, b: _send_json(

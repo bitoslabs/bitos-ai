@@ -4,23 +4,28 @@
 //! LAN mDNS peer announcements (optional), Nostr capability heartbeats (optional),
 //! and bounded or continuous guard pause/resume evaluation.
 
-#[cfg(not(feature = "idle-guard"))]
 use anyhow::Result;
 
-#[cfg(not(feature = "idle-guard"))]
-use crate::cli::WorkerArgs;
+use crate::cli::{WorkerAction, WorkerArgs};
 
-#[cfg(not(feature = "idle-guard"))]
-/// Run the volunteer worker runtime loop (requires the `idle-guard` Cargo feature).
+/// Run the volunteer worker runtime loop (requires the `idle-guard` Cargo feature),
+/// or dispatch the optional sidecar subcommand.
 pub fn run_worker(args: &WorkerArgs) -> Result<()> {
-    let _ = args;
-    anyhow::bail!(
-        "`bitos-ai worker` requires the `idle-guard` Cargo feature (rebuild with `--features idle-guard`)"
-    )
+    if let Some(WorkerAction::Sidecar(sidecar)) = &args.action {
+        return crate::cmd_sidecar::run_sidecar(sidecar);
+    }
+    #[cfg(feature = "idle-guard")]
+    {
+        worker_impl::run_worker_runtime(args)
+    }
+    #[cfg(not(feature = "idle-guard"))]
+    {
+        let _ = args;
+        anyhow::bail!(
+            "`bitos-ai worker` runtime requires the `idle-guard` Cargo feature (rebuild with `--features idle-guard`); `bitos-ai worker sidecar` is available without it"
+        )
+    }
 }
-
-#[cfg(feature = "idle-guard")]
-pub use worker_impl::run_worker;
 
 #[cfg(feature = "idle-guard")]
 mod worker_impl {
@@ -546,7 +551,7 @@ mod worker_impl {
     ) -> NodeCapability {
         let mut service_types: Vec<String> = Vec::new();
         for raw in &args.services {
-            let service = raw.trim().to_ascii_lowercase();
+            let service = raw.trim().to_ascii_lowercase().replace('_', "-");
             if !service.is_empty() && !service_types.contains(&service) {
                 service_types.push(service);
             }
@@ -1035,13 +1040,16 @@ mod worker_impl {
 
     /// Run the volunteer worker runtime loop.
     #[allow(clippy::too_many_lines)]
-    pub fn run_worker(args: &WorkerArgs) -> Result<()> {
+    pub fn run_worker_runtime(args: &WorkerArgs) -> Result<()> {
+        let services = crate::cli::validate_service_types(&args.services)
+            .map_err(|err| anyhow::anyhow!("invalid --service list: {err}"))?;
         let reconnect_policy =
             resolve_reconnect_policy(args.reconnect_initial_ms, args.reconnect_max_ms)?;
         let role = resolve_role(&args.role)?;
         let layers = parse_layers(&args.layers)?;
         let guard_cfg = build_guard_config(args)?;
         let relays = parse_optional_relays(args.relays.as_deref())?;
+        tracing::debug!(?services, "validated worker capability services");
         let keys = resolve_worker_keys()?;
         let node_id = match args.node_id.as_deref().map(str::trim) {
             Some("") => bail!("--node-id must not be empty"),
@@ -1261,6 +1269,7 @@ mod worker_impl {
 
         fn base_args() -> WorkerArgs {
             WorkerArgs {
+                action: None,
                 role: "inference".to_owned(),
                 services: vec!["llm-inference".to_owned()],
                 layers: "auto".to_owned(),
@@ -1961,7 +1970,7 @@ mod worker_impl {
                 args.lan_mdns = false;
                 args.interval_ms = 0;
                 args.max_cycles = Some(1);
-                run_worker(&args).unwrap();
+                run_worker_runtime(&args).unwrap();
             }
         }
 
@@ -1969,30 +1978,35 @@ mod worker_impl {
         fn run_worker_rejects_invalid_args_before_startup() {
             let mut bad_role = base_args();
             bad_role.role = "nope".to_owned();
-            assert!(run_worker(&bad_role).is_err());
+            assert!(run_worker_runtime(&bad_role).is_err());
 
             let mut zero_cycles = base_args();
             zero_cycles.max_cycles = Some(0);
-            assert!(run_worker(&zero_cycles).is_err());
+            assert!(run_worker_runtime(&zero_cycles).is_err());
 
             let mut bad_relays = base_args();
             bad_relays.relays = Some(" , ".to_owned());
-            assert!(run_worker(&bad_relays).is_err());
+            assert!(run_worker_runtime(&bad_relays).is_err());
 
             let mut bad_layers = base_args();
             bad_layers.layers = "0".to_owned();
-            assert!(run_worker(&bad_layers).is_err());
+            assert!(run_worker_runtime(&bad_layers).is_err());
+
+            let mut bad_services = base_args();
+            bad_services.services = vec!["bogus-service".to_owned()];
+            let err = run_worker_runtime(&bad_services).unwrap_err();
+            assert!(err.to_string().contains("unknown service type"), "{err:#}");
 
             let mut bad_initial = base_args();
             bad_initial.reconnect_initial_ms = Some(0);
-            let err = run_worker(&bad_initial).unwrap_err();
+            let err = run_worker_runtime(&bad_initial).unwrap_err();
             let rendered = format!("{err:#}");
             assert!(rendered.contains("--reconnect-initial-ms=0"));
 
             let mut bad_order = base_args();
             bad_order.reconnect_initial_ms = Some(100);
             bad_order.reconnect_max_ms = Some(50);
-            let err = run_worker(&bad_order).unwrap_err();
+            let err = run_worker_runtime(&bad_order).unwrap_err();
             let rendered = format!("{err:#}");
             assert!(rendered.contains("--reconnect-initial-ms=100"));
             assert!(rendered.contains("--reconnect-max-ms=50"));

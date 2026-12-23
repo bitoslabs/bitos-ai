@@ -30,6 +30,11 @@ export const DEFAULT_NODE_FILTERS: NodeFilters = {
 export const SERVICE_OPTIONS: Array<{ value: string; label: string }> = [
   { value: "llm-inference", label: "LLM Inference" },
   { value: "image-gen", label: "Image Gen" },
+  { value: "embedding", label: "Embeddings" },
+  { value: "file-transform", label: "File Transform" },
+  { value: "ocr", label: "OCR" },
+  { value: "transcribe", label: "Transcribe" },
+  { value: "scrape", label: "Web Scrape" },
   { value: "iot-sensor", label: "IoT Sensor" },
   { value: "data-relay", label: "Data Relay" },
   { value: "general-compute", label: "General Compute" },
@@ -141,6 +146,21 @@ export function nodeCapabilities(node: NodeListing): string[] {
   } else if (node.service === "general-compute") {
     caps.add("general compute");
     caps.add("batch jobs");
+  } else if (node.service === "embedding") {
+    caps.add("text embeddings");
+    caps.add("batch vectors");
+  } else if (node.service === "file-transform") {
+    caps.add("document transform");
+    caps.add("chunked swarm output");
+  } else if (node.service === "ocr") {
+    caps.add("OCR (lo/th/en)");
+    caps.add("Blossom input/output");
+  } else if (node.service === "transcribe") {
+    caps.add("audio transcription");
+    caps.add("SRT / JSON output");
+  } else if (node.service === "scrape") {
+    caps.add("SSRF-guarded scrape");
+    caps.add("Markdown / JSON output");
   }
   if (node.mode === "pool") caps.add("Swarm split payout");
   if (node.mode === "free") caps.add("free community pool");

@@ -7,7 +7,7 @@ import type {
   NostrEventLike,
   ServiceType,
 } from "$lib/types";
-import { shortKey, uid } from "$lib/utils";
+import { isValidHexPubkey, shortKey, uid } from "$lib/utils";
 import { SimplePool, finalizeEvent, nip19, nip44, verifyEvent } from "nostr-tools";
 
 export const KIND_SERVICE_ANNOUNCEMENT = 31990;
@@ -63,30 +63,80 @@ function safeJson(content: string): Record<string, unknown> {
   }
 }
 
-function normalizeService(raw: string | undefined, fallbackTags: string[]): ServiceType {
+export function normalizeService(raw: string | undefined, fallbackTags: string[]): ServiceType {
   const value = (raw ?? "").trim().toLowerCase();
   if (!value) {
-    if (fallbackTags.some((t) => t.includes("iot") || t.includes("sensor"))) return "iot-sensor";
-    if (fallbackTags.some((t) => t.includes("image") || t.includes("diffusion")))
-      return "image-gen";
-    if (fallbackTags.some((t) => t.includes("relay"))) return "data-relay";
+    const joined = fallbackTags.join(" ");
+    if (joined.includes("iot") || joined.includes("sensor")) return "iot-sensor";
+    if (joined.includes("ocr") || joined.includes("optical")) return "ocr";
+    if (
+      joined.includes("transcribe") ||
+      joined.includes("audio") ||
+      joined.includes("asr") ||
+      joined.includes("speech")
+    ) {
+      return "transcribe";
+    }
+    if (joined.includes("scrape") || joined.includes("crawl")) return "scrape";
+    if (joined.includes("embedding") || joined.includes("embed")) return "embedding";
+    if (joined.includes("file-transform") || joined.includes("transform")) return "file-transform";
+    if (joined.includes("image") || joined.includes("diffusion")) return "image-gen";
+    if (joined.includes("relay")) return "data-relay";
     return "llm-inference";
   }
   const aliases: Record<string, ServiceType> = {
     llm: "llm-inference",
     inference: "llm-inference",
     "ai-inference": "llm-inference",
+    "llm-inference": "llm-inference",
+    "text-generation": "llm-inference",
     image: "image-gen",
+    "image-gen": "image-gen",
+    imagegen: "image-gen",
     "image-generation": "image-gen",
+    diffusion: "image-gen",
     iot: "iot-sensor",
     sensor: "iot-sensor",
     "iot-query": "iot-sensor",
+    "iot-sensor": "iot-sensor",
     relay: "data-relay",
+    "data-relay": "data-relay",
     compute: "general-compute",
     general: "general-compute",
     swarm: "general-compute",
+    "general-compute": "general-compute",
+    embed: "embedding",
+    embedding: "embedding",
+    embeddings: "embedding",
+    "embedding-service": "embedding",
+    "text-embedding": "embedding",
+    "vector-embedding": "embedding",
+    "file-transform": "file-transform",
+    filetransform: "file-transform",
+    file_transform: "file-transform",
+    "dataset-transform": "file-transform",
+    dataset_transform: "file-transform",
+    "document-transform": "file-transform",
+    transform: "file-transform",
+    ocr: "ocr",
+    "ocr-text": "ocr",
+    ocr_text: "ocr",
+    "text-recognition": "ocr",
+    transcribe: "transcribe",
+    transcription: "transcribe",
+    asr: "transcribe",
+    whisper: "transcribe",
+    "speech-to-text": "transcribe",
+    speech_to_text: "transcribe",
+    "audio-transcribe": "transcribe",
+    audio_transcribe: "transcribe",
+    scrape: "scrape",
+    scraper: "scrape",
+    webscrape: "scrape",
+    "web-scrape": "scrape",
+    web_scrape: "scrape",
   };
-  return aliases[value] ?? value;
+  return aliases[value] ?? aliases[value.replace(/_/g, "-")] ?? value;
 }
 
 function normalizeMode(
@@ -364,6 +414,8 @@ export function parseJobRequestEvent(event: NostrEventLike): JobRecord | null {
     new TextEncoder().encode(event.content).length +
     (inputTag !== undefined ? new TextEncoder().encode(inputTag).length : 0);
   const createdAt = event.created_at * 1000;
+  const pTag = tagValue(event, "p");
+  const providerPubkey = pTag && isValidHexPubkey(pTag) ? pTag.trim().toLowerCase() : null;
   return {
     id: event.id,
     service,
@@ -379,6 +431,7 @@ export function parseJobRequestEvent(event: NostrEventLike): JobRecord | null {
     chunksTotal: split ? Number(tagValue(event, "chunks") ?? content.chunks ?? 0) || 1 : 1,
     chunksVerified: 0,
     prompt,
+    providerPubkey,
     steps: [{ label: "Request published", at: createdAt }],
     e2ee,
   };
@@ -460,6 +513,28 @@ export function parseFeedbackEvent(event: NostrEventLike): FeedbackUpdate | null
   };
 }
 
+function safeArtifactUrl(raw: unknown): string | null {
+  if (typeof raw !== "string") return null;
+  const value = raw.trim();
+  if (!value) return null;
+  if (/^https?:\/\//i.test(value)) {
+    try {
+      const url = new URL(value);
+      return url.protocol === "http:" || url.protocol === "https:" ? url.toString() : null;
+    } catch {
+      return null;
+    }
+  }
+  if (value.startsWith("/") && !value.startsWith("//")) return value;
+  return null;
+}
+
+export interface ParsedResultArtifact {
+  sha256: string;
+  mimeType: string;
+  url: string | null;
+}
+
 export function parseResultEvent(event: NostrEventLike): {
   jobId: string;
   worker: string;
@@ -469,6 +544,10 @@ export function parseResultEvent(event: NostrEventLike): {
   ciphertext: string;
   status: JobRecord["status"];
   at: number;
+  /** Blossom output artifact reference (`x` SHA-256, `m` MIME, optional URL). */
+  artifact: ParsedResultArtifact | null;
+  mimeType: string | null;
+  outputSha256: string | null;
 } | null {
   if (event.kind !== KIND_JOB_RESULT && event.kind !== KIND_JOB_RESULT_PARAM) return null;
   const jobId = tagValue(event, "e") ?? "";
@@ -482,6 +561,29 @@ export function parseResultEvent(event: NostrEventLike): {
       : typeof content.result === "string"
         ? content.result
         : event.content;
+  const shaRaw = tagValue(event, "x") ?? (typeof content.sha256 === "string" ? content.sha256 : "");
+  const sha = /^[0-9a-f]{64}$/i.test(shaRaw.trim()) ? shaRaw.trim().toLowerCase() : null;
+  const mimeRaw =
+    tagValue(event, "m") ??
+    (typeof content.mime_type === "string"
+      ? content.mime_type
+      : typeof content.mimeType === "string"
+        ? content.mimeType
+        : typeof content.type === "string"
+          ? content.type
+          : "");
+  const mimeType = mimeRaw.trim() || null;
+  const url =
+    safeArtifactUrl(tagValue(event, "url")) ??
+    safeArtifactUrl(tagValue(event, "blossom")) ??
+    safeArtifactUrl(tagValue(event, "artifact")) ??
+    safeArtifactUrl(tagValue(event, "u")) ??
+    safeArtifactUrl(content.url) ??
+    safeArtifactUrl(content.blossom_url) ??
+    safeArtifactUrl(content.artifact_url);
+  const artifact: ParsedResultArtifact | null = sha
+    ? { sha256: sha, mimeType: mimeType ?? "application/octet-stream", url }
+    : null;
   return {
     jobId,
     worker: event.pubkey,
@@ -490,6 +592,9 @@ export function parseResultEvent(event: NostrEventLike): {
     ciphertext: encrypted ? event.content : "",
     status: event.kind === KIND_JOB_RESULT_PARAM ? "verified" : "settled",
     at: event.created_at * 1000,
+    artifact,
+    mimeType,
+    outputSha256: sha,
   };
 }
 

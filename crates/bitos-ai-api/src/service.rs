@@ -53,6 +53,14 @@ pub trait InferenceService: Send + Sync {
     /// Dropping the returned [`TokenStream`] immediately cancels backend compute.
     fn complete_stream(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<TokenStream>;
 
+    /// Whether this service can compute embeddings for `/v1/embeddings`.
+    ///
+    /// Used by capability discovery (`GET /v1/node/status`) to advertise
+    /// `embedding` only for services that actually implement [`Self::embed`].
+    fn supports_embeddings(&self) -> bool {
+        false
+    }
+
     /// Compute embeddings for `texts` (OpenAI `/v1/embeddings`).
     ///
     /// Services that do not support hidden-state extraction return an error.
@@ -114,6 +122,10 @@ where
 
     fn context_length(&self) -> Option<usize> {
         Some(self.model.config().max_seq_len)
+    }
+
+    fn supports_embeddings(&self) -> bool {
+        true
     }
 
     fn complete(&self, prompt: &str, config: &SamplingConfig) -> ApiResult<GenerationOutput> {

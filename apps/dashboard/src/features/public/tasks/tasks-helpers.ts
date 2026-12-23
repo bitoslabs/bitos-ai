@@ -1,5 +1,7 @@
 import type { JobRecord, ServiceType } from "$lib/types";
 
+export * from "./service-params";
+
 export const TASK_PREFILL_STORAGE_KEY = "bitos.tasks.prefill";
 
 export interface TaskPrefill {
@@ -20,8 +22,29 @@ export const JOB_SERVICE_OPTIONS: Array<{ value: ServiceType; label: string; hin
     hint: "Batch / Swarm compute jobs (kind:5000 / 5050)",
   },
   { value: "llm-inference", label: "LLM inference", hint: "Prompt completions and summarization" },
-  { value: "iot-sensor", label: "IoT sensor query", hint: "Edge sensor reads and aggregations" },
+  {
+    value: "embedding",
+    label: "Embeddings",
+    hint: "Text embeddings — pooling mean/last_token, optional L2 normalize",
+  },
   { value: "image-gen", label: "Image generation", hint: "Diffusion jobs delivered via Blossom" },
+  {
+    value: "file-transform",
+    label: "File transform",
+    hint: "Convert and chunk documents from Blossom (txt/md/json/csv → jsonl/json)",
+  },
+  { value: "ocr", label: "OCR", hint: "Recognize Lao/Thai/English text from a Blossom image" },
+  {
+    value: "transcribe",
+    label: "Audio transcription",
+    hint: "Transcribe Blossom audio to SRT, text, or JSON",
+  },
+  {
+    value: "scrape",
+    label: "Web scrape",
+    hint: "SSRF-guarded page fetch to clean Markdown or JSON",
+  },
+  { value: "iot-sensor", label: "IoT sensor query", hint: "Edge sensor reads and aggregations" },
   { value: "data-relay", label: "Data relay", hint: "Event relay and telemetry forwarding" },
 ];
 

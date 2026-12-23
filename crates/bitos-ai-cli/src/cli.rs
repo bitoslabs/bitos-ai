@@ -78,6 +78,8 @@ pub enum Commands {
     Quantize(QuantizeArgs),
     /// Interactive streaming chat client (local, remote HTTP, or Nostr DVM).
     Chat(ChatArgs),
+    /// Compute text embeddings locally or via an OpenAI-compatible `/v1/embeddings` endpoint.
+    Embed(EmbedArgs),
     /// Start OpenAI-compatible HTTP/SSE & WebSocket API server.
     Serve(ServeArgs),
     /// Start a self-hosted BUD-01 content-addressed Blossom blob server.
@@ -97,7 +99,8 @@ pub enum Commands {
         #[command(subcommand)]
         action: LoraAction,
     },
-    /// Join a LAN (`mDNS`) or Internet (`QUIC`/`Nostr`) compute cluster.
+    /// Join a LAN (`mDNS`) or Internet (`QUIC`/`Nostr`) compute cluster, advertise `--service`
+    /// capabilities, or launch a `sidecar` worker (`scripts/workers/*.py`).
     Worker(WorkerArgs),
     /// Run AI Agent runtime with tool/function calling and memory.
     Agent(AgentArgs),
@@ -920,6 +923,90 @@ pub struct ChatArgs {
     pub draft_k: usize,
 }
 
+/// Embedding pooling strategy exposed by `bitos-ai embed`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum EmbedPoolingArg {
+    /// Average hidden states across all input tokens.
+    Mean,
+    /// Use the final input token's hidden state.
+    #[value(name = "last_token", alias = "last-token", alias = "last")]
+    LastToken,
+}
+
+impl EmbedPoolingArg {
+    /// Stable lowercase wire label.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Mean => "mean",
+            Self::LastToken => "last_token",
+        }
+    }
+}
+
+/// Arguments for `bitos-ai embed`.
+#[derive(Debug, Args)]
+pub struct EmbedArgs {
+    /// Input text, `@path` to read a file, an existing file path, or `-` for stdin
+    /// (repeatable; multiple inputs are embedded as one batch).
+    #[arg(
+        long = "input",
+        alias = "text",
+        value_name = "TEXT|PATH|-",
+        action = clap::ArgAction::Append
+    )]
+    pub input: Vec<String>,
+    /// Positional input text(s), `@path`, existing file paths, or `-` for stdin.
+    #[arg(value_name = "INPUT")]
+    pub positional: Vec<String>,
+    /// Read input text from a file (`-` for stdin; repeatable).
+    #[arg(
+        long = "input-file",
+        alias = "file",
+        value_name = "PATH",
+        action = clap::ArgAction::Append
+    )]
+    pub input_files: Vec<String>,
+    /// Local model id/path (or remote model id sent in the request body).
+    #[arg(long, env = "BITOS_AI_MODEL")]
+    pub model: Option<PathBuf>,
+    /// Optional tokenizer JSON (`bitos-bpe-v1` or HuggingFace `tokenizer.json`) for local models.
+    #[arg(long, env = "BITOS_AI_TOKENIZER")]
+    pub tokenizer: Option<PathBuf>,
+    /// Remote OpenAI-compatible base URL; when set, calls `<url>/v1/embeddings`
+    /// instead of running the local model.
+    #[arg(long, env = "BITOS_AI_ENDPOINT")]
+    pub endpoint: Option<String>,
+    /// Optional Bearer API key for a remote `/v1/embeddings` endpoint (never printed).
+    #[arg(long, env = "BITOS_AI_API_KEY")]
+    pub api_key: Option<String>,
+    /// Embedding pooling strategy (`mean` or `last_token`).
+    #[arg(
+        long,
+        env = "BITOS_AI_EMBED_POOLING",
+        value_enum,
+        default_value_t = EmbedPoolingArg::Mean
+    )]
+    pub pooling: EmbedPoolingArg,
+    /// L2-normalize output vectors (default true; disable with `--no-normalize`).
+    #[arg(long, env = "BITOS_AI_EMBED_NORMALIZE", default_value_t = true)]
+    pub normalize: bool,
+    /// Disable L2 normalization of output vectors.
+    #[arg(long, default_value_t = false, conflicts_with = "normalize")]
+    pub no_normalize: bool,
+    /// Print the OpenAI-compatible embeddings response as JSON.
+    #[arg(long, env = "BITOS_AI_EMBED_JSON", default_value_t = false)]
+    pub json: bool,
+}
+
+impl EmbedArgs {
+    /// Effective L2-normalization flag (`--normalize` enabled and not disabled by `--no-normalize`).
+    #[must_use]
+    pub const fn effective_normalize(&self) -> bool {
+        self.normalize && !self.no_normalize
+    }
+}
+
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct ServeArgs {
@@ -1456,14 +1543,20 @@ pub struct HubVerifyArgs {
 #[derive(Debug, Args)]
 #[allow(clippy::struct_excessive_bools)]
 pub struct WorkerArgs {
+    /// Optional worker subcommand (for example `sidecar` to launch a Blossom-backed Python worker).
+    #[command(subcommand)]
+    pub action: Option<WorkerAction>,
     #[arg(long, env = "BITOS_AI_WORKER_ROLE", default_value = "auto")]
     pub role: String,
     /// Comma-separated marketplace services advertised in `kind: 31990` capability heartbeats
-    /// (e.g. `llm-inference,embedding`).
+    /// (alias `--services`; supported: `llm-inference`, `image-gen`, `iot-sensor`, `data-relay`,
+    /// `general-compute`, `embedding`, `file-transform`, `ocr`, `transcribe`, `scrape`).
     #[arg(
-        long,
+        long = "service",
+        visible_alias = "services",
         env = "BITOS_AI_WORKER_SERVICES",
         value_delimiter = ',',
+        value_parser = parse_service_type,
         default_value = "llm-inference"
     )]
     pub services: Vec<String>,
@@ -1571,6 +1664,160 @@ pub struct WorkerArgs {
     /// Serial device path, MQTT broker URL, or local HTTP sensor endpoint (`--role bridge`).
     #[arg(long, env = "BITOS_AI_BRIDGE_ENDPOINT")]
     pub bridge_endpoint: Option<String>,
+}
+
+/// Optional subcommands for `bitos-ai worker`.
+#[derive(Debug, Subcommand)]
+pub enum WorkerAction {
+    /// Launch and supervise a Blossom-backed Python sidecar worker (`scripts/workers/*.py`).
+    Sidecar(SidecarArgs),
+}
+
+/// Supported Python sidecar workers launched by `bitos-ai worker sidecar`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum SidecarWorkerArg {
+    /// OCR sidecar (`ocr_worker.py`).
+    Ocr,
+    /// Audio transcription sidecar (`transcribe_worker.py`).
+    Transcribe,
+    /// Sandboxed web scraping sidecar (`scrape_worker.py`).
+    Scrape,
+    /// GPU image generation sidecar (`image_gen_worker.py`).
+    #[value(name = "image-gen", alias = "image_gen")]
+    ImageGen,
+}
+
+impl SidecarWorkerArg {
+    /// Stable lowercase sidecar name.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Ocr => "ocr",
+            Self::Transcribe => "transcribe",
+            Self::Scrape => "scrape",
+            Self::ImageGen => "image-gen",
+        }
+    }
+
+    /// Script filename under `scripts/workers/`.
+    #[must_use]
+    pub const fn script_file(self) -> &'static str {
+        match self {
+            Self::Ocr => "ocr_worker.py",
+            Self::Transcribe => "transcribe_worker.py",
+            Self::Scrape => "scrape_worker.py",
+            Self::ImageGen => "image_gen_worker.py",
+        }
+    }
+
+    /// Marketplace service type served by this sidecar.
+    #[allow(dead_code)] // Available for capability advertisement wiring and tests.
+    #[must_use]
+    pub const fn service_type(self) -> &'static str {
+        match self {
+            Self::Ocr => "ocr",
+            Self::Transcribe => "transcribe",
+            Self::Scrape => "scrape",
+            Self::ImageGen => "image-gen",
+        }
+    }
+}
+
+/// Arguments for `bitos-ai worker sidecar <ocr|transcribe|scrape|image-gen>`.
+#[derive(Debug, Args)]
+pub struct SidecarArgs {
+    /// Sidecar worker to launch.
+    #[arg(value_enum)]
+    pub worker: SidecarWorkerArg,
+    /// `python3`-compatible interpreter used to run the sidecar script.
+    #[arg(long, env = "BITOS_AI_PYTHON", default_value = "python3")]
+    pub python: String,
+    /// Directory containing the sidecar `*_worker.py` scripts.
+    #[arg(
+        long = "workers-dir",
+        env = "BITOS_AI_WORKERS_DIR",
+        default_value = "scripts/workers"
+    )]
+    pub workers_dir: PathBuf,
+    /// Comma-separated Nostr relay URLs (alias `--relay`; repeatable).
+    #[arg(
+        long = "relays",
+        visible_alias = "relay",
+        env = "BITOS_AI_NOSTR_RELAYS",
+        value_delimiter = ','
+    )]
+    pub relays: Vec<String>,
+    /// Environment variable holding the provider secret key (never passed in argv or logs).
+    #[arg(
+        long = "nsec-env",
+        env = "BITOS_AI_SIDECAR_NSEC_ENV",
+        default_value = "BITOS_AI_NOSTR_NSEC"
+    )]
+    pub nsec_env: String,
+    /// Blossom server base URL (alias `--blossom-url`).
+    #[arg(long, visible_alias = "blossom-url", env = "BITOS_AI_BLOSSOM_SERVER")]
+    pub blossom: Option<String>,
+    /// Scrape host allowlist entry, host or `*.domain` (repeatable/comma-separated; `scrape` only).
+    #[arg(
+        long = "allow-host",
+        env = "BITOS_AI_SIDECAR_ALLOW_HOSTS",
+        value_delimiter = ','
+    )]
+    pub allow_host: Vec<String>,
+    /// Stop after handling N relay events (forwarded as `--max-events`).
+    #[arg(long)]
+    pub max_events: Option<usize>,
+    /// Print the resolved launch plan without reading the secret or spawning Python.
+    #[arg(long, default_value_t = false)]
+    pub dry_run: bool,
+}
+
+/// Recognized marketplace service identifiers accepted by `worker --service`.
+pub const SUPPORTED_SERVICES: [&str; 10] = [
+    "llm-inference",
+    "image-gen",
+    "iot-sensor",
+    "data-relay",
+    "general-compute",
+    "embedding",
+    "file-transform",
+    "ocr",
+    "transcribe",
+    "scrape",
+];
+
+/// Parse and normalize one service identifier for clap `--service` values.
+///
+/// Accepts case-insensitive names and underscores as hyphens, rejecting unknown
+/// services with a message listing every supported value.
+pub fn parse_service_type(raw: &str) -> Result<String, String> {
+    let normalized = raw.trim().to_ascii_lowercase().replace('_', "-");
+    if normalized.is_empty() || !SUPPORTED_SERVICES.contains(&normalized.as_str()) {
+        return Err(format!(
+            "unknown service type `{}` (supported: {})",
+            raw.trim(),
+            SUPPORTED_SERVICES.join(", ")
+        ));
+    }
+    Ok(normalized)
+}
+
+/// Validate and normalize `WorkerArgs::services` for programmatic callers/tests.
+pub fn validate_service_types(services: &[String]) -> Result<Vec<String>, String> {
+    if services.is_empty() {
+        return Err(format!(
+            "at least one service type is required (supported: {})",
+            SUPPORTED_SERVICES.join(", ")
+        ));
+    }
+    let mut normalized = Vec::with_capacity(services.len());
+    for raw in services {
+        let service = parse_service_type(raw)?;
+        if !normalized.contains(&service) {
+            normalized.push(service);
+        }
+    }
+    Ok(normalized)
 }
 
 #[derive(Debug, Args)]
@@ -3223,5 +3470,331 @@ mod tests {
             ])
             .is_err()
         );
+    }
+
+    #[test]
+    fn parses_embed_flags_defaults_and_validates_pooling() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "embed"]).unwrap();
+        let Commands::Embed(args) = defaults.command else {
+            panic!("expected embed subcommand");
+        };
+        assert_eq!(args.input, Vec::<String>::new());
+        assert_eq!(args.positional, Vec::<String>::new());
+        assert_eq!(args.input_files, Vec::<String>::new());
+        assert!(args.model.is_none());
+        assert!(args.tokenizer.is_none());
+        assert!(args.endpoint.is_none());
+        assert!(args.api_key.is_none());
+        assert_eq!(args.pooling, EmbedPoolingArg::Mean);
+        assert!(args.normalize);
+        assert!(!args.no_normalize);
+        assert!(!args.json);
+
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "embed",
+            "--input",
+            "hello",
+            "--input-file",
+            "doc.txt",
+            "--endpoint",
+            "http://127.0.0.1:8080",
+            "--model",
+            "embed-model",
+            "--tokenizer",
+            "tokenizer.json",
+            "--pooling",
+            "last_token",
+            "--no-normalize",
+            "--json",
+            "positional",
+        ])
+        .unwrap();
+        let Commands::Embed(args) = parsed.command else {
+            panic!("expected embed subcommand");
+        };
+        assert_eq!(args.input, vec!["hello".to_owned()]);
+        assert_eq!(args.input_files, vec!["doc.txt".to_owned()]);
+        assert_eq!(args.positional, vec!["positional".to_owned()]);
+        assert_eq!(args.endpoint.as_deref(), Some("http://127.0.0.1:8080"));
+        assert_eq!(args.model, Some(PathBuf::from("embed-model")));
+        assert_eq!(args.tokenizer, Some(PathBuf::from("tokenizer.json")));
+        assert_eq!(args.pooling, EmbedPoolingArg::LastToken);
+        assert!(args.normalize);
+        assert!(args.no_normalize);
+        assert!(args.json);
+
+        let explicit_normalize =
+            Cli::try_parse_from(["bitos-ai", "embed", "--input", "x", "--normalize"]).unwrap();
+        let Commands::Embed(args) = explicit_normalize.command else {
+            panic!("expected embed subcommand");
+        };
+        assert!(args.normalize);
+        assert!(!args.no_normalize);
+
+        for alias in ["last-token", "last"] {
+            let parsed = Cli::try_parse_from(["bitos-ai", "embed", "--pooling", alias]).unwrap();
+            let Commands::Embed(args) = parsed.command else {
+                panic!("expected embed subcommand");
+            };
+            assert_eq!(args.pooling, EmbedPoolingArg::LastToken);
+        }
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "embed", "--pooling", "max"]).is_err(),
+            "unknown --pooling must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "embed", "--unknown-flag"]).is_err(),
+            "unknown embed flag must be rejected"
+        );
+    }
+
+    #[test]
+    fn parses_worker_service_alias_and_validates_service_types() {
+        let defaults = Cli::try_parse_from(["bitos-ai", "worker"]).unwrap();
+        let Commands::Worker(args) = defaults.command else {
+            panic!("expected worker subcommand");
+        };
+        assert_eq!(args.services, vec!["llm-inference".to_owned()]);
+        assert!(args.action.is_none());
+
+        let singular = Cli::try_parse_from([
+            "bitos-ai",
+            "worker",
+            "--service",
+            "Embedding,file_transform",
+        ])
+        .unwrap();
+        let Commands::Worker(args) = singular.command else {
+            panic!("expected worker subcommand");
+        };
+        assert_eq!(
+            args.services,
+            vec!["embedding".to_owned(), "file-transform".to_owned()]
+        );
+
+        let legacy = Cli::try_parse_from([
+            "bitos-ai",
+            "worker",
+            "--services",
+            "ocr",
+            "--services",
+            "transcribe,scrape",
+        ])
+        .unwrap();
+        let Commands::Worker(args) = legacy.command else {
+            panic!("expected worker subcommand");
+        };
+        assert_eq!(
+            args.services,
+            vec![
+                "ocr".to_owned(),
+                "transcribe".to_owned(),
+                "scrape".to_owned()
+            ]
+        );
+
+        let all = Cli::try_parse_from([
+            "bitos-ai",
+            "worker",
+            "--service",
+            "llm-inference,image-gen,iot-sensor,data-relay,general-compute,embedding,file-transform,ocr,transcribe,scrape",
+        ])
+        .unwrap();
+        let Commands::Worker(args) = all.command else {
+            panic!("expected worker subcommand");
+        };
+        assert_eq!(args.services.len(), SUPPORTED_SERVICES.len());
+
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "worker", "--service", "bogus"]).is_err(),
+            "unknown --service must be rejected"
+        );
+        assert!(
+            Cli::try_parse_from(["bitos-ai", "worker", "--services", "embedding,,ocr"]).is_err(),
+            "empty --service item must be rejected"
+        );
+        assert!(
+            validate_service_types(&[]).is_err(),
+            "programmatic empty services must be rejected"
+        );
+        assert_eq!(
+            validate_service_types(&["Embedding".to_owned(), "embedding".to_owned()]).unwrap(),
+            vec!["embedding".to_owned()]
+        );
+    }
+
+    #[test]
+    fn parses_worker_sidecar_flags_and_validates_choices() {
+        let parsed = Cli::try_parse_from([
+            "bitos-ai",
+            "worker",
+            "sidecar",
+            "ocr",
+            "--relay",
+            "ws://127.0.0.1:8080",
+            "--relays",
+            "wss://relay.example",
+            "--nsec-env",
+            "CUSTOM_NSEC",
+            "--blossom",
+            "http://127.0.0.1:3000",
+            "--max-events",
+            "5",
+            "--dry-run",
+        ])
+        .unwrap();
+        let Commands::Worker(args) = parsed.command else {
+            panic!("expected worker subcommand");
+        };
+        let Some(WorkerAction::Sidecar(sidecar)) = args.action else {
+            panic!("expected sidecar action");
+        };
+        assert_eq!(sidecar.worker, SidecarWorkerArg::Ocr);
+        assert_eq!(
+            sidecar.relays,
+            vec![
+                "ws://127.0.0.1:8080".to_owned(),
+                "wss://relay.example".to_owned()
+            ]
+        );
+        assert_eq!(sidecar.nsec_env, "CUSTOM_NSEC");
+        assert_eq!(sidecar.blossom.as_deref(), Some("http://127.0.0.1:3000"));
+        assert_eq!(sidecar.max_events, Some(5));
+        assert!(sidecar.dry_run);
+
+        let scrape = Cli::try_parse_from([
+            "bitos-ai",
+            "worker",
+            "sidecar",
+            "scrape",
+            "--allow-host",
+            "example.org,*.example.net",
+            "--blossom-url",
+            "https://blossom.example",
+            "x",
+        ]);
+        // `x` is not a valid sidecar positional/flag and must be rejected.
+        assert!(scrape.is_err());
+        let scrape = Cli::try_parse_from([
+            "bitos-ai",
+            "worker",
+            "sidecar",
+            "scrape",
+            "--allow-host",
+            "example.org,*.example.net",
+            "--blossom-url",
+            "https://blossom.example",
+        ])
+        .unwrap();
+        let Commands::Worker(args) = scrape.command else {
+            panic!("expected worker subcommand");
+        };
+        let Some(WorkerAction::Sidecar(sidecar)) = args.action else {
+            panic!("expected sidecar action");
+        };
+        assert_eq!(sidecar.worker, SidecarWorkerArg::Scrape);
+        assert_eq!(
+            sidecar.allow_host,
+            vec!["example.org".to_owned(), "*.example.net".to_owned()]
+        );
+        assert_eq!(sidecar.blossom.as_deref(), Some("https://blossom.example"));
+
+        for (raw, expected) in [
+            ("ocr", SidecarWorkerArg::Ocr),
+            ("transcribe", SidecarWorkerArg::Transcribe),
+            ("scrape", SidecarWorkerArg::Scrape),
+            ("image-gen", SidecarWorkerArg::ImageGen),
+            ("image_gen", SidecarWorkerArg::ImageGen),
+        ] {
+            let parsed = Cli::try_parse_from(["bitos-ai", "worker", "sidecar", raw]).unwrap();
+            let Commands::Worker(args) = parsed.command else {
+                panic!("expected worker subcommand");
+            };
+            let Some(WorkerAction::Sidecar(sidecar)) = args.action else {
+                panic!("expected sidecar action");
+            };
+            assert_eq!(sidecar.worker, expected);
+        }
+
+        assert!(Cli::try_parse_from(["bitos-ai", "worker", "sidecar"]).is_err());
+        assert!(Cli::try_parse_from(["bitos-ai", "worker", "sidecar", "pdf"]).is_err());
+        assert!(Cli::try_parse_from(["bitos-ai", "worker", "bogus"]).is_err());
+    }
+
+    #[test]
+    fn help_documents_embed_services_and_sidecar_options() {
+        let top = Cli::command().render_long_help().to_string();
+        assert!(top.contains("embed"));
+        assert!(top.contains("worker"));
+
+        let mut command = Cli::command();
+        let embed_help = command
+            .find_subcommand_mut("embed")
+            .expect("embed subcommand")
+            .render_long_help()
+            .to_string();
+        for flag in [
+            "--input",
+            "--input-file",
+            "--endpoint",
+            "--model",
+            "--pooling",
+            "--normalize",
+            "--no-normalize",
+            "--json",
+            "mean",
+            "last_token",
+        ] {
+            assert!(embed_help.contains(flag), "embed help missing `{flag}`");
+        }
+
+        let mut command = Cli::command();
+        let worker = command
+            .find_subcommand_mut("worker")
+            .expect("worker subcommand");
+        let worker_help = worker.render_long_help().to_string();
+        for needle in [
+            "--service",
+            "--services",
+            "sidecar",
+            "embedding",
+            "ocr",
+            "transcribe",
+            "scrape",
+            "image-gen",
+        ] {
+            assert!(
+                worker_help.contains(needle),
+                "worker help missing `{needle}`: {worker_help}"
+            );
+        }
+        let sidecar_help = worker
+            .find_subcommand_mut("sidecar")
+            .expect("sidecar subcommand")
+            .render_long_help()
+            .to_string();
+        for flag in [
+            "ocr",
+            "transcribe",
+            "scrape",
+            "image-gen",
+            "--relay",
+            "--relays",
+            "--nsec-env",
+            "--blossom",
+            "--allow-host",
+        ] {
+            assert!(
+                sidecar_help.contains(flag),
+                "sidecar help missing `{flag}`: {sidecar_help}"
+            );
+        }
+
+        let embed_help = Cli::try_parse_from(["bitos-ai", "embed", "--help"]).unwrap_err();
+        assert_eq!(embed_help.kind(), clap::error::ErrorKind::DisplayHelp);
+        let rendered = embed_help.to_string();
+        assert!(rendered.contains("--pooling"));
+        assert!(rendered.contains("--normalize"));
     }
 }

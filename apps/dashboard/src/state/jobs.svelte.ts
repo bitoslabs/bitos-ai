@@ -1,6 +1,12 @@
 import { DEMO_JOBS } from "$lib/demo-data";
+import {
+  buildParamTags,
+  normalizeServiceParams,
+  requestedSplitFromParams,
+} from "$lib/service-params";
 import type { JobRecord, MarketplaceEvent, NostrEventLike, ServiceType } from "$lib/types";
 import { isValidHexPubkey, shortKey, uid } from "$lib/utils";
+import { normalizeSha256Hex } from "$services/blossom";
 import {
   KIND_JOB_REQUEST,
   KIND_JOB_REQUEST_PARAM,
@@ -28,6 +34,14 @@ export interface SubmitJobInput {
   /** Targeted provider secp256k1 pubkey (hex); required for E2EE publishing. */
   providerPubkey?: string | null;
   payloadBytes?: number;
+  /** Service-specific parameters serialized as `["param", key, value]` tags. */
+  params?: Record<string, string | number | boolean | null | undefined>;
+  /** Blossom input blob SHA-256 attached as `["x", <sha256>]`. */
+  inputSha256?: string | null;
+  /** Convenience aliases accepted from upload/manual hash fields. */
+  blossomHash?: string | null;
+  sha256?: string | null;
+  inputBlossomSha256?: string | null;
 }
 
 export interface AutoAcceptRule {
@@ -188,6 +202,12 @@ class JobsStore {
     const now = Date.now();
     const jobId = uid("job");
     const payloadBytes = input.payloadBytes ?? new TextEncoder().encode(input.prompt).length;
+    const params = normalizeServiceParams(input.service, input.params);
+    const splitParam = requestedSplitFromParams(input.service, input.params);
+    const splitRequested = input.split || splitParam === true;
+    const inputSha256 = normalizeSha256Hex(
+      input.inputSha256 ?? input.inputBlossomSha256 ?? input.blossomHash ?? input.sha256 ?? null,
+    );
     const initial: JobRecord = {
       id: jobId,
       service: input.service,
@@ -195,17 +215,17 @@ class JobsStore {
       worker: null,
       bidSats: Math.max(0, Math.round(input.bidSats)),
       status: "submitted",
-      split: input.split,
+      split: splitRequested,
       payloadBytes,
       createdAt: now,
       updatedAt: now,
       progress: 0,
-      chunksTotal: input.split ? Math.max(2, input.chunks ?? 4) : 1,
+      chunksTotal: splitRequested ? Math.max(2, input.chunks ?? 4) : 1,
       chunksVerified: 0,
       prompt: input.prompt,
       steps: [
         {
-          label: input.split
+          label: splitRequested
             ? "Swarm request submitted (kind:5050)"
             : "Request submitted (kind:5000)",
           at: now,
@@ -216,10 +236,17 @@ class JobsStore {
         input.providerPubkey && isValidHexPubkey(input.providerPubkey)
           ? input.providerPubkey.trim().toLowerCase()
           : null,
+      params,
+      inputSha256,
     };
 
     // Publish the signed NIP-90 request to the configured write relays when possible.
-    const published = await this.publishRequestToRelays(initial, input);
+    const published = await this.publishRequestToRelays(initial, {
+      ...input,
+      split: splitRequested,
+      params,
+      inputSha256,
+    });
     const job: JobRecord = published
       ? {
           ...initial,
@@ -251,7 +278,7 @@ class JobsStore {
     this.enterLiveMode();
     this.jobs = [job, ...this.jobs];
     this.demoMode = false;
-    if (input.split) {
+    if (splitRequested) {
       this.swarmChunks = {
         ...this.swarmChunks,
         [job.id]: Array.from({ length: job.chunksTotal }, (_, i) => ({
@@ -328,6 +355,10 @@ class JobsStore {
     try {
       let inputTagValue = input.prompt;
       const extraTags: string[][] = [];
+      const params = normalizeServiceParams(input.service, input.params);
+      const inputSha = normalizeSha256Hex(
+        input.inputSha256 ?? input.inputBlossomSha256 ?? input.blossomHash ?? input.sha256 ?? null,
+      );
       if (input.e2ee) {
         const provider =
           input.providerPubkey && isValidHexPubkey(input.providerPubkey)
@@ -344,13 +375,15 @@ class JobsStore {
         ["service", input.service],
         ["bid", String(Math.max(0, Math.round(job.bidSats * 1000))), "msats"],
         ["output", "text/plain"],
+        ...buildParamTags(params),
         ...extraTags,
       ];
-      if (input.split) {
+      if (job.split) {
         tags.push(["split", "true"], ["chunks", String(job.chunksTotal)]);
       }
+      if (inputSha) tags.push(["x", inputSha]);
       const signed = await auth.signEvent({
-        kind: input.split ? KIND_JOB_REQUEST_PARAM : KIND_JOB_REQUEST,
+        kind: job.split ? KIND_JOB_REQUEST_PARAM : KIND_JOB_REQUEST,
         created_at: Math.floor(job.createdAt / 1000),
         tags,
         content: "",
@@ -367,6 +400,11 @@ class JobsStore {
     const defaults: Record<string, string> = {
       "llm-inference": "seed",
       "image-gen": "sdxl-turbo",
+      embedding: "seed",
+      "file-transform": "transform",
+      ocr: "tesseract",
+      transcribe: "whisper",
+      scrape: "scraper",
       "iot-sensor": "esp32-sensor",
       "data-relay": "relay",
       "general-compute": "seed",
@@ -639,6 +677,9 @@ class JobsStore {
                       "[NIP-44 encrypted result — decrypt in your NIP-07 wallet]")
                     : result.output,
                   progress: 1,
+                  artifact: result.artifact ?? existing?.artifact ?? null,
+                  outputSha256: result.outputSha256 ?? existing?.outputSha256 ?? null,
+                  outputMime: result.mimeType ?? existing?.outputMime ?? null,
                 },
                 { label: result.encrypted ? "Encrypted result received" : "Result received" },
               );
@@ -688,7 +729,11 @@ class JobsStore {
     });
     this.updateJob(
       jobId,
-      { status: "claimed", worker: auth.pubkeyHex ?? job.worker, progress: Math.max(job.progress, 0.1) },
+      {
+        status: "claimed",
+        worker: auth.pubkeyHex ?? job.worker,
+        progress: Math.max(job.progress, 0.1),
+      },
       { label: "Claimed & published kind:7000" },
     );
     return true;
@@ -726,7 +771,11 @@ class JobsStore {
     this.updateJob(
       jobId,
       { status: "verified", output: trimmed, progress: 1, worker: auth.pubkeyHex ?? job.worker },
-      { label: job.e2ee ? "Published encrypted result (kind:6000/6050)" : "Published result (kind:6000/6050)" },
+      {
+        label: job.e2ee
+          ? "Published encrypted result (kind:6000/6050)"
+          : "Published result (kind:6000/6050)",
+      },
     );
     return true;
   }

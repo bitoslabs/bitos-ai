@@ -7,7 +7,6 @@ const RELAYS_KEY = "bitos.relays";
 const HISTORY_LIMIT = 40;
 
 const DEFAULT_RELAYS: RelayConfig[] = [
-  { url: "wss://nostr-01.yakihonne.com", enabled: true, read: true, write: true },
   { url: "wss://relay.bitos.space", enabled: true, read: true, write: true },
   { url: "wss://nostr-01.yakihonne.com", enabled: true, read: true, write: true },
   { url: "wss://relay.damus.io", enabled: true, read: true, write: true },
@@ -41,6 +40,8 @@ class RelaysStore {
   wotEnabled = $state(false);
   clusterNpub = $state<string | null>(null);
   clusterLabel = $state<string | null>(null);
+  /** Recommended relays supplied by the active cluster invite (display/persistence only). */
+  clusterRelays = $state<string[]>([]);
   monitoring = $state(false);
   private timer: ReturnType<typeof setInterval> | null = null;
   /** Relays currently held open by the shared Nostr pool (not just probe sockets). */
@@ -252,9 +253,10 @@ class RelaysStore {
     }
   }
 
-  joinCluster(npub: string, label?: string): void {
+  joinCluster(npub: string, label?: string, relayUrls: string[] = []): void {
     this.clusterNpub = npub.trim();
     this.clusterLabel = label?.trim() || null;
+    this.clusterRelays = [...new Set(relayUrls.map((url) => url.trim()).filter(Boolean))];
     ui.toast("Cluster joined", {
       tone: "success",
       description: label ? `Scoped to ${label}` : "Scoped to cluster npub",
@@ -264,6 +266,7 @@ class RelaysStore {
   leaveCluster(): void {
     this.clusterNpub = null;
     this.clusterLabel = null;
+    this.clusterRelays = [];
   }
 }
 

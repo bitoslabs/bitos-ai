@@ -7,17 +7,26 @@
   import Toggle from "$components/Toggle.svelte";
   import type { JobRecord } from "$lib/types";
   import { formatBytes, formatNumber, isValidHexPubkey, shortKey } from "$lib/utils";
+  import { loadBlossomServer, normalizeSha256Hex } from "$services/blossom";
   import { auth } from "$state/auth.svelte";
   import { jobs } from "$state/jobs.svelte";
   import { nodes } from "$state/nodes.svelte";
   import { ui } from "$state/ui.svelte";
+  import BlossomUploadField from "./BlossomUploadField.svelte";
+  import ServiceParamsFields from "./ServiceParamsFields.svelte";
   import {
+    buildParamTags,
     clearTaskPrefill,
+    defaultServiceParams,
     estimatePayloadBytes,
     isValidService,
     JOB_SERVICE_OPTIONS,
+    normalizeServiceParams,
     readTaskPrefill,
+    requestedSplitFromParams,
+    serviceAcceptsBlobInput,
     serviceLabel,
+    validateServiceParams,
   } from "./tasks-helpers";
 
   let {
@@ -27,8 +36,10 @@
   } = $props();
 
   let service = $state("general-compute");
+  let serviceParams = $state<Record<string, string>>(defaultServiceParams("general-compute"));
   let prompt = $state("");
   let blossomHash = $state("");
+  let blossomServer = $state(loadBlossomServer());
   let bidSats = $state(0);
   let split = $state(false);
   let chunks = $state(4);
@@ -44,17 +55,21 @@
   const serviceHint = $derived(
     JOB_SERVICE_OPTIONS.find((option) => option.value === service)?.hint ?? "Custom service identifier.",
   );
-  const fullPrompt = $derived.by(() => {
-    const message = prompt.trim();
-    const blossom = blossomHash.trim();
-    if (blossom && message) return `${message}\n\nBlossom: ${blossom}`;
-    if (blossom) return `Blossom: ${blossom}`;
-    return message;
-  });
+  const fullPrompt = $derived(prompt.trim());
   const payloadBytes = $derived(estimatePayloadBytes(fullPrompt));
+  const normalizedInputSha = $derived(normalizeSha256Hex(blossomHash));
+  const invalidInputHash = $derived(blossomHash.trim() !== "" && normalizedInputSha === null);
+  const paramsErrors = $derived(validateServiceParams(service, serviceParams));
+  const paramsErrorCount = $derived(Object.keys(paramsErrors).length);
+  const normalizedParams = $derived(normalizeServiceParams(service, serviceParams));
+  const paramTags = $derived(buildParamTags(normalizedParams));
+  const splitFromParams = $derived(requestedSplitFromParams(service, serviceParams));
+  const effectiveSplit = $derived(split || splitFromParams === true);
   const safeBid = $derived(Number.isFinite(bidSats) ? Math.max(0, Math.round(bidSats)) : 0);
-  const effectiveChunks = $derived(split ? Math.min(32, Math.max(2, Math.round(chunks) || 2)) : 1);
-  const perChunkSats = $derived(split ? safeBid / effectiveChunks : safeBid);
+  const effectiveChunks = $derived(
+    effectiveSplit ? Math.min(32, Math.max(2, Math.round(chunks) || 2)) : 1,
+  );
+  const perChunkSats = $derived(effectiveSplit ? safeBid / effectiveChunks : safeBid);
   /** Providers reachable as targeted (kind:5000/5050 + p tag) DVM workers. */
   const eligibleProviders = $derived(
     nodes.all.filter((node) => isValidHexPubkey(node.npub)),
@@ -63,7 +78,22 @@
     eligibleProviders.find((node) => node.npub.toLowerCase() === providerPubkey) ?? null,
   );
   const e2eeBlocked = $derived(e2ee && providerPubkey === "");
-  const canSubmit = $derived(!submitting && fullPrompt.trim().length > 0 && !e2eeBlocked);
+  const hasPromptOrBlob = $derived(
+    fullPrompt.length > 0 || (normalizedInputSha !== null && serviceAcceptsBlobInput(service)),
+  );
+  const canSubmit = $derived(
+    !submitting && hasPromptOrBlob && !e2eeBlocked && !invalidInputHash && paramsErrorCount === 0,
+  );
+  const promptLabel = $derived(service === "scrape" ? "Target URL" : "Prompt / payload");
+  const promptPlaceholder = $derived.by(() => {
+    if (service === "scrape") return "https://example.org/docs";
+    if (service === "image-gen") return "Describe the image to generate…";
+    if (service === "embedding") return "Text or JSON array of texts to embed…";
+    if (service === "ocr") return "Optional note for the OCR worker (image comes from Blossom)…";
+    if (service === "transcribe") return "Optional note for the transcription worker…";
+    if (service === "file-transform") return "Optional batch label / output note…";
+    return "Describe the task, paste input data, or reference a Blossom artifact…";
+  });
 
   const bidPresets = [0, 10, 50, 120];
 
@@ -72,6 +102,7 @@
     if (!prefill) return;
     if (prefill.service && isValidService(prefill.service)) {
       service = prefill.service;
+      serviceParams = defaultServiceParams(prefill.service);
       prefillService = prefill.service;
     }
     if (prefill.node) prefillNode = prefill.node;
@@ -97,11 +128,13 @@
         service,
         prompt: fullPrompt,
         bidSats: safeBid,
-        split,
+        split: effectiveSplit,
         chunks: effectiveChunks,
         e2ee,
         providerPubkey: providerPubkey || null,
         payloadBytes,
+        params: normalizeServiceParams(service, serviceParams),
+        inputSha256: normalizedInputSha,
       });
       if (lockEscrow && safeBid > 0) {
         try {
@@ -128,6 +161,7 @@
       });
       prompt = "";
       blossomHash = "";
+      serviceParams = defaultServiceParams(service);
       onsubmitted?.(job);
     } catch (error) {
       ui.toast("Submit failed", {
@@ -168,7 +202,15 @@
   >
     <label class="block">
       <span class="mb-1 block text-[11px] font-medium text-muted">Service</span>
-      <select class="input" aria-label="Job service" bind:value={service}>
+      <select
+        class="input"
+        aria-label="Job service"
+        value={service}
+        onchange={(event) => {
+          service = event.currentTarget.value;
+          serviceParams = defaultServiceParams(service);
+        }}
+      >
         {#each JOB_SERVICE_OPTIONS as option (option.value)}
           <option value={option.value}>{option.label}</option>
         {/each}
@@ -176,33 +218,32 @@
       <span class="mt-1 block text-[10.5px] text-muted-2">{serviceHint}</span>
     </label>
 
+    <ServiceParamsFields {service} bind:value={serviceParams} />
+    {#if paramsErrorCount > 0}
+      <p class="rounded-[var(--radius-widget-sm)] border border-[var(--warn-border)] bg-warn-soft px-2.5 py-2 text-[10.5px] text-[var(--warn)]">
+        {Object.values(paramsErrors).join(" ")}
+      </p>
+    {/if}
+
     <label class="block">
       <span class="mb-1 flex items-center justify-between gap-2">
-        <span class="text-[11px] font-medium text-muted">Prompt / payload</span>
+        <span class="text-[11px] font-medium text-muted">{promptLabel}</span>
         <span class="font-mono text-[10px] text-muted-2">{formatBytes(payloadBytes)}</span>
       </span>
       <textarea
         class="input h-auto min-h-[112px] resize-y py-2 leading-relaxed"
         rows="4"
-        placeholder="Describe the task, paste input data, or reference a Blossom artifact…"
-        aria-label="Job prompt or payload"
+        placeholder={promptPlaceholder}
+        aria-label={promptLabel}
         bind:value={prompt}
       ></textarea>
     </label>
 
-    <label class="block">
-      <span class="mb-1 block text-[11px] font-medium text-muted">Blossom hash / input (optional)</span>
-      <input
-        class="input font-mono text-[11.5px]"
-        type="text"
-        placeholder="bafy… or sha256:… (attached to payload)"
-        aria-label="Blossom hash or input reference"
-        bind:value={blossomHash}
-      />
-      <span class="mt-1 block text-[10.5px] text-muted-2">
-        Large blobs stay on Blossom; only the content hash is referenced in the job request.
-      </span>
-    </label>
+    <BlossomUploadField
+      {service}
+      bind:hash={blossomHash}
+      bind:serverUrl={blossomServer}
+    />
 
     <div>
       <div class="mb-1 flex items-center justify-between gap-2">
@@ -240,7 +281,7 @@
         label="Split across Swarm"
         description="Pool mode: divide work into chunks and settle per verified chunk."
       />
-      {#if split}
+      {#if effectiveSplit}
         <label class="block border-t border-line pt-3">
           <span class="mb-1 block text-[11px] font-medium text-muted">Chunk count</span>
           <input
@@ -307,7 +348,7 @@
         <span class="text-[11px] font-semibold text-fg">Summary preview</span>
         {#if safeBid === 0}
           <Badge tone="accent">FREE</Badge>
-        {:else if split}
+        {:else if effectiveSplit}
           <Badge tone="info"><Layers class="size-3" /> SWARM</Badge>
         {:else}
           <Badge>PAID</Badge>
@@ -327,7 +368,7 @@
         <div>
           <div class="text-[10px] font-semibold uppercase tracking-wider text-muted-2">Mode</div>
           <div class="mt-0.5 text-toned">
-            {split ? `Swarm · ${effectiveChunks} chunks` : "Single provider"}
+            {effectiveSplit ? `Swarm · ${effectiveChunks} chunks` : "Single provider"}
           </div>
         </div>
         <div>
@@ -342,7 +383,17 @@
           </div>
         </div>
       </div>
-      {#if split && safeBid > 0}
+      {#if paramTags.length > 0 || normalizedInputSha}
+        <div class="mt-2.5 flex flex-wrap gap-1.5 border-t border-line pt-2.5">
+          {#if normalizedInputSha}
+            <Badge tone="info">x:{normalizedInputSha.slice(0, 10)}…</Badge>
+          {/if}
+          {#each paramTags as [, key, value] (key)}
+            <Badge tone="muted">{key}={value}</Badge>
+          {/each}
+        </div>
+      {/if}
+      {#if effectiveSplit && safeBid > 0}
         <p class="mt-2.5 border-t border-line pt-2 text-[10.5px] text-muted-2">
           Escrow locks {formatNumber(safeBid)} sats and releases ~{formatNumber(perChunkSats, 1)} sats per verified chunk.
         </p>

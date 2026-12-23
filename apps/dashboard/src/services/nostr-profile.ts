@@ -76,9 +76,10 @@ function stringField(source: Record<string, unknown>, ...keys: string[]): string
 }
 
 /** Parse a `kind:0` event JSON content defensively. */
-export function parseProfileContent(
-  content: string,
-): { fields: Omit<NostrProfile, "pubkey" | "updatedAt" | "raw">; raw: Record<string, unknown> } | null {
+export function parseProfileContent(content: string): {
+  fields: Omit<NostrProfile, "pubkey" | "updatedAt" | "raw">;
+  raw: Record<string, unknown>;
+} | null {
   try {
     const parsed: unknown = JSON.parse(content);
     if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {

@@ -14,8 +14,9 @@ use crate::http::ServerClient;
 
 pub use bitos_ai_net::marketplace::{
     EscrowEntry, EscrowState, JobAssignment, JobRequirements, MarketplaceJobRequest, PaymentRail,
-    PricingUnit, SERVICE_DATA_RELAY, SERVICE_GENERAL_COMPUTE, SERVICE_IMAGE_GEN,
-    SERVICE_IOT_SENSOR, SERVICE_LLM_INFERENCE, ServiceMode, ServicePricing, SettlementRecord,
+    PricingUnit, SERVICE_DATA_RELAY, SERVICE_EMBEDDING, SERVICE_FILE_TRANSFORM,
+    SERVICE_GENERAL_COMPUTE, SERVICE_IMAGE_GEN, SERVICE_IOT_SENSOR, SERVICE_LLM_INFERENCE,
+    SERVICE_OCR, SERVICE_SCRAPE, SERVICE_TRANSCRIBE, ServiceMode, ServicePricing, SettlementRecord,
     SplitParticipant, SplitSettlement, SplitShare, TokenEstimate, WorkerProfile, WorkerStatus,
 };
 

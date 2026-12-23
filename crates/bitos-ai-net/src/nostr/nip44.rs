@@ -275,10 +275,22 @@ pub fn x25519(scalar: &[u8; 32], u_bytes: &[u8; 32]) -> [u8; 32] {
 /// The `x25519` wire tags now carry this secp256k1 x-only pubkey instead.)
 #[must_use]
 pub fn x25519_pubkey(keys: &NostrKeypair) -> [u8; 32] {
-    match crate::nostr::keys::from_hex_32(&keys.pubkey_hex()) {
-        Ok(bytes) => bytes,
-        Err(_) => [0u8; 32],
-    }
+    crate::nostr::keys::from_hex_32(&keys.pubkey_hex()).unwrap_or_default()
+}
+
+/// Validate that a 32-byte peer key is a valid secp256k1 x-only public key
+/// usable for NIP-44 key agreement (not a Curve25519/X25519 key).
+pub fn validate_nip44_pubkey(pubkey: &[u8; 32]) -> NetResult<()> {
+    let mut encoded = [0u8; 33];
+    encoded[0] = 0x02;
+    encoded[1..].copy_from_slice(pubkey);
+    k256::PublicKey::from_sec1_bytes(&encoded)
+        .map(|_| ())
+        .map_err(|err| {
+            NetError::Nostr(format!(
+                "invalid secp256k1 x-only NIP-44 peer pubkey (stale Curve25519 key convention?): {err}"
+            ))
+        })
 }
 
 /// Derive a standard NIP-44 v2 conversation key: secp256k1 ECDH (x-coordinate)
@@ -675,6 +687,13 @@ impl Nip44Cipher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nip44_pubkey_validation_accepts_secp256k1_and_rejects_invalid_points() {
+        let keys = NostrKeypair::generate_seeded(7_100);
+        assert!(validate_nip44_pubkey(&x25519_pubkey(&keys)).is_ok());
+        assert!(validate_nip44_pubkey(&[0xFF; 32]).is_err());
+    }
 
     #[test]
     fn encrypt_uses_fresh_nonce_and_rejects_tampered_payload() {

@@ -1,4 +1,4 @@
-import type { NodeListing, NodeStatusResponse } from "$lib/types";
+import type { NodeListing, NodeRelaysStatus, NodeStatusResponse } from "$lib/types";
 import { clamp } from "$lib/utils";
 
 export type FleetStatus = NodeListing["status"];
@@ -68,6 +68,8 @@ export interface LiveSnapshot {
     ramMb: number | null;
     cpuPercent: number | null;
     ramUsedMb: number | null;
+    vramUsedMb: number | null;
+    tempC: number | null;
   } | null;
   loadedModels: string[];
   loadedDetail: Array<{ id: string; adapter: string | null; idleSecs: number; ageSecs: number }>;
@@ -91,6 +93,8 @@ export interface LiveSnapshot {
   } | null;
   version: string | null;
   readiness: string | null;
+  /** Relay pool snapshot reported by /v1/node/status (or live relay_status SSE). */
+  relays: NodeRelaysStatus | null;
   error: string | null;
 }
 
@@ -243,6 +247,51 @@ function numberOrNull(value: unknown): number | null {
   return typeof value === "number" && Number.isFinite(value) ? value : null;
 }
 
+function parseRelayItem(raw: unknown): NodeRelaysStatus["items"][number] | null {
+  if (!raw || typeof raw !== "object") return null;
+  const item = raw as Record<string, unknown>;
+  if (typeof item.url !== "string" || !item.url.trim()) return null;
+  return {
+    url: item.url,
+    status: typeof item.status === "string" ? item.status : "disconnected",
+    attempt: typeof item.attempt === "number" && Number.isFinite(item.attempt) ? item.attempt : 0,
+    consecutive_failures:
+      typeof item.consecutive_failures === "number" && Number.isFinite(item.consecutive_failures)
+        ? item.consecutive_failures
+        : 0,
+    last_error: typeof item.last_error === "string" ? item.last_error : null,
+  };
+}
+
+/** Validate a relay status payload from node status or a marketplace `relay_status` event. */
+export function parseRelaysStatus(raw: unknown): NodeRelaysStatus | null {
+  if (!raw || typeof raw !== "object" || Array.isArray(raw)) return null;
+  const record = raw as Record<string, unknown>;
+  if (!Array.isArray(record.items) && typeof record.total !== "number") return null;
+  const items = Array.isArray(record.items)
+    ? record.items
+        .map(parseRelayItem)
+        .filter((item): item is NodeRelaysStatus["items"][number] => item !== null)
+    : [];
+  const total =
+    typeof record.total === "number" && Number.isFinite(record.total)
+      ? Math.max(0, record.total)
+      : items.length;
+  const connected =
+    typeof record.connected === "number" && Number.isFinite(record.connected)
+      ? Math.max(0, record.connected)
+      : items.filter((item) => item.status === "connected").length;
+  return { total, connected, items };
+}
+
+/** Apply a live `relay_status` SSE snapshot without discarding node telemetry. */
+export function applyRelaysSnapshot(
+  snapshot: LiveSnapshot,
+  relays: NodeRelaysStatus | null,
+): LiveSnapshot {
+  return relays ? { ...snapshot, relays } : snapshot;
+}
+
 export function buildLiveSnapshot(raw: NodeStatusResponse, fetchedAt: number): LiveSnapshot {
   const hw = raw.hardware && typeof raw.hardware === "object" ? raw.hardware : null;
   const hardware = hw
@@ -254,6 +303,15 @@ export function buildLiveSnapshot(raw: NodeStatusResponse, fetchedAt: number): L
         // Optional fields: shown only when the serving node reports them.
         cpuPercent: numberOrNull((hw as unknown as Record<string, unknown>).cpu_percent),
         ramUsedMb: numberOrNull((hw as unknown as Record<string, unknown>).used_ram_mb),
+        vramUsedMb: numberOrNull(
+          (hw as unknown as Record<string, unknown>).vram_used_mb ??
+            (hw as unknown as Record<string, unknown>).used_vram_mb,
+        ),
+        tempC: numberOrNull(
+          (hw as unknown as Record<string, unknown>).temp_celsius ??
+            (hw as unknown as Record<string, unknown>).temperature_celsius ??
+            (hw as unknown as Record<string, unknown>).temp_c,
+        ),
       }
     : null;
   const modelsRaw = raw.models && typeof raw.models === "object" ? raw.models : null;
@@ -320,6 +378,7 @@ export function buildLiveSnapshot(raw: NodeStatusResponse, fetchedAt: number): L
     lru,
     version: typeof raw.version === "string" ? raw.version : null,
     readiness: typeof raw.readiness === "string" ? raw.readiness : null,
+    relays: parseRelaysStatus(raw.relays),
     error: null,
   };
 }
@@ -338,6 +397,7 @@ export function offlineSnapshot(fetchedAt: number, error: string | null = null):
     lru: null,
     version: null,
     readiness: null,
+    relays: null,
     error,
   };
 }
@@ -419,6 +479,8 @@ function liveOverride(node: NodeListing, snapshot: LiveSnapshot): TelemetryOverr
   if (hw?.cores && hw.cores > 0) override.cores = hw.cores;
   if (hw?.cpuPercent !== null && hw?.cpuPercent !== undefined) override.cpuPercent = hw.cpuPercent;
   if (hw?.ramUsedMb !== null && hw?.ramUsedMb !== undefined) override.ramUsedMb = hw.ramUsedMb;
+  if (hw?.vramUsedMb !== null && hw?.vramUsedMb !== undefined) override.vramUsedMb = hw.vramUsedMb;
+  if (hw?.tempC !== null && hw?.tempC !== undefined) override.tempC = hw.tempC;
   if (snapshot.thresholds) {
     override.thresholds = {
       maxCpuPercent: snapshot.thresholds.maxCpuPercent,
@@ -620,7 +682,7 @@ export function buildMetrics(row: FleetRow): FleetMetric[] {
       ? {
           ...noData("RAM"),
           value: t.ramTotalMb > 0 ? `${formatMemMb(t.ramTotalMb)} advertised` : "—",
-          hint: "usage not reported",
+          hint: `guard ≤ ${formatMemMb(th.maxRamMb)} · usage not reported`,
         }
       : {
           key: "ram",
