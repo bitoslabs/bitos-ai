@@ -380,6 +380,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::agent::builtin::register_builtin_tools;
     use crate::agent::tools::JsonFunctionTool;
     use crate::structured::JsonSchema;
 
@@ -723,5 +724,89 @@ mod tests {
             result.final_answer,
             "Schema validation failed; answering anyway."
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn builtin_tool_loop_writes_reads_denies_delete_and_recovers() {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |duration| duration.as_nanos());
+        let workspace = std::env::temp_dir().join(format!(
+            "bitos-agent-runtime-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&workspace).expect("create temp workspace");
+        let policy = SandboxPolicy::new(&workspace)
+            .expect("sandbox init")
+            .allow_file_read()
+            .allow_file_write()
+            .allow_shell(["cat"]);
+        let note_path = policy.workspace_root.join("note.txt");
+        let note_path_str = note_path.to_string_lossy().into_owned();
+
+        let mut registry = ToolRegistry::new();
+        register_builtin_tools(&mut registry).expect("register builtin tools");
+        let memory = AgentMemory::in_memory(16).expect("memory init");
+        let mut runtime = AgentRuntime::new(registry, policy, memory, AgentConfig::default())
+            .expect("runtime init");
+
+        let write_call = serde_json::json!({
+            "name": "file",
+            "arguments": {"action": "write", "path": "note.txt", "content": "hello sandbox"}
+        });
+        let cat_call = serde_json::json!({
+            "name": "shell",
+            "arguments": {"program": "cat", "args": [note_path_str]}
+        });
+        let rm_call = serde_json::json!({
+            "name": "shell",
+            "arguments": {"program": "rm", "args": [note_path_str]}
+        });
+
+        let mut model = ScriptedModel::new([
+            format!("Plan: write the note.\n<tool_call>{write_call}</tool_call>"),
+            format!("<tool_call>{cat_call}</tool_call>"),
+            format!("<tool_call>{rm_call}</tool_call>"),
+            "The note says hello sandbox; deletion was denied so the file remains.".to_owned(),
+        ]);
+
+        let result = runtime
+            .run(&mut model, "write, read, then try to delete note.txt", 7000)
+            .expect("run should succeed");
+
+        assert_eq!(result.stop_reason, AgentStopReason::FinalAnswer);
+        assert_eq!(result.steps.len(), 4);
+        assert_eq!(result.tool_calls_executed, 2);
+        assert_eq!(result.tool_calls_failed, 1);
+        assert_eq!(
+            result.final_answer,
+            "The note says hello sandbox; deletion was denied so the file remains."
+        );
+
+        let write_obs = &result.steps[0].observations[0];
+        assert_eq!(write_obs.tool_name, "file");
+        assert!(write_obs.success);
+        assert!(write_obs.output.contains("wrote"), "{write_obs:?}");
+
+        let cat_obs = &result.steps[1].observations[0];
+        assert_eq!(cat_obs.tool_name, "shell");
+        assert!(cat_obs.success);
+        assert_eq!(cat_obs.output, "hello sandbox");
+
+        let rm_obs = &result.steps[2].observations[0];
+        assert_eq!(rm_obs.tool_name, "shell");
+        assert!(!rm_obs.success);
+        assert!(rm_obs.output.contains("error"), "{rm_obs:?}");
+        assert!(
+            rm_obs.output.contains("not allowed by sandbox"),
+            "{rm_obs:?}"
+        );
+
+        assert_eq!(
+            std::fs::read_to_string(&note_path).expect("note file should remain"),
+            "hello sandbox"
+        );
+        let _ = std::fs::remove_dir_all(&workspace);
     }
 }

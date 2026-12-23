@@ -259,6 +259,7 @@ pub fn run_nostr_dvm(
     kind_result: Option<u16>,
     kind_feedback: Option<u16>,
     model: Option<&Path>,
+    tokenizer: Option<&Path>,
     require_nip44: bool,
     pow_bits: u8,
     price_msats: u64,
@@ -311,7 +312,7 @@ pub fn run_nostr_dvm(
         .with_kinds(kinds)
         .with_require_nip44(require_nip44);
 
-    let loaded = crate::model_io::load_local_model(model, None, "bitos-nano-dvm")?;
+    let loaded = crate::model_io::load_local_model(model, tokenizer, "bitos-nano-dvm")?;
     let inference = loaded.inference_model();
     let engine = GenerationEngine::new(inference.as_ref(), &loaded.tokenizer);
     let mut gate = build_provider_gate(pow_bits, price_msats, &pubkey_hex);
@@ -422,11 +423,13 @@ mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
     use bitos_ai_data::MmapShard;
+    use bitos_ai_model::{ModelConfig, TransformerLM};
     use bitos_ai_net::nostr::keys::to_hex;
     use bitos_ai_net::nostr::{
         KIND_DVM_JOB_FEEDBACK, KIND_DVM_TEXT_GEN_RESULT, Nip44Cipher, leading_zero_bits,
         x25519_pubkey,
     };
+    use bitos_ai_tokenizer::{BpeTokenizer, Tokenizer};
     use tungstenite::Message;
 
     use super::*;
@@ -737,6 +740,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             0,
             0,
@@ -812,6 +816,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             1,
             0,
@@ -853,6 +858,7 @@ mod tests {
         run_nostr_dvm(
             &relay.url(),
             Some(&provider_nsec),
+            None,
             None,
             None,
             None,
@@ -901,6 +907,7 @@ mod tests {
         run_nostr_dvm(
             &relay.url(),
             Some(&provider_nsec),
+            None,
             None,
             None,
             None,
@@ -971,6 +978,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             0,
             0,
@@ -986,6 +994,7 @@ mod tests {
         assert!(
             run_nostr_dvm(
                 " , ",
+                None,
                 None,
                 None,
                 None,
@@ -1025,6 +1034,7 @@ mod tests {
                 request,
                 result,
                 feedback,
+                None,
                 None,
                 false,
                 0,
@@ -1079,6 +1089,7 @@ mod tests {
             Some(CUSTOM_REQUEST),
             Some(CUSTOM_RESULT),
             Some(CUSTOM_FEEDBACK),
+            None,
             None,
             false,
             0,
@@ -1174,6 +1185,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             0,
             0,
@@ -1196,6 +1208,7 @@ mod tests {
             None,
             None,
             None,
+            None,
             false,
             0,
             0,
@@ -1209,5 +1222,82 @@ mod tests {
         assert!(rendered.contains("--reconnect-initial-ms=100"));
         assert!(rendered.contains("--reconnect-max-ms=50"));
         assert!(!rendered.contains(raw_nsec));
+    }
+
+    #[test]
+    fn nostr_dvm_accepts_explicit_tokenizer_path() {
+        let dir = temp_dir("dvm-tokenizer");
+        let config = ModelConfig {
+            vocab_size: 256,
+            d_model: 32,
+            n_layers: 2,
+            n_heads: 4,
+            n_kv_heads: 2,
+            ffn_dim: 64,
+            max_seq_len: 32,
+            rope_theta: 50_000.0,
+            rms_norm_eps: 1e-5,
+            tie_embeddings: true,
+        };
+        let model = TransformerLM::new(config.clone(), 7).unwrap();
+        let model_path = dir.join("model.safetensors");
+        let mut metadata = std::collections::BTreeMap::new();
+        config.insert_safetensors_metadata(&mut metadata).unwrap();
+        model.save_safetensors(&model_path, &metadata).unwrap();
+
+        let bpe = BpeTokenizer::from_merges(Vec::new(), Vec::new()).unwrap();
+        assert_eq!(bpe.vocab_size(), config.vocab_size);
+        let tokenizer_path = dir.join("custom-tokenizer.json");
+        bpe.save_json(&tokenizer_path).unwrap();
+
+        let provider_keys = NostrKeypair::generate_seeded(841);
+        let provider_secret = provider_keys.nsec().unwrap();
+
+        // Without the explicit tokenizer, the loader has no matching tokenizer
+        // file and rejects the 256-vocab model.
+        let err = run_nostr_dvm(
+            "ws://127.0.0.1:1",
+            Some(&provider_secret),
+            None,
+            None,
+            None,
+            Some(&model_path),
+            None,
+            false,
+            0,
+            0,
+            Some(0),
+            0,
+            None,
+            None,
+        )
+        .unwrap_err();
+        let rendered = format!("{err:#}");
+        assert!(
+            rendered.contains("vocab_size"),
+            "unexpected error: {rendered}"
+        );
+
+        // Passing the explicit tokenizer path loads the matching model and exits
+        // immediately because `max_jobs = Some(0)`.
+        run_nostr_dvm(
+            "ws://127.0.0.1:1",
+            Some(&provider_secret),
+            None,
+            None,
+            None,
+            Some(&model_path),
+            Some(&tokenizer_path),
+            false,
+            0,
+            0,
+            Some(0),
+            0,
+            None,
+            None,
+        )
+        .unwrap();
+
+        let _ = fs::remove_dir_all(&dir);
     }
 }

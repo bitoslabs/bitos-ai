@@ -1079,6 +1079,9 @@ pub enum NostrAction {
         kind_feedback: Option<u16>,
         #[arg(long, env = "BITOS_AI_MODEL")]
         model: Option<PathBuf>,
+        /// Optional tokenizer JSON (`bitos-bpe-v1` or HuggingFace `tokenizer.json`).
+        #[arg(long, env = "BITOS_AI_TOKENIZER")]
+        tokenizer: Option<PathBuf>,
         #[arg(long, env = "BITOS_AI_REQUIRE_NIP44", default_value_t = true)]
         require_nip44: bool,
         #[arg(long, env = "BITOS_AI_POW_BITS", default_value_t = 0)]
@@ -1617,6 +1620,21 @@ pub struct AgentArgs {
     /// Comma-separated Nostr relay URLs for `--mode nostr` (omit to use the local in-memory bus).
     #[arg(long, env = "BITOS_AI_NOSTR_RELAYS")]
     pub relays: Option<String>,
+    /// Require NIP-44 encryption for `--mode nostr` requests (automatic when `--npub` is set).
+    #[arg(long, env = "BITOS_AI_REQUIRE_NIP44", default_value_t = false)]
+    pub require_nip44: bool,
+    /// Delay between NIP-90 DVM response polls in milliseconds (`--mode nostr`).
+    #[arg(long, env = "BITOS_AI_AGENT_POLL_INTERVAL_MS", default_value_t = 100)]
+    pub poll_interval_ms: u64,
+    /// Total NIP-90 DVM response wait timeout in milliseconds (`--mode nostr`).
+    #[arg(long, env = "BITOS_AI_AGENT_TIMEOUT_MS", default_value_t = 20_000)]
+    pub timeout_ms: u64,
+    /// Print verbose per-step assistant text, parsed tool calls, and observations.
+    #[arg(long, default_value_t = false)]
+    pub verbose: bool,
+    /// Emit a structured JSON summary of agent runs instead of human-readable output.
+    #[arg(long, default_value_t = false)]
+    pub json: bool,
     /// Comma-separated program allowlist for the sandboxed `shell` tool.
     #[arg(
         long,

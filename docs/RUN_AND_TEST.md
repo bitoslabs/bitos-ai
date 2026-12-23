@@ -951,6 +951,69 @@ docker run -d --name open-webui -p 3000:8080 \
 - The WebSocket endpoint is `ws://127.0.0.1:8080/ws/chat` when the `ws` feature
   is enabled (`--enable-ws true`, default).
 
+### 5.6 AI Agent CLI (`bitos-ai agent`)
+
+`bitos-ai agent` runs the multi-step Plan → Act → Observe runtime with sandboxed
+built-in tools (`file`, `shell`, `web`) and optional `nostr` tool, plus short-term
+and persistent memory.
+
+```bash
+# Local model with file + shell tools (shell programs are allowlisted)
+./target/debug/bitos-ai agent --mode local \
+  --model data/seed.safetensors --tokenizer data/tokenizer.json \
+  --tools file,shell --workspace /tmp/agent-ws \
+  --allowed-commands "cat,ls,echo" \
+  --task "Write note.txt, read it back, then summarize it." --verbose
+
+# Remote OpenAI-compatible endpoint / Nostr DVM provider, structured CI output
+./target/debug/bitos-ai agent --mode remote --endpoint http://127.0.0.1:8080 \
+  --tools file --task "..." --json
+./target/debug/bitos-ai agent --mode nostr --npub <npub> --relays wss://relay.example \
+  --model data/seed.safetensors --tools file --task "..."
+```
+
+Key flags: `--tools <list>` (default `file`; comma-separated built-ins and/or
+`.json` MCP tool specs), `--workspace <dir>` (sandbox root; default current
+directory), `--memory <file>` (default `<workspace>/.bitos-agent-memory.json`),
+`--max-steps 8`, `--max-tokens 256`, `--top-k`, `--min-p`,
+`--repetition-penalty`, `--allowed-commands` (default
+`echo,ls,cat,pwd,head,tail,wc`), `--allowed-hosts` (default
+`localhost,127.0.0.1`), `--verbose` (prints per-step assistant text, parsed
+tool calls, and observations with secrets redacted), and `--json` (structured
+JSON run summary for CI/E2E harnesses).
+
+**Tool-call format.** The runtime parses XML-tagged JSON tool calls:
+
+```xml
+<tool_call>{"name": "<tool_name>", "arguments": { ... }}</tool_call>
+```
+
+Multiple `<tool_call>` blocks may appear in one assistant reply (a bare JSON
+object with `name`/`arguments`, optionally fenced with ` ```json `, is also
+accepted as a fallback). Models must be trained or prompted for this format;
+plain text or generic JSON tool syntax that does not match this shape is treated
+as a final answer. Each schema is also appended to the system prompt under
+`Available tools`.
+
+**Built-in tool parameters** (all enforced by the deny-by-default sandbox):
+
+| Tool | Parameters |
+| :--- | :--- |
+| `file` | `action` (required: `read`, `write`, `append`, `list`, `exists`, `delete`), `path` (required string), `content` (string; required for `write`/`append`) |
+| `shell` | `program` (required string; must match `--allowed-commands`), `args` (optional array of strings); runs directly without shell interpolation |
+| `web` | `url` (required `http://`/`https://` URL without userinfo/fragment), `method` (optional: `GET`); host must match `--allowed-hosts` |
+| `nostr` | `action` (required: `publish`, `query`), `content` (required non-empty for `publish`), `tags` (optional array of strings; `key:value` allowed), `limit` (optional `1..=50`, default `10` for `query`) |
+
+**Nostr modes.** For `agent --mode nostr`, NIP-44 encryption is used
+automatically when `--npub` targets a provider (or when `--require-nip44` is
+set). `--poll-interval-ms` (default `100`) and `--timeout-ms` (default `20000`)
+control DVM response polling. If `BITOS_AI_NOSTR_NSEC` is unset, an ephemeral
+keypair is generated with a warning instead of a shared static key.
+
+**Nostr DVM provider tokenizer.** `bitos-ai nostr dvm --tokenizer <PATH>` (env
+`BITOS_AI_TOKENIZER`) supplies the matching tokenizer JSON for a model that has
+no `tokenizer.json` sidecar.
+
 ---
 
 ## 6. Full CLI Command Coverage (Makefile)

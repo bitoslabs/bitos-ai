@@ -168,9 +168,14 @@ cmd_dvm() {
   probe_relays
   echo "==> Starting Nostr NIP-90 DVM provider (max-jobs=${MAX_JOBS})"
   if [[ -f "$MODEL" ]]; then
+    local tokenizer_args=()
+    if [[ -f "$TOKENIZER" ]]; then
+      tokenizer_args=(--tokenizer "$TOKENIZER")
+    fi
     "$BIN" --config "$CONFIG" nostr dvm \
       --relays "$RELAYS_CSV" \
       --model "$MODEL" \
+      "${tokenizer_args[@]}" \
       --max-jobs "$MAX_JOBS"
   else
     "$BIN" --config "$CONFIG" --allow-demo nostr dvm \
